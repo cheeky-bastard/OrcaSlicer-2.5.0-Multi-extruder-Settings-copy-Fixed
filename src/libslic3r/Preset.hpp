@@ -170,6 +170,7 @@ public:
         std::string                 bottom_texture_rect_longer;
         std::string                 middle_texture_rect;
         std::string                 hotend_model;
+        std::string                 default_bed_type;
         PrinterVariant*       variant(const std::string &name) {
             for (auto &v : this->variants)
                 if (v.name == name)
@@ -825,9 +826,9 @@ public:
     
     size_t first_visible_idx() const;
     // Return the index of the first visible, compatible, system base preset
-    // matching the given filament_type.  Falls back to base type, then any visible.
+    // matching the given filament_type, falling back to its base type; size_t(-1) when neither is found.
     size_t first_visible_idx_by_type(const std::string& filament_type) const;
-    // Return the filament_id of the best-matching visible preset for the given filament type.
+    // Return the filament_id of the best-matching visible preset for the given filament type; empty when none.
     std::string filament_id_by_type(const std::string& filament_type) const;
     // Return index of the first compatible preset. Certainly at least the '- default -' preset shall be compatible.
     // If one of the prefered_alternates is compatible, select it.

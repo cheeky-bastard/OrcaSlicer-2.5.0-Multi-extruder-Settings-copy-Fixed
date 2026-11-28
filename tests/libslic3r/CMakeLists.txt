@@ -6,6 +6,11 @@ target_sources(libslic3r_cgal PRIVATE texture_import_cgal.cpp)
 
 add_executable(${_TEST_NAME}_tests
     ${_TEST_NAME}_tests.cpp
+    test_nonplanar_bead.cpp
+    test_nonplanar_clearance.cpp
+    test_nonplanar_head.cpp
+    test_nonplanar_kinematics.cpp
+    test_nonplanar_surface.cpp
     test_3mf.cpp
     test_amf.cpp
     # Round-trip seam metadata and active/dormant volume settings in both formats.
@@ -34,6 +39,7 @@ add_executable(${_TEST_NAME}_tests
     test_toolordering_nozzle_group.cpp
     test_parallel_resolve.cpp
     test_preset_bundle_loading.cpp
+    test_preset_collection.cpp
     test_preset_setting_id.cpp
     test_preset_diff.cpp
     test_publish_settings.cpp
@@ -47,6 +53,7 @@ add_executable(${_TEST_NAME}_tests
     test_fill_plane_path.cpp
     test_adaptive_infill_field.cpp
     test_geometry.cpp
+    test_measure.cpp
     test_kdtree.cpp
     test_lightning.cpp
     test_imex_arrange.cpp
@@ -63,7 +70,6 @@ add_executable(${_TEST_NAME}_tests
     test_obj.cpp
     test_step.cpp
     test_stl.cpp
-    test_triangle_mesh_deal.cpp
     test_triangle_selector.cpp
     test_meshboolean.cpp
     test_mesh_repair.cpp
@@ -81,6 +87,7 @@ add_executable(${_TEST_NAME}_tests
     test_wipe_path.cpp
     test_optimizers.cpp
     test_ordering_strategies.cpp
+    test_parameter_utils.cpp
     test_shortest_path.cpp
     # test_png_io.cpp
     test_indexed_triangle_set.cpp

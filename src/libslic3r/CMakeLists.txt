@@ -7,6 +7,7 @@ if(NOT DEFINED ORCA_CHECK_GCODE_PLACEHOLDERS)
     set(ORCA_CHECK_GCODE_PLACEHOLDERS "0")
 endif()
 
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/git_commit_hash.h" "#pragma once\n#define GIT_COMMIT_HASH \"orca252-nonplanar\"\n#define GIT_COMMIT_FULL_HASH \"\"\n#define GIT_COMMIT_SUFFIX \"-local\"\n")
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/libslic3r_version.h.in ${CMAKE_CURRENT_BINARY_DIR}/libslic3r_version.h @ONLY)
 
 if (MINGW)
@@ -38,6 +39,7 @@ set(lisbslic3r_sources
     AnyPtr.hpp
     AppConfig.cpp
     AppConfig.hpp
+    BackgroundCancellation.hpp
     Arachne/BeadingStrategy/BeadingStrategy.cpp
     Arachne/BeadingStrategy/BeadingStrategyFactory.cpp
     Arachne/BeadingStrategy/BeadingStrategyFactory.hpp
@@ -432,6 +434,7 @@ set(lisbslic3r_sources
     MaterialType.hpp
     PrintConfig.cpp
     PrintConfig.hpp
+    ProcessSettings.hpp
     Print.cpp
     Print.hpp
     PrintObject.cpp
@@ -609,6 +612,20 @@ if (APPLE)
         )
 endif ()
 
+include(Nonplanar/sources.cmake)
+list(APPEND lisbslic3r_sources ${nonplanar_sources} ${nonplanar_utility_sources}
+    BuildLabel.cpp
+    GCode/ClearanceRepair.cpp
+    GCode/ClearanceVerifier.cpp
+    GCode/ConformalCooling.cpp
+    GCode/ConformalEmit.cpp
+    GCode/ConformalTravel.cpp
+    GCode/ToolKinematics.cpp
+    WaveOverhangs/WaveOverhangs.cpp
+    ZRivets.cpp
+)
+set_source_files_properties(${nonplanar_utility_sources} PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
+
 add_library(libslic3r STATIC ${lisbslic3r_sources}
     "${CMAKE_CURRENT_BINARY_DIR}/libslic3r_version.h"
     ${OpenVDBUtils_SOURCES})
@@ -681,6 +698,11 @@ if (USE_SLIC3R_CONSOLE_LOG)
 endif()
 target_include_directories(libslic3r PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/TextureToColor PUBLIC ${CMAKE_CURRENT_BINARY_DIR})
 target_include_directories(libslic3r SYSTEM PUBLIC ${EXPAT_INCLUDE_DIRS})
+if (WIN32)
+    # Expat is linked statically; upstream headers declare the API __declspec(dllimport)
+    # unless XML_STATIC is defined.
+    target_compile_definitions(libslic3r PUBLIC XML_STATIC)
+endif()
 
 # Find the OCCT and related libraries
 set(OpenCASCADE_DIR "${CMAKE_PREFIX_PATH}/lib/cmake/occt")

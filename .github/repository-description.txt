@@ -1,0 +1,1 @@
+Experimental OrcaSlicer 2.5.2 fork with PancakeSlicer non-planar slicing, stock UI, per-feature tools and mixed nozzles. Fixes curved paths, prime towers, clearance-repair hangs, extrusion priming/flow, head preview and process/tool settings copy.

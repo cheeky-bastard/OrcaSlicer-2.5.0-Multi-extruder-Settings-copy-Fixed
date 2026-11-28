@@ -45,15 +45,20 @@ void ExtrusionPath::clip_end(double distance)
 
 void ExtrusionPath::simplify(double tolerance)
 {
-    if (this->z_contoured) {
+    if (this->z_contoured || this->continuous_top) {
         return;
     }
+    if (this->nonplanar_source)
+        tolerance = std::min(tolerance, double(scale_(0.03)));
     this->polyline.simplify(tolerance);
 }
 
 void ExtrusionPath::simplify_by_fitting_arc(double tolerance)
 {
-    if (this->z_contoured) {
+    if (this->z_contoured)
+        return;
+    if (this->nonplanar_source) {
+        this->simplify(tolerance);
         return;
     }
     this->polyline.simplify_by_fitting_arc(tolerance);
@@ -300,8 +305,39 @@ void ExtrusionLoop::split_at(const Point &point, bool prefer_non_overhang, const
     ExtrusionPath p1(path.role(), path.mm3_per_mm, path.width, path.height);
     ExtrusionPath p2(path.role(), path.mm3_per_mm, path.width, path.height);
     p1.z_contoured = p2.z_contoured = path.z_contoured;
+    p1.contour_base = p2.contour_base = path.contour_base;
+    for (ExtrusionPath *piece : { &p1, &p2 }) {
+        piece->distance_to_top   = path.distance_to_top;
+        piece->nonplanar_source  = path.nonplanar_source;
+        piece->source_layer_id   = path.source_layer_id;
+        piece->source_surface_id = path.source_surface_id;
+        piece->source_path_id    = path.source_path_id;
+    }
     path.polyline.split_at(p, &p1.polyline, &p2.polyline);
 
+    if (path.nonplanar_source) {
+        auto interpolated_z = [&path](const Point3 &pt) {
+            const Vec2d q = pt.to_point().cast<double>();
+            double best = std::numeric_limits<double>::max();
+            coord_t z = pt.z();
+            for (size_t i = 1; i < path.polyline.points.size(); ++ i) {
+                const Point3 &a = path.polyline.points[i - 1], &b = path.polyline.points[i];
+                const Vec2d a2 = a.to_point().cast<double>(), d = b.to_point().cast<double>() - a2;
+                const double l2 = d.squaredNorm();
+                const double t = l2 > 0 ? std::clamp((q - a2).dot(d) / l2, 0., 1.) : 0.;
+                const double dist = (a2 + t * d - q).squaredNorm();
+                if (dist < best) {
+                    best = dist;
+                    z = coord_t(std::llround(double(a.z()) + t * double(b.z() - a.z())));
+                }
+            }
+            return z;
+        };
+        if (! p1.polyline.points.empty())
+            p1.polyline.points.back().z() = interpolated_z(p1.polyline.points.back());
+        if (! p2.polyline.points.empty())
+            p2.polyline.points.front().z() = interpolated_z(p2.polyline.points.front());
+    }
     if (this->paths.size() == 1) {
         if (!p1.polyline.is_valid()) {
             std::swap(this->paths.front().polyline.points, p2.polyline.points);
@@ -441,6 +477,9 @@ bool ExtrusionLoop::is_smooth(double angle_threshold, double min_arm_length) con
 // scarf extrudes through both ends, and the planner nearly halts on a block that short. Drop the
 // vertex next to the seam point instead, so the loop still starts and ends at the seam. A trimmed
 // path loses its arc fitting; its geometry is unchanged, it just prints as line segments.
+// An eighth of a common line width: the path moves by less than that where a vertex is dropped.
+const double seam_path_tolerance = scale_(0.05);
+
 static void trim_seam_ends(ExtrusionPaths &paths, double tolerance)
 {
     const auto shorter = [tolerance](const Point3 &a, const Point3 &b) { return (b - a).cast<double>().norm() < tolerance; };
@@ -480,10 +519,13 @@ static void trim_seam_ends(ExtrusionPaths &paths, double tolerance)
     }
 }
 
-// Split `polyline` where the scarf ramp ends. When the split would leave a remainder shorter
-// than half a slope step before the next vertex, the ramp is extended to that vertex instead:
-// a stub that short makes the motion planner slow down at the end of the ramp. Planners treat
-// moves of a millimetre and more as ordinary, so the ramp never grows by more than that.
+// Split `polyline` where the scarf ramp ends. A remainder shorter than half a slope step before
+// the next vertex would be a flat stub that makes the motion planner slow down at the end of the
+// ramp. Where that vertex lies within `seam_path_tolerance` of the straight line from the exact
+// ramp end to the vertex after it, the flat path skips it: the ramp keeps its exact length, so it
+// ends at the same place on every layer however the loop's vertices fall there. At a corner, or
+// when the vertex ends the path, the ramp is extended to the vertex instead. Planners treat moves
+// of a millimetre and more as ordinary, so the ramp never grows by more than that.
 static void split_at_slope_end(const Polyline3 &polyline, double length, double slope_max_segment_length, Polyline3 &slope, Polyline3 &flat)
 {
     const double snap_distance = std::min(0.5 * slope_max_segment_length, scale_(1.));
@@ -493,6 +535,21 @@ static void split_at_slope_end(const Polyline3 &polyline, double length, double 
         const double end_length = acc_length + line.length();
         if (end_length >= length) {
             if (end_length - length < snap_distance) {
+                const size_t after = line_idx + 2;
+                if (length >= SCALED_EPSILON && after < polyline.size()) {
+                    // Distance of the skipped vertex from the chord, in 3D so that a Z contour is kept too.
+                    const Vec3d a = lerp(line.a, line.b, (length - acc_length) / line.length()).cast<double>();
+                    const Vec3d b = polyline.points[after].cast<double>();
+                    const Vec3d p = line.b.cast<double>();
+                    const double t = (b - a).squaredNorm() > 0. ? std::clamp((p - a).dot(b - a) / (b - a).squaredNorm(), 0., 1.) : 0.;
+                    if ((p - a - t * (b - a)).norm() <= seam_path_tolerance) {
+                        Polyline3 rest;
+                        polyline.split_at_length(length, &slope, &rest);
+                        polyline.split_at_index(after, &rest, &flat);
+                        flat.append_before(slope.last_point());
+                        return;
+                    }
+                }
                 polyline.split_at_index(line_idx + 1, &slope, &flat);
                 return;
             }
@@ -512,8 +569,7 @@ ExtrusionLoopSloped::ExtrusionLoopSloped(ExtrusionPaths&   original_paths,
                                          ExtrusionLoopRole role)
     : ExtrusionLoop(role)
 {
-    // An eighth of a common line width: the path moves by less than that at the seam.
-    trim_seam_ends(original_paths, scale_(0.05));
+    trim_seam_ends(original_paths, seam_path_tolerance);
     // The caller measured the loop before the trim; a scarf that covers the whole loop must still end at 1.
     double trimmed_length = 0.;
     for (const ExtrusionPath &path : original_paths)
@@ -766,4 +822,78 @@ void ExtrusionPathContoured::reverse() {
     std::reverse(this->z_diffs.begin(), this->z_diffs.end());
 }
 
+ExtrusionPathConformal::ExtrusionPathConformal(Polyline3 &&polyline, const ExtrusionPath &rhs, std::vector<float> &&bead_height,
+                                               std::vector<Vec3f> &&tool_axis)
+    : ExtrusionPath(std::move(polyline), rhs), bead_height(std::move(bead_height)), tool_axis(std::move(tool_axis))
+{
+    assert(this->bead_height.size() == this->polyline.points.size());
+    assert(this->tool_axis.empty() || this->tool_axis.size() == this->polyline.points.size());
+    this->z_contoured = true;
+}
+
+void ExtrusionPathConformal::reverse()
+{
+    this->polyline.reverse();
+    std::reverse(this->bead_height.begin(), this->bead_height.end());
+    std::reverse(this->bead_width.begin(), this->bead_width.end());
+    std::reverse(this->tool_axis.begin(), this->tool_axis.end());
+}
+
+void ExtrusionPathConformal::simplify(double tolerance)
+{
+    if (preserve_points)
+        return;
+    const Points3 &pts = this->polyline.points;
+    if (pts.size() < 3)
+        return;
+    // Match ExtrusionPath::simplify: callers pass scaled coordinates.
+    const double  tol = tolerance;
+    std::vector<char> keep(pts.size(), 0);
+    keep.front() = keep.back() = 1;
+    std::vector<std::pair<size_t, size_t>> stack { { 0, pts.size() - 1 } };
+    while (!stack.empty()) {
+        const auto [a, b] = stack.back();
+        stack.pop_back();
+        const Vec3d  pa  = pts[a].cast<double>(), pb = pts[b].cast<double>();
+        const Vec3d  ab  = pb - pa;
+        const double len = ab.squaredNorm();
+        double       worst = 0.;
+        size_t       worst_idx = a;
+        for (size_t i = a + 1; i < b; ++i) {
+            const double t    = len > 0. ? std::clamp((pts[i].cast<double>() - pa).dot(ab) / len, 0., 1.) : 0.;
+            const double dist = (pa + t * ab - pts[i].cast<double>()).norm();
+            const double dh   = std::abs(scale_(this->bead_height[i] - (1. - t) * this->bead_height[a] - t * this->bead_height[b]));
+            const double dw   = this->bead_width.empty() ? 0. :
+                                    std::abs(scale_(this->bead_width[i] - (1. - t) * this->bead_width[a] - t * this->bead_width[b]));
+            const double d    = std::max({ dist, dh, dw });
+            if (d > worst) {
+                worst     = d;
+                worst_idx = i;
+            }
+        }
+        if (worst > tol) {
+            keep[worst_idx] = 1;
+            stack.emplace_back(a, worst_idx);
+            stack.emplace_back(worst_idx, b);
+        }
+    }
+    Points3            new_pts;
+    std::vector<float> new_heights;
+    std::vector<Vec3f> new_axes;
+    std::vector<float> new_widths;
+    for (size_t i = 0; i < pts.size(); ++i)
+        if (keep[i]) {
+            new_pts.emplace_back(pts[i]);
+            new_heights.emplace_back(this->bead_height[i]);
+            if (!this->bead_width.empty())
+                new_widths.emplace_back(this->bead_width[i]);
+            if (!this->tool_axis.empty())
+                new_axes.emplace_back(this->tool_axis[i]);
+        }
+    this->polyline.points = std::move(new_pts);
+    this->polyline.fitting_result.clear();
+    this->bead_height     = std::move(new_heights);
+    this->tool_axis       = std::move(new_axes);
+    this->bead_width      = std::move(new_widths);
+}
 }

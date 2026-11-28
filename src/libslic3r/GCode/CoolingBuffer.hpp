@@ -26,6 +26,7 @@ struct PerExtruderAdjustments;
 //
 class CoolingBuffer {
 public:
+    static constexpr const char *ZaaMaxFeedTag = ";_ZAA_MAX_FEED:";
     CoolingBuffer(GCode &gcodegen);
     void        reset(const Vec3d &position);
     void        set_current_extruder(unsigned int extruder_id, unsigned int nozzle_id) { m_current_extruder = extruder_id; m_current_nozzle = nozzle_id; }
@@ -33,19 +34,24 @@ public:
 
 private:
 	CoolingBuffer& operator=(const CoolingBuffer&) = delete;
-    std::vector<PerExtruderAdjustments> parse_layer_gcode(const std::string &gcode, std::vector<float> &current_pos) const;
+    std::vector<PerExtruderAdjustments> parse_layer_gcode(const std::string &gcode, std::vector<float> &current_pos, bool &inverse_time) const;
     float       calculate_layer_slowdown(std::vector<PerExtruderAdjustments> &per_extruder_adjustments);
     // Apply slow down over G-code lines stored in per_extruder_adjustments, enable fan if needed.
     // Returns the adjusted G-code.
+    float       apply_nonplanar_pass_time(std::vector<PerExtruderAdjustments> &per_extruder_adjustments);
     std::string apply_layer_cooldown(const std::string &gcode, size_t layer_id, float layer_time, std::vector<PerExtruderAdjustments> &per_extruder_adjustments);
 
     // G-code snippet cached for the support layers preceding an object layer.
+    std::string apply_zaa_feed_limits(const std::string &gcode);
+    double m_nominal_feed = 0.;
+    double m_emitted_feed = 0.;
     std::string                 m_gcode;
     // Internal data.
     // BBS: X,Y,Z,E,F,I,J
     std::vector<char>           m_axis;
     std::vector<float>          m_current_pos;
     // Current known fan speed or -1 if not known yet.
+    bool                        m_inverse_time = false;
     int                         m_fan_speed;
     int                         m_additional_fan_speed;
     // Cached from GCodeWriter.

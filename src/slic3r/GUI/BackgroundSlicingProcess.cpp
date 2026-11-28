@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <exception>
 #include "libslic3r/AppConfig.hpp"
+#include "libslic3r/BackgroundCancellation.hpp"
 #include "libslic3r/Config.hpp"
 #include <cstdint>
 #include <functional>
@@ -594,7 +595,10 @@ bool BackgroundSlicingProcess::start()
     if (!this->idle())
         throw Slic3r::RuntimeError("Cannot start a background task, the worker thread is not idle.");
     m_state = STATE_STARTED;
-    m_print->set_cancel_callback([this]() { this->stop_internal(); });
+    // Clearance repair may invalidate and regenerate steps during export.
+    // Those changes belong to this worker; stop_internal() waits for it to
+    // exit and is only appropriate for invalidation from the UI thread.
+    m_print->set_cancel_callback(worker_invalidation_callback(m_thread.get_id(), [this]() { this->stop_internal(); }));
     lck.unlock();
     m_condition.notify_one();
     return true;

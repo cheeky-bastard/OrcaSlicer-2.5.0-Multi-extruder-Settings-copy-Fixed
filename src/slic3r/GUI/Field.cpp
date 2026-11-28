@@ -10,6 +10,7 @@
 #include "format.hpp"
 
 #include "libslic3r/PrintConfig.hpp"
+#include "libslic3r/Nonplanar/Enabled.hpp"
 
 #include <algorithm>
 #include <boost/algorithm/string/erase.hpp>
@@ -103,12 +104,11 @@ wxString double_to_string(double const value, const int max_precision /*= 4*/)
 
 	wxString s = wxNumberFormatter::ToString(value, max_precision, wxNumberFormatter::Style_None);
 
-	// The following code comes from wxNumberFormatter::RemoveTrailingZeroes(wxString& s)
-	// with the exception that here one sets the decimal separator explicitely to dot.
+	// The following code comes from wxNumberFormatter::RemoveTrailingZeroes(wxString& s).
     // If number is in scientific format, trailing zeroes belong to the exponent and cannot be removed.
     if (s.find_first_of("eE") == wxString::npos) {
-        char dec_sep = is_decimal_separator_point() ? '.' : ',';
-        const size_t posDecSep = s.find(dec_sep);
+        // The separator ToString() wrote, from the UI locale, which can differ from the C locale's.
+        const size_t posDecSep = s.find(wxNumberFormatter::GetDecimalSeparator());
 	    // No decimal point => removing trailing zeroes irrelevant for integer number.
 	    if (posDecSep != wxString::npos) {
 		    // Find the last character to keep.
@@ -124,6 +124,14 @@ wxString double_to_string(double const value, const int max_precision /*= 4*/)
 	}
 
     return s;
+}
+
+bool string_to_double_any_separator(wxString str, double* value)
+{
+    // The text may carry the UI locale's separator or the C locale's, and the two can differ.
+    const char dec_sep = is_decimal_separator_point() ? '.' : ',';
+    str.Replace(dec_sep == '.' ? ',' : '.', dec_sep, false);
+    return str.ToDouble(value);
 }
 
 wxString get_thumbnail_string(const Vec2d& value)
@@ -1838,7 +1846,14 @@ void Choice::set_value(const boost::any& value, bool change_event)
             else
                 selection = val;
 
-            if (m_opt_id == "top_surface_pattern" || m_opt_id == "bottom_surface_pattern" ||
+            if (Nonplanar::is_setting(m_opt_id) && m_opt.enum_keys_map != nullptr) {
+                const auto &keys = *m_opt.enum_keys_map;
+                const auto it = std::find_if(m_opt.enum_values.begin(), m_opt.enum_values.end(), [&](const std::string &key) {
+                    const auto value = keys.find(key);
+                    return value != keys.end() && value->second == val;
+                });
+                selection = it == m_opt.enum_values.end() ? 0 : static_cast<int>(it - m_opt.enum_values.begin());
+            } else if (m_opt_id == "top_surface_pattern" || m_opt_id == "bottom_surface_pattern" ||
                 m_opt_id == "internal_solid_infill_pattern" || m_opt_id == "sparse_infill_pattern" ||
                 m_opt_id == "support_base_pattern" || m_opt_id == "support_interface_pattern" ||
                 m_opt_id == "ironing_pattern" || m_opt_id == "support_ironing_pattern" ||
@@ -1919,6 +1934,15 @@ boost::any& Choice::get_value()
 
 	wxString ret_str = field->GetValue();
 
+    if (m_opt_id == "nonplanar_head") {
+        const int selected = field->GetSelection();
+        if (selected >= 0 && static_cast<size_t>(selected) < m_opt.enum_values.size() &&
+            static_cast<size_t>(selected) < m_opt.enum_labels.size() &&
+            (ret_str == _(m_opt.enum_labels[selected]) || ret_str == wxString::FromUTF8(m_opt.enum_values[selected])))
+            ret_str = wxString::FromUTF8(m_opt.enum_values[selected]);
+        return m_value = ret_str;
+    }
+
 	// options from right panel
 	std::vector <std::string> right_panel_options{ "support", "pad", "scale_unit" };
 	for (auto rp_option: right_panel_options)
@@ -1940,6 +1964,11 @@ boost::any& Choice::get_value()
                     m_value = selection;
             } else
                 m_value = 0;
+        }
+        else if (Nonplanar::is_setting(m_opt_id) && m_opt.enum_keys_map != nullptr && !m_opt.enum_values.empty()) {
+            const int selected = field->GetSelection();
+            const size_t index = selected >= 0 && static_cast<size_t>(selected) < m_opt.enum_values.size() ? static_cast<size_t>(selected) : 0;
+            m_value = static_cast<int>(m_opt.enum_keys_map->at(m_opt.enum_values[index]));
         }
         else if (   m_opt_id == "top_surface_pattern" || m_opt_id == "bottom_surface_pattern" ||
                     m_opt_id == "internal_solid_infill_pattern" || m_opt_id == "sparse_infill_pattern" ||
@@ -2890,8 +2919,8 @@ void PointCtrl::set_value(const boost::any& value, bool change_event)
 boost::any& PointCtrl::get_value()
 {
 	double x, y;
-	if (!x_textctrl->GetValue().ToDouble(&x) ||
-		!y_textctrl->GetValue().ToDouble(&y))
+	if (!string_to_double_any_separator(x_textctrl->GetValue(), &x) ||
+		!string_to_double_any_separator(y_textctrl->GetValue(), &y))
 	{
 		set_value(m_value.empty() ? Vec2d(0.0, 0.0) : m_value, true);
         show_error(m_parent, _L("Invalid numeric."));

@@ -17,6 +17,8 @@
 #include "libslic3r/libslic3r.h"
 #include "libslic3r/Utils.hpp"
 #include "libslic3r/Print.hpp"
+#include "libslic3r/Nonplanar/PatchTools.hpp"
+#include "libslic3r/Nonplanar/MultiplanarConfirm.hpp"
 #include "libslic3r/ClipperUtils.hpp"
 #include "libslic3r/LocalesUtils.hpp"
 #include "libslic3r/format.hpp"
@@ -45,6 +47,7 @@
 #include <cstring>
 #include <cctype>
 #include <cstdlib>
+#include <cstdint>
 #include <climits>
 #include <fast_float/fast_float.h>
 
@@ -334,8 +337,11 @@ float GCodeProcessor::Trapezoid::deceleration_time(float distance, float acceler
 
 void GCodeProcessor::TimeBlock::calculate_trapezoid()
 {
-    float accelerate_distance = std::max(0.0f, estimated_acceleration_distance(feedrate_profile.entry, feedrate_profile.cruise, acceleration));
-    const float decelerate_distance = std::max(0.0f, estimated_acceleration_distance(feedrate_profile.cruise, feedrate_profile.exit, -acceleration));
+    const float cruise = smooth_cruise > 0.0f ? std::max(std::min(feedrate_profile.cruise, smooth_cruise),
+                                                         std::max(feedrate_profile.entry, feedrate_profile.exit)) :
+                                                feedrate_profile.cruise;
+    float accelerate_distance = std::max(0.0f, estimated_acceleration_distance(feedrate_profile.entry, cruise, acceleration));
+    const float decelerate_distance = std::max(0.0f, estimated_acceleration_distance(cruise, feedrate_profile.exit, -acceleration));
     float cruise_distance = distance - accelerate_distance - decelerate_distance;
 
     // Not enough space to reach the nominal feedrate.
@@ -347,7 +353,7 @@ void GCodeProcessor::TimeBlock::calculate_trapezoid()
         trapezoid.cruise_feedrate = speed_from_distance(feedrate_profile.entry, accelerate_distance, acceleration);
     }
     else
-        trapezoid.cruise_feedrate = feedrate_profile.cruise;
+        trapezoid.cruise_feedrate = cruise;
 
     trapezoid.accelerate_until = accelerate_distance;
     trapezoid.decelerate_after = accelerate_distance + cruise_distance;
@@ -357,6 +363,7 @@ void GCodeProcessor::TimeMachine::State::reset()
 {
     feedrate = 0.0f;
     safe_feedrate = 0.0f;
+    rotary_feedrate = {};
     axis_feedrate = { 0.0f, 0.0f, 0.0f, 0.0f };
     abs_axis_feedrate = { 0.0f, 0.0f, 0.0f, 0.0f };
     //BBS
@@ -397,6 +404,28 @@ void GCodeProcessor::TimeMachine::reset()
     first_layer_time = 0.0f;
     prepare_time = 0.0f;
     m_additional_time_buffer.clear();
+    host_feed = HostFeed();
+}
+
+float GCodeProcessor::TimeMachine::HostFeed::stall(const TimeBlock& block, double now)
+{
+    if (block.feed_interval <= 0.0f)
+        return 0.0f;
+    double arrival = last_arrival + (block.flags.arc_continuation ? 0. : block.feed_interval);
+    if (starts.size() == PlannerBlocks)
+        arrival = std::max(arrival, starts.front());
+    float  stall = 0.0f;
+    double start = now;
+    if (block.flags.nonplanar && arrival > now) {
+        stall = float(arrival - now);
+        start = arrival;
+    } else
+        arrival = std::min(arrival, now);
+    last_arrival = arrival;
+    starts.push_back(start);
+    if (starts.size() > PlannerBlocks)
+        starts.pop_front();
+    return stall;
 }
 
 static void planner_forward_pass_kernel(const GCodeProcessor::TimeBlock& prev, GCodeProcessor::TimeBlock& curr)
@@ -452,6 +481,31 @@ static void planner_reverse_pass_kernel(GCodeProcessor::TimeBlock& curr, const G
     }
 }
 
+static void klipper_smooth_cruise(std::vector<GCodeProcessor::TimeBlock>& blocks)
+{
+    if (blocks.empty() || blocks.front().smooth_acceleration <= 0.0f)
+        return;
+    std::vector<float> s2(blocks.size() + 1);
+    s2[0] = sqr(blocks.front().feedrate_profile.entry);
+    for (size_t i = 0; i < blocks.size(); ++i) {
+        const float limit = sqr(blocks[i].max_entry_speed);
+        if (i > 0)
+            s2[i] = std::min(limit, s2[i - 1] + 2.0f * blocks[i - 1].distance * blocks[i - 1].smooth_acceleration);
+    }
+    s2.back() = sqr(blocks.back().safe_feedrate);
+    for (size_t i = blocks.size(); i-- > 0;)
+        s2[i] = std::min(s2[i], s2[i + 1] + 2.0f * blocks[i].distance * blocks[i].smooth_acceleration);
+    for (size_t i = 0; i < blocks.size(); ++i) {
+        GCodeProcessor::TimeBlock &b = blocks[i];
+        if (b.smooth_acceleration <= 0.0f)
+            continue;
+        const float cap = std::sqrt(0.5f * (s2[i] + s2[i + 1]) + b.distance * b.smooth_acceleration);
+        if (cap != b.smooth_cruise) {
+            b.smooth_cruise          = cap;
+            b.flags.recalculate      = true;
+        }
+    }
+}
 static void recalculate_trapezoids(std::vector<GCodeProcessor::TimeBlock>& blocks)
 {
     GCodeProcessor::TimeBlock* curr = nullptr;
@@ -595,8 +649,10 @@ void GCodeProcessor::TimeMachine::calculate_time(GCodeProcessorResult& result, P
     // Merge any previously buffered extra time with this call's extra time. Each
     // entry is applied, in order, to the first block matching its target move type
     // (EMoveType::Noop matches any block).
+    const bool synchronize_at_end = result.nonplanar && additional_time > 0.0f &&
+                                    target_move_type == EMoveType::Noop && blocks.size() > keep_last_n_blocks;
     AdditionalBuffer additional_buffer = m_additional_time_buffer;
-    if (additional_time > 0.0f)
+    if (additional_time > 0.0f && !synchronize_at_end)
         additional_buffer.emplace_back(target_move_type, additional_time);
     additional_buffer = merge_adjacent_additional_time_blocks(additional_buffer);
 
@@ -630,6 +686,8 @@ void GCodeProcessor::TimeMachine::calculate_time(GCodeProcessorResult& result, P
             motion_time = block.time();
         }
         double block_time = motion_time;
+if (result.nonplanar) block_time += host_feed.stall(block, time);
+if (synchronize_at_end && i + 1 == n_blocks_process) block_time += additional_time;
         if (additional_buffer_idx < additional_buffer.size()) {
             const EMoveType buf_move_type = additional_buffer[additional_buffer_idx].first;
             if (buf_move_type == EMoveType::Noop || buf_move_type == block.move_type) {
@@ -674,7 +732,7 @@ void GCodeProcessor::TimeMachine::calculate_time(GCodeProcessorResult& result, P
 
             if (EPSILON < block.trapezoid.accelerate_until && block.trapezoid.accelerate_until < block.distance - EPSILON) {
                 const float t = block.trapezoid.accelerate_until / block.distance;
-                const Vec3f position = lerp(prev_move.position, curr_move.position, t);
+                const Vec3f position = prev_move.position + t * (curr_move.position - prev_move.position);
                 if ((position - prev_move.position).norm() > EPSILON &&
                     (position - curr_move.position).norm() > EPSILON) {
                     const float delta_extruder = interpolate ? lerp(prev_move.delta_extruder, curr_move.delta_extruder, t) : curr_move.delta_extruder;
@@ -685,8 +743,9 @@ void GCodeProcessor::TimeMachine::calculate_time(GCodeProcessorResult& result, P
                     const float height = interpolate ? lerp(prev_move.height, curr_move.height, t) : curr_move.height;
                     // ORCA: Fix issue with flow rate changes being visualized incorrectly
                     const float mm3_per_mm = curr_move.mm3_per_mm;
-                    const float fan_speed = curr_move.fan_speed;
-                    const float temperature = interpolate ? lerp(prev_move.temperature, curr_move.temperature, t) : curr_move.temperature;
+                    const float fan_speed = result.state(curr_move).fan_speed;
+                    const float temperature = interpolate ? lerp(result.state(prev_move).temperature, result.state(curr_move).temperature, t) :
+                                                            result.state(curr_move).temperature;
                     actual_speed_moves.push_back({
                         block.move_id,
                         position,
@@ -705,7 +764,7 @@ void GCodeProcessor::TimeMachine::calculate_time(GCodeProcessorResult& result, P
             const bool has_deceleration = block.trapezoid.deceleration_distance(block.distance) > EPSILON;
             if (has_deceleration && block.trapezoid.decelerate_after > block.trapezoid.accelerate_until + EPSILON) {
                 const float t = block.trapezoid.decelerate_after / block.distance;
-                const Vec3f position = lerp(prev_move.position, curr_move.position, t);
+                const Vec3f position = prev_move.position + t * (curr_move.position - prev_move.position);
                 if ((position - prev_move.position).norm() > EPSILON &&
                     (position - curr_move.position).norm() > EPSILON) {
                     const float delta_extruder = interpolate ? lerp(prev_move.delta_extruder, curr_move.delta_extruder, t) : curr_move.delta_extruder;
@@ -716,8 +775,9 @@ void GCodeProcessor::TimeMachine::calculate_time(GCodeProcessorResult& result, P
                     const float height = interpolate ? lerp(prev_move.height, curr_move.height, t) : curr_move.height;
                     // ORCA: Fix issue with flow rate changes being visualized incorrectly
                     const float mm3_per_mm = curr_move.mm3_per_mm;
-                    const float fan_speed = curr_move.fan_speed;
-                    const float temperature = interpolate ? lerp(prev_move.temperature, curr_move.temperature, t) : curr_move.temperature;
+                    const float fan_speed = result.state(curr_move).fan_speed;
+                    const float temperature = interpolate ? lerp(result.state(prev_move).temperature, result.state(curr_move).temperature, t) :
+                                                            result.state(curr_move).temperature;
                     actual_speed_moves.push_back({
                         block.move_id,
                         position,
@@ -1320,7 +1380,7 @@ void GCodeProcessor::run_post_process()
                         char buf[128];
                         sprintf(buf, "; estimated first layer printing time (%s mode) = %s\n",
                                 (mode == PrintEstimatedStatistics::ETimeMode::Normal) ? "normal" : "silent",
-                                get_time_dhms(machine.prepare_time).c_str());
+                                get_time_dhms(machine.first_layer_time).c_str());
                         export_line.append_line(buf);
                         processed = true;
                     }
@@ -1542,7 +1602,7 @@ void GCodeProcessor::run_post_process()
                     BOOST_LOG_TRIVIAL(error) << warning;
                     // Orca todo
                     if (m_print != nullptr)
-                        m_print->active_step_add_warning(PrintStateBase::WarningLevel::CRITICAL, warning);
+                        m_print->active_step_add_warning(PrintStateBase::WarningLevel::CRITICAL, WarningCode{ "temperature_lines_suspect" }, warning);
                 }
                 export_line.insert_lines(
                     backtrace, cmd,
@@ -2264,10 +2324,10 @@ void GCodeProcessor::PreCoolingInjector::inject_cooling_heating_command(TimeProc
         return 0;
     };
 
-    auto adjust_iter = [&](std::vector<GCodeProcessorResult::MoveVertex>::const_iterator iter,
-                           const std::vector<GCodeProcessorResult::MoveVertex>::const_iterator& begin,
-                           const std::vector<GCodeProcessorResult::MoveVertex>::const_iterator& end,
-                           bool forward) -> std::vector<GCodeProcessorResult::MoveVertex>::const_iterator {
+    auto adjust_iter = [&](GCodeProcessorResult::Moves::const_iterator iter,
+                           const GCodeProcessorResult::Moves::const_iterator& begin,
+                           const GCodeProcessorResult::Moves::const_iterator& end,
+                           bool forward) -> GCodeProcessorResult::Moves::const_iterator {
         if (forward) {
             while (iter != end) {
                 unsigned current_id = iter->gcode_id;
@@ -2682,6 +2742,13 @@ void GCodeProcessorResult::reset() {
 
     // moves and lines_ends grow with the print: free them, as no reset result reuses the capacity.
     clear_and_shrink(moves);
+    move_states = { MoveState() };
+    joints.clear();
+    move_type_distances.fill(0.0f);
+    clearance.clear();
+    nonplanar = false;
+    clearance_report = {};
+    nonplanar_report = {};
     plate_mass = {};
     object_masses.clear();
     body_masses.clear();
@@ -2840,7 +2907,7 @@ void GCodeProcessor::register_commands()
         {"G3", [this](const GCodeReader::GCodeLine& line) { process_G2_G3(line, false); }}, // Move
         {"G4", [this](const GCodeReader::GCodeLine& line) { process_G4(line); }}, // Delay
 
-        {"G10", [this](const GCodeReader::GCodeLine& line) { process_G10(line); }}, // Retract
+        {"G10", [this](const GCodeReader::GCodeLine& line) { process_G10(line); }}, // Retract, or set tool temperature on RepRapFirmware
         {"G11", [this](const GCodeReader::GCodeLine& line) { process_G11(line); }}, // Unretract
 
         {"G20", [this](const GCodeReader::GCodeLine& line) { process_G20(line); }}, // Set Units to Inches
@@ -2854,6 +2921,8 @@ void GCodeProcessor::register_commands()
         {"G91", [this](const GCodeReader::GCodeLine& line) { process_G91(line); }}, // Set to Relative Positioning
         {"G92", [this](const GCodeReader::GCodeLine& line) { process_G92(line); }}, // Set Position
 
+        {"G93", [this](const GCodeReader::GCodeLine& line) { process_G93(line); }},
+        {"G94", [this](const GCodeReader::GCodeLine& line) { process_G94(line); }},
         {"M1", [this](const GCodeReader::GCodeLine& line) { process_M1(line); }}, // Sleep or Conditional stop
 
         {"M82", [this](const GCodeReader::GCodeLine& line) { process_M82(line); }}, // Set extruder to absolute mode
@@ -2984,7 +3053,8 @@ bool GCodeProcessor::check_multi_extruder_gcode_valid(const int                 
     std::map<int, std::map<int, GCodePosInfo>> gcode_path_pos; // object_id, filament_id, pos
     for (const GCodeProcessorResult::MoveVertex &move : m_result.moves) {
         // sometimes, the start line extrude was outside the edge of plate a little, this is allowed, so do not include into the gcode_path_pos
-        if (move.type == EMoveType::Extrude /* && move.extrusion_role != ExtrusionRole::erFlush || move.type == EMoveType::Travel*/) {
+        const int object_label_id = move.object_label_id;
+        if (move.type == EMoveType::Extrude ) {
             const Vec3d cp = compare_pos(move);
             // For belt printers we read Z from the inverse-transformed position
             // (post-origin-snap, pre-machine-frame).  Otherwise keep the
@@ -2992,12 +3062,12 @@ bool GCodeProcessor::check_multi_extruder_gcode_valid(const int                 
             // non-belt behaviour is bit-for-bit unchanged.
             const float z_for_height = machine_frame_active ? float(cp.z()) : move.print_z;
             if (move.extrusion_role == ExtrusionRole::erCustom) {
-                gcode_path_pos[move.object_label_id][int(move.extruder_id)].pos_custom.emplace_back(to_2d(cp));
-                gcode_path_pos[move.object_label_id][int(move.extruder_id)].max_print_z_custom =
-                    std::max(gcode_path_pos[move.object_label_id][int(move.extruder_id)].max_print_z_custom, z_for_height);
+                gcode_path_pos[object_label_id][int(move.extruder_id)].pos_custom.emplace_back(to_2d(cp));
+                gcode_path_pos[object_label_id][int(move.extruder_id)].max_print_z_custom =
+                    std::max(gcode_path_pos[object_label_id][int(move.extruder_id)].max_print_z_custom, z_for_height);
             } else {
-                gcode_path_pos[move.object_label_id][int(move.extruder_id)].pos.emplace_back(to_2d(cp));
-                gcode_path_pos[move.object_label_id][int(move.extruder_id)].max_print_z = std::max(gcode_path_pos[move.object_label_id][int(move.extruder_id)].max_print_z,
+                gcode_path_pos[object_label_id][int(move.extruder_id)].pos.emplace_back(to_2d(cp));
+                gcode_path_pos[object_label_id][int(move.extruder_id)].max_print_z = std::max(gcode_path_pos[object_label_id][int(move.extruder_id)].max_print_z,
                                                                                                    z_for_height);
             }
         }
@@ -3289,6 +3359,10 @@ void GCodeProcessor::apply_config(const PrintConfig& config)
     if (z_offset != nullptr)
         m_z_offset = z_offset->value;
 
+    if (config.nonplanar_kinematics.value != RotaryLayout::None) {
+        m_tool_kinematics = make_tool_kinematics(config);
+        m_tool_kinematics->inverse({ Vec3d::Zero(), Vec3d::UnitZ() }, nullptr, m_joints);
+    }
 }
 
 void GCodeProcessor::apply_config(const DynamicPrintConfig& config)
@@ -3717,11 +3791,33 @@ void GCodeProcessor::apply_config(const DynamicPrintConfig& config)
     // result so the multi-nozzle device GUI can map filaments to physical nozzles. The normal
     // streaming export uses the PrintConfig overload and hands the live grouping over separately, so
     // it is intentionally not touched here.
+    if (const auto *layout = config.option<ConfigOptionEnum<RotaryLayout>>("nonplanar_kinematics");
+        layout != nullptr && layout->value != RotaryLayout::None) {
+        PrintConfig print_config;
+        print_config.apply(config, true);
+        m_tool_kinematics = make_tool_kinematics(print_config);
+        m_tool_kinematics->inverse({ Vec3d::Zero(), Vec3d::UnitZ() }, nullptr, m_joints);
+    }
     ensure_nozzle_group_result(static_cast<int>(m_result.filaments_count));
 }
 
 void GCodeProcessor::reset()
 {
+    m_tool_kinematics.reset();
+    m_joints        = JointPose();
+    m_rotary_position_known_axes = 0;
+    m_inverse_time  = false;
+    m_joint_delta = JointPose();
+    m_joint_feed = 0.;
+    m_rotary_acceleration = {};
+    m_rotary_jerk = {};
+    m_native_road_id = UINT32_MAX;
+    m_wave_object = -1;
+    m_nonplanar_patch_shell = 0xFF;
+    m_nonplanar_patch = -1;
+    m_nonplanar_band = -1;
+    m_nonplanar_feed_interval = 0.f;
+    m_klipper_min_cruise_ratio = 0.5f;
     m_units = EUnits::Millimeters;
     m_global_positioning_type = EPositioningType::Absolute;
     m_e_local_positioning_type = EPositioningType::Absolute;
@@ -3763,6 +3859,7 @@ void GCodeProcessor::reset()
     m_mm3_per_mm = 0.0f;
     m_travel_dist = 0.0f;
     m_fan_speed = 0.0f;
+    m_pressure_advance = 0.0f;
     m_z_offset = 0.0f;
 
     m_extrusion_role = erNone;
@@ -3819,6 +3916,8 @@ void GCodeProcessor::reset()
     m_result.reset();
     m_result.id = ++s_result_id;
 
+    m_move_state_ids = { { m_result.move_states.front(), 0 } };
+    m_recent_move_states = { 0, 0 };
     m_last_default_color_id = 0;
 
     m_options_z_corrector.reset();
@@ -4027,6 +4126,11 @@ void GCodeProcessor::finalize(bool post_process)
     update_exclusion_volume_path_check_result();
     //BBS: update slice warning
     update_slice_warnings();
+std::unordered_map<unsigned int, float> layer_times;
+for (const auto &move : m_result.moves)
+    layer_times[move.layer_id] += move.time[static_cast<size_t>(PrintEstimatedStatistics::ETimeMode::Normal)];
+for (auto &move : m_result.moves)
+    move.layer_duration = layer_times[move.layer_id];
 }
 
 double GCodeProcessor::get_time(PrintEstimatedStatistics::ETimeMode mode) const
@@ -4427,6 +4531,14 @@ void GCodeProcessor::process_tags(const std::string_view comment, bool producers
         return;
 
     // extrusion role tag
+    constexpr std::string_view road_tag = "_NATIVE_ROAD_ID=";
+    if (boost::starts_with(comment, road_tag)) {
+        const auto value = comment.substr(road_tag.size());
+        uint32_t id = UINT32_MAX;
+        const auto parsed = std::from_chars(value.data(), value.data() + value.size(), id);
+        m_native_road_id = parsed.ec == std::errc() && parsed.ptr == value.data() + value.size() ? id : UINT32_MAX;
+        return;
+    }
     if (boost::starts_with(comment, reserved_tag(ETags::Role))) {
         set_extrusion_role(ExtrusionEntity::string_to_role(comment.substr(reserved_tag(ETags::Role).length())));
         if (m_extrusion_role == erExternalPerimeter)
@@ -4436,6 +4548,28 @@ void GCodeProcessor::process_tags(const std::string_view comment, bool producers
     }
 
     // ; OBJECT_ID  start
+    if (boost::starts_with(comment, "_NONPLANAR_BEGIN")) {
+        auto value = [comment](std::string_view key, int missing) {
+            const size_t pos = comment.find(key);
+            return pos == comment.npos ? missing : std::atoi(std::string(comment.substr(pos + key.size())).c_str());
+        };
+        m_result.nonplanar = true;
+        m_wave_object = value("wave=", -1);
+        m_nonplanar_patch_shell = static_cast<unsigned char>(std::clamp(value("shell=", 0), 0, 0xFE));
+        m_nonplanar_patch       = static_cast<short>(std::clamp(value("patch=", -1), -1, 0x7FFF));
+        m_nonplanar_band        = static_cast<signed char>(std::clamp(value("band=", -1), -1, 0x7F));
+        const size_t rate_pos = comment.find("rate=");
+        const double rate     = rate_pos == comment.npos ? 0. : std::atof(std::string(comment.substr(rate_pos + 5)).c_str());
+        m_nonplanar_feed_interval = rate > 0. && m_flavor != gcfKlipper ? float(1. / rate) : 0.f;
+        return;
+    }
+    if (boost::starts_with(comment, "_NONPLANAR_END")) {
+        m_wave_object = -1;
+        m_nonplanar_patch_shell = 0xFF;
+        m_nonplanar_patch       = -1;
+        m_nonplanar_band        = -1;
+        return;
+    }
     if (boost::starts_with(comment, " start printing object")) {
         m_object_label_id = get_object_label_id(comment);
         return;
@@ -5205,6 +5339,10 @@ void GCodeProcessor::update_position_known_from_move(const GCodeReader::GCodeLin
 
 void GCodeProcessor::process_G1(const GCodeReader::GCodeLine& line, const std::optional<unsigned int>& remaining_internal_g1_lines)
 {
+    if (m_tool_kinematics) {
+        process_rotary_G1(line);
+        return;
+    }
     std::array<std::optional<double>, 4> g1_axes = { std::nullopt, std::nullopt, std::nullopt, std::nullopt };
     if (line.has_x()) g1_axes[X] = (double)line.x();
     if (line.has_y()) g1_axes[Y] = (double)line.y();
@@ -5223,6 +5361,52 @@ void GCodeProcessor::process_G1(const GCodeReader::GCodeLine& line, const std::o
     process_G1(g1_axes, g1_feedrate);
 }
 
+void GCodeProcessor::process_rotary_G1(const GCodeReader::GCodeLine& line)
+{
+    const ToolKinematics &kin      = *m_tool_kinematics;
+    const bool            relative = m_global_positioning_type == EPositioningType::Relative;
+    const bool            from_unknown = m_rotary_position_known_axes != 7;
+    if (!relative)
+        for (int i = 0; i < 3; ++i)
+            if (line.has(Axis(i))) m_rotary_position_known_axes |= 1 << i;
+    const double          scale    = (m_units == EUnits::Inches) ? double(INCHES_TO_MM) : 1.0;
+    JointPose             joints   = m_joints;
+    for (int i = 0; i < 3; ++i)
+        if (line.has(Axis(i)))
+            joints.xyz[i] = (relative ? joints.xyz[i] : 0.) + scale * line.value(Axis(i));
+    for (int i = 0; i < 2; ++i)
+        if (float v; line.has_value(kin.rotary_axes()[i].letter, v))
+            joints.rot[i] = (relative ? joints.rot[i] : 0.) + v;
+    m_joint_delta.xyz = joints.xyz - m_joints.xyz;
+    for (int i = 0; i < 2; ++i)
+        m_joint_delta.rot[i] = joints.rot[i] - m_joints.rot[i];
+    if (line.has_f())
+        m_joint_feed = line.f();
+    const Vec3d from = kin.forward(m_joints).tip;
+    const Vec3d to   = kin.forward(joints).tip;
+    m_joints         = joints;
+
+    std::array<std::optional<double>, 4> g1_axes;
+    for (int i = 0; i < 3; ++i)
+        g1_axes[i] = (relative ? to[i] - from[i] : to[i] - m_origin[i]) / scale;
+    if (line.has_e())
+        g1_axes[E] = (double)line.e();
+    std::optional<double> g1_feedrate;
+    if (line.has_f()) {
+        if (! m_inverse_time)
+            g1_feedrate = (double)line.f();
+        else if (const double length = (to - from).norm(); length > EPSILON)
+            g1_feedrate = length * line.f();
+    }
+    const size_t previous_moves = m_result.moves.size();
+    process_G1(g1_axes, g1_feedrate);
+    if (m_joint_delta.rot[0] != 0. || m_joint_delta.rot[1] != 0.)
+        m_result.nonplanar = true;
+    for (size_t i = previous_moves; i < m_result.moves.size(); ++i) {
+        m_result.moves[i].clearance_pose_known = m_rotary_position_known_axes == 7;
+        m_result.moves[i].clearance_from_unknown = from_unknown;
+    }
+}
 void GCodeProcessor::process_G1(const std::array<std::optional<double>, 4>& axes, const std::optional<double>& feedrate,
     G1DiscretizationOrigin origin, const std::optional<unsigned int>& remaining_internal_g1_lines)
 {
@@ -5291,10 +5475,13 @@ void GCodeProcessor::process_G1(const std::array<std::optional<double>, 4>& axes
     }
 
     // no displacement, return
-    if (max_abs_delta == 0.0f)
+    if (max_abs_delta == 0.0f && (!m_tool_kinematics ||
+        (m_joint_delta.xyz.isZero() && m_joint_delta.rot[0] == 0. && m_joint_delta.rot[1] == 0.)))
         return;
 
     EMoveType type = move_type(delta_pos);
+    if (type == EMoveType::Noop && m_tool_kinematics)
+        type = EMoveType::Travel;
     const float delta_xyz = std::sqrt(sqr(delta_pos[X]) + sqr(delta_pos[Y]) + sqr(delta_pos[Z]));
     m_travel_dist = delta_xyz;
 
@@ -5407,19 +5594,27 @@ void GCodeProcessor::process_G1(const std::array<std::optional<double>, 4>& axes
     }
 
     // time estimate section
-    auto move_length = [](const AxisCoords& delta_pos) {
-        float sq_xyz_length = sqr(delta_pos[X]) + sqr(delta_pos[Y]) + sqr(delta_pos[Z]);
-        return (sq_xyz_length > 0.0f) ? std::sqrt(sq_xyz_length) : std::abs(delta_pos[E]);
+    AxisCoords time_delta = delta_pos;
+    if (m_tool_kinematics)
+        for (int axis = 0; axis < 3; ++axis)
+            time_delta[axis] = float(m_joint_delta.xyz[axis]);
+    auto move_length = [](const AxisCoords& time_delta) {
+        float sq_xyz_length = sqr(time_delta[X]) + sqr(time_delta[Y]) + sqr(time_delta[Z]);
+        return (sq_xyz_length > 0.0f) ? std::sqrt(sq_xyz_length) : std::abs(time_delta[E]);
     };
 
-    auto is_extrusion_only_move = [](const AxisCoords& delta_pos) {
-        return delta_pos[X] == 0.0f && delta_pos[Y] == 0.0f && delta_pos[Z] == 0.0f && delta_pos[E] != 0.0f;
+    auto is_extrusion_only_move = [](const AxisCoords& time_delta) {
+        return time_delta[X] == 0.0f && time_delta[Y] == 0.0f && time_delta[Z] == 0.0f && time_delta[E] != 0.0f;
     };
 
-    float distance = move_length(delta_pos);
+    float distance = move_length(time_delta);
+    if (m_tool_kinematics && m_joint_delta.xyz.norm() < EPSILON &&
+        (m_joint_delta.rot[0] != 0. || m_joint_delta.rot[1] != 0.))
+        distance = float(std::hypot(m_joint_delta.rot[0], m_joint_delta.rot[1]));
     assert(distance != 0.0f);
     float inv_distance = 1.0f / distance;
 
+    const bool bambu = m_print != nullptr && m_print->is_BBL_printer();
     for (size_t i = 0; i < static_cast<size_t>(PrintEstimatedStatistics::ETimeMode::Count); ++i) {
         TimeMachine& machine = m_time_processor.machines[i];
         if (!machine.enabled)
@@ -5429,20 +5624,23 @@ void GCodeProcessor::process_G1(const std::array<std::optional<double>, 4>& axes
         TimeMachine::State& prev = machine.prev;
         std::vector<TimeBlock>& blocks = machine.blocks;
 
-        curr.feedrate = (delta_pos[E] == 0.0f) ?
+        curr.feedrate = (time_delta[E] == 0.0f) ?
             minimum_travel_feedrate(static_cast<PrintEstimatedStatistics::ETimeMode>(i), m_feedrate) :
             minimum_feedrate(static_cast<PrintEstimatedStatistics::ETimeMode>(i), m_feedrate);
 
         //BBS: calculeta enter and exit direction
-        curr.enter_direction = { static_cast<float>(delta_pos[X]), static_cast<float>(delta_pos[Y]), static_cast<float>(delta_pos[Z]) };
+        if (m_tool_kinematics)
+            curr.feedrate = float(m_inverse_time ? distance * m_joint_feed / 60. : m_joint_feed / 60.);
+
+        curr.enter_direction = { static_cast<float>(time_delta[X]), static_cast<float>(time_delta[Y]), static_cast<float>(time_delta[Z]) };
         float norm = curr.enter_direction.norm();
-        if (!is_extrusion_only_move(delta_pos))
+        if (norm > 0.f)
             curr.enter_direction = curr.enter_direction / norm;
         curr.exit_direction = curr.enter_direction;
-        curr.jd_unit_vec = Vec4f(static_cast<float>(delta_pos[X]),
-                                 static_cast<float>(delta_pos[Y]),
-                                 static_cast<float>(delta_pos[Z]),
-                                 static_cast<float>(delta_pos[E])).normalized();
+        curr.jd_unit_vec = Vec4f(static_cast<float>(time_delta[X]),
+                                 static_cast<float>(time_delta[Y]),
+                                 static_cast<float>(time_delta[Z]),
+                                 static_cast<float>(time_delta[E])).normalized();
 
         TimeBlock block;
         block.move_type = type;
@@ -5461,6 +5659,11 @@ void GCodeProcessor::process_G1(const std::array<std::optional<double>, 4>& axes
 
         //BBS: limite the cruise according to centripetal acceleration
         //Only need to handle when both prev and curr segment has movement in x-y plane
+        block.flags.nonplanar = m_nonplanar_patch_shell != 0xFF;
+        block.feed_interval = m_nonplanar_feed_interval;
+        block.flags.arc_continuation = origin == G1DiscretizationOrigin::G2G3 && !m_arc_first_block;
+        if (origin == G1DiscretizationOrigin::G2G3)
+            m_arc_first_block = false;
         if (m_flavor != gcfKlipper && (prev.exit_direction(0) != 0.0f || prev.exit_direction(1) != 0.0f) &&
             (curr.enter_direction(0) != 0.0f || curr.enter_direction(1) != 0.0f)) {
             Vec3f v1 = prev.exit_direction;
@@ -5479,7 +5682,7 @@ void GCodeProcessor::process_G1(const std::array<std::optional<double>, 4>& axes
                 float cross = v1(0) * v2(1) - v1(1) * v2(0);
                 float angle = float(atan2(double(cross), double(dot)));
                 float sin_theta_2 = sqrt((1.0f - cos(angle)) * 0.5f);
-                float r = sqrt(sqr(delta_pos[X]) + sqr(delta_pos[Y])) * 0.5 / sin_theta_2;
+                float r = sqrt(sqr(time_delta[X]) + sqr(time_delta[Y])) * 0.5 / sin_theta_2;
                 float acc = get_acceleration(static_cast<PrintEstimatedStatistics::ETimeMode>(i));
                 curr.feedrate = std::min(curr.feedrate, sqrt(acc * r));
             }
@@ -5497,7 +5700,7 @@ void GCodeProcessor::process_G1(const std::array<std::optional<double>, 4>& axes
         // calculates block cruise feedrate
         float min_feedrate_factor = 1.0f;
         for (unsigned char a = X; a <= E; ++a) {
-            curr.axis_feedrate[a] = curr.feedrate * delta_pos[a] * inv_distance;
+            curr.axis_feedrate[a] = curr.feedrate * time_delta[a] * inv_distance;
             if (a == E)
                 curr.axis_feedrate[a] *= machine.extrude_factor_override_percentage;
 
@@ -5509,6 +5712,13 @@ void GCodeProcessor::process_G1(const std::array<std::optional<double>, 4>& axes
             }
         }
         //BBS: update curr.feedrate
+        if (m_tool_kinematics)
+            for (int axis = 0; axis < 2; ++axis) {
+                const double rate = std::abs(curr.feedrate * m_joint_delta.rot[axis] * inv_distance);
+                const double limit = m_tool_kinematics->rotary_axes()[axis].max_speed_deg_s;
+                if (rate > 0. && limit > 0.)
+                    min_feedrate_factor = std::min(min_feedrate_factor, float(limit / rate));
+            }
         curr.feedrate *= min_feedrate_factor;
         block.feedrate_profile.cruise = curr.feedrate;
 
@@ -5531,7 +5741,7 @@ void GCodeProcessor::process_G1(const std::array<std::optional<double>, 4>& axes
             acceleration =
                 (m_flavor == gcfKlipper) ? get_acceleration(static_cast<PrintEstimatedStatistics::ETimeMode>(i)) :
                 (type == EMoveType::Travel) ? get_travel_acceleration(static_cast<PrintEstimatedStatistics::ETimeMode>(i)) :
-                (is_extrusion_only_move(delta_pos) ?
+            (is_extrusion_only_move(time_delta) ?
                     get_retract_acceleration(static_cast<PrintEstimatedStatistics::ETimeMode>(i)) :
                     get_acceleration(static_cast<PrintEstimatedStatistics::ETimeMode>(i)));
 
@@ -5548,6 +5758,13 @@ void GCodeProcessor::process_G1(const std::array<std::optional<double>, 4>& axes
                 acceleration = axis_max_acceleration / (std::abs(delta_pos[a]) * inv_distance);
         }
 
+        if (m_tool_kinematics)
+            for (int axis = 0; axis < 2; ++axis) {
+                const float component = float(std::abs(m_joint_delta.rot[axis]) * inv_distance);
+                if (component > 0.f && m_rotary_acceleration[axis] > 0.f)
+                    acceleration = std::min(acceleration, m_rotary_acceleration[axis] / component);
+                curr.rotary_feedrate[axis] = float(curr.feedrate * m_joint_delta.rot[axis] * inv_distance);
+            }
         block.acceleration = acceleration;
         if (m_flavor == gcfKlipper) {
             block.junction_deviation = get_junction_deviation(static_cast<PrintEstimatedStatistics::ETimeMode>(i), acceleration);
@@ -5557,13 +5774,15 @@ void GCodeProcessor::process_G1(const std::array<std::optional<double>, 4>& axes
             block.mcr_delta_v2 = 2.0f * distance * std::min(acceleration, cruise_acceleration);
         }
 
+if (m_flavor == gcfKlipper && m_result.nonplanar) block.smooth_acceleration = std::min(acceleration, get_acceleration(static_cast<PrintEstimatedStatistics::ETimeMode>(i)) * (1.0f - m_klipper_min_cruise_ratio));
         static const float PREVIOUS_FEEDRATE_THRESHOLD = 0.0001f;
         const bool has_prev_move = !blocks.empty() && prev.feedrate > PREVIOUS_FEEDRATE_THRESHOLD;
 
         // Orca: junction deviation where the firmware uses it (Klipper always, Marlin 2 with M205 J).
         // Negative leaves the classic jerk path below unchanged.
         const float vmax_junction_jd = calc_vmax_junction_deviation(block, prev, curr, has_prev_move,
-                                                                    static_cast<PrintEstimatedStatistics::ETimeMode>(i));
+                                                                    static_cast<PrintEstimatedStatistics::ETimeMode>(i),
+                                                                    blocks.empty() ? nullptr : &blocks.back());
         const bool use_junction_deviation = vmax_junction_jd >= 0.0f;
 
         // calculates block exit feedrate. Junction deviation has no per axis jerk floor, so a move is
@@ -5574,10 +5793,16 @@ void GCodeProcessor::process_G1(const std::array<std::optional<double>, 4>& axes
             for (unsigned char a = X; a <= E; ++a) {
                 float axis_max_jerk = get_axis_max_jerk(static_cast<PrintEstimatedStatistics::ETimeMode>(i), static_cast<Axis>(a));
                 if (curr.abs_axis_feedrate[a] > axis_max_jerk)
-                    curr.safe_feedrate = std::min(curr.safe_feedrate, axis_max_jerk);
+                    curr.safe_feedrate = std::min(curr.safe_feedrate, m_marlin_junctions ?
+                        float(block.feedrate_profile.cruise * axis_max_jerk / curr.abs_axis_feedrate[a]) : axis_max_jerk);
             }
         }
 
+        if (m_tool_kinematics)
+            for (int axis = 0; axis < 2; ++axis)
+                if (m_rotary_jerk[axis] > 0.f && std::abs(curr.rotary_feedrate[axis]) > m_rotary_jerk[axis])
+                    curr.safe_feedrate = std::min(curr.safe_feedrate,
+                        curr.feedrate * m_rotary_jerk[axis] / std::abs(curr.rotary_feedrate[axis]));
         block.feedrate_profile.exit = curr.safe_feedrate;
 
         // calculates block entry feedrate
@@ -5598,15 +5823,28 @@ void GCodeProcessor::process_G1(const std::array<std::optional<double>, 4>& axes
                     if (prev_speed_larger)
                         exit_v *= smaller_speed_factor;
                     Vec3f entry_v = block.feedrate_profile.cruise * (curr.enter_direction);
+                    Vec3f max_xyz_jerk_v = get_xyz_max_jerk(static_cast<PrintEstimatedStatistics::ETimeMode>(i));
+                    if (!m_marlin_junctions) {
                     Vec3f jerk_v = entry_v - exit_v;
                     jerk_v = Vec3f(abs(jerk_v.x()), abs(jerk_v.y()), abs(jerk_v.z()));
-                    Vec3f max_xyz_jerk_v = get_xyz_max_jerk(static_cast<PrintEstimatedStatistics::ETimeMode>(i));
-
-                    for (size_t i = 0; i < 3; i++)
-                    {
-                        if (jerk_v[i] > max_xyz_jerk_v[i]) {
-                            v_factor *= max_xyz_jerk_v[i] / jerk_v[i];
+                        for (size_t k = 0; k < 3; k++)
+                            if (jerk_v[k] > max_xyz_jerk_v[k]) {
+                                v_factor *= max_xyz_jerk_v[k] / jerk_v[k];
                             jerk_v *= v_factor;
+                            limited = true;
+                        }
+                    }
+                    for (size_t k = 0; m_marlin_junctions && k < 3; k++) {
+                        float v_exit = exit_v[k], v_entry = entry_v[k];
+                        if (limited) {
+                            v_exit *= v_factor;
+                            v_entry *= v_factor;
+                        }
+                        const float jerk = bambu ? std::abs(v_entry - v_exit) :
+                                           (v_exit > v_entry) ? ((v_entry > 0.0f || v_exit < 0.0f) ? v_exit - v_entry : std::max(v_exit, -v_entry)) :
+                                                                ((v_entry < 0.0f || v_exit > 0.0f) ? v_entry - v_exit : std::max(-v_exit, v_entry));
+                        if (jerk > max_xyz_jerk_v[k]) {
+                            v_factor *= max_xyz_jerk_v[k] / jerk;
                             limited = true;
                         }
                     }
@@ -5650,6 +5888,17 @@ void GCodeProcessor::process_G1(const std::array<std::optional<double>, 4>& axes
                 }
             }
 
+            if (m_tool_kinematics)
+                for (int axis = 0; axis < 2; ++axis) {
+                    float v_exit = prev.rotary_feedrate[axis] * (prev_speed_larger ? smaller_speed_factor : 1.f);
+                    float v_entry = curr.rotary_feedrate[axis];
+                    const float jerk = v_exit * v_entry >= 0.f ? std::abs(v_entry - v_exit) :
+                                                                               std::max(std::abs(v_exit), std::abs(v_entry));
+                    if (m_rotary_jerk[axis] > 0.f && jerk * v_factor > m_rotary_jerk[axis]) {
+                        v_factor = m_rotary_jerk[axis] / jerk;
+                        limited = true;
+                    }
+                }
             if (limited)
                 vmax_junction *= v_factor;
 
@@ -5842,6 +6091,7 @@ void GCodeProcessor::process_VG1(const GCodeReader::GCodeLine& line)
     assert(distance != 0.0f);
     float inv_distance = 1.0f / distance;
 
+    const bool bambu = m_print != nullptr && m_print->is_BBL_printer();
     for (size_t i = 0; i < static_cast<size_t>(PrintEstimatedStatistics::ETimeMode::Count); ++i) {
         TimeMachine& machine = m_time_processor.machines[i];
         if (!machine.enabled)
@@ -5881,8 +6131,13 @@ void GCodeProcessor::process_VG1(const GCodeReader::GCodeLine& line)
 
         //BBS: limite the cruise according to centripetal acceleration
         //Only need to handle when both prev and curr segment has movement in x-y plane
-        if ((prev.exit_direction(0) != 0.0f || prev.exit_direction(1) != 0.0f) &&
-            (curr.enter_direction(0) != 0.0f || curr.enter_direction(1) != 0.0f)) {
+        block.flags.nonplanar = m_nonplanar_patch_shell != 0xFF;
+        block.feed_interval = m_nonplanar_feed_interval;
+
+        if ((!m_marlin_junctions || bambu) &&
+            (prev.exit_direction(0) != 0.0f || prev.exit_direction(1) != 0.0f) &&
+            (curr.enter_direction(0) != 0.0f || curr.enter_direction(1) != 0.0f) &&
+            std::hypot(delta_pos[X], delta_pos[Y]) > 1e-4) {
             Vec3f v1 = prev.exit_direction;
             v1(2, 0) = 0.0f;
             v1.normalize();
@@ -5945,13 +6200,17 @@ void GCodeProcessor::process_VG1(const GCodeReader::GCodeLine& line)
 
         block.acceleration = acceleration;
 
+        if (m_flavor == gcfKlipper)
+            block.smooth_acceleration = std::min(acceleration, get_acceleration(static_cast<PrintEstimatedStatistics::ETimeMode>(i)) *
+                                                                   (1.0f - m_klipper_min_cruise_ratio));
         static const float PREVIOUS_FEEDRATE_THRESHOLD = 0.0001f;
         const bool has_prev_move = !blocks.empty() && prev.feedrate > PREVIOUS_FEEDRATE_THRESHOLD;
 
         // Orca: junction deviation where the firmware uses it (Klipper always, Marlin 2 with M205 J).
         // Negative leaves the classic jerk path below unchanged.
         const float vmax_junction_jd = calc_vmax_junction_deviation(block, prev, curr, has_prev_move,
-                                                                    static_cast<PrintEstimatedStatistics::ETimeMode>(i));
+                                                                    static_cast<PrintEstimatedStatistics::ETimeMode>(i),
+                                                                    blocks.empty() ? nullptr : &blocks.back());
         const bool use_junction_deviation = vmax_junction_jd >= 0.0f;
 
         // calculates block exit feedrate. Junction deviation has no per axis jerk floor, so a move is
@@ -5962,7 +6221,8 @@ void GCodeProcessor::process_VG1(const GCodeReader::GCodeLine& line)
             for (unsigned char a = X; a <= E; ++a) {
                 float axis_max_jerk = get_axis_max_jerk(static_cast<PrintEstimatedStatistics::ETimeMode>(i), static_cast<Axis>(a));
                 if (curr.abs_axis_feedrate[a] > axis_max_jerk)
-                    curr.safe_feedrate = std::min(curr.safe_feedrate, axis_max_jerk);
+                    curr.safe_feedrate = std::min(curr.safe_feedrate, m_marlin_junctions ?
+                        float(block.feedrate_profile.cruise * axis_max_jerk / curr.abs_axis_feedrate[a]) : axis_max_jerk);
             }
         }
 
@@ -5986,15 +6246,28 @@ void GCodeProcessor::process_VG1(const GCodeReader::GCodeLine& line)
                     if (prev_speed_larger)
                         exit_v *= smaller_speed_factor;
                     Vec3f entry_v = block.feedrate_profile.cruise * (curr.enter_direction);
+                    Vec3f max_xyz_jerk_v = get_xyz_max_jerk(static_cast<PrintEstimatedStatistics::ETimeMode>(i));
+                    if (!m_marlin_junctions) {
                     Vec3f jerk_v = entry_v - exit_v;
                     jerk_v = Vec3f(abs(jerk_v.x()), abs(jerk_v.y()), abs(jerk_v.z()));
-                    Vec3f max_xyz_jerk_v = get_xyz_max_jerk(static_cast<PrintEstimatedStatistics::ETimeMode>(i));
-
-                    for (size_t i = 0; i < 3; i++)
-                    {
-                        if (jerk_v[i] > max_xyz_jerk_v[i]) {
-                            v_factor *= max_xyz_jerk_v[i] / jerk_v[i];
+                        for (size_t k = 0; k < 3; k++)
+                            if (jerk_v[k] > max_xyz_jerk_v[k]) {
+                                v_factor *= max_xyz_jerk_v[k] / jerk_v[k];
                             jerk_v *= v_factor;
+                            limited = true;
+                        }
+                    }
+                    for (size_t k = 0; m_marlin_junctions && k < 3; k++) {
+                        float v_exit = exit_v[k], v_entry = entry_v[k];
+                        if (limited) {
+                            v_exit *= v_factor;
+                            v_entry *= v_factor;
+                        }
+                        const float jerk = bambu ? std::abs(v_entry - v_exit) :
+                                           (v_exit > v_entry) ? ((v_entry > 0.0f || v_exit < 0.0f) ? v_exit - v_entry : std::max(v_exit, -v_entry)) :
+                                                                ((v_entry < 0.0f || v_exit > 0.0f) ? v_entry - v_exit : std::max(-v_exit, v_entry));
+                        if (jerk > max_xyz_jerk_v[k]) {
+                            v_factor *= max_xyz_jerk_v[k] / jerk;
                             limited = true;
                         }
                     }
@@ -6200,6 +6473,7 @@ void GCodeProcessor::process_G2_G3(const GCodeReader::GCodeLine& line, bool cloc
     if (travel_length < 0.001)
         return;
 
+    m_arc_first_block = true;
     auto adjust_target = [this](const AxisCoords& target, const AxisCoords& prev_position) {
         AxisCoords ret = target;
         if (m_global_positioning_type == EPositioningType::Relative) {
@@ -6398,6 +6672,20 @@ void GCodeProcessor::process_G29(const GCodeReader::GCodeLine& line)
 
 void GCodeProcessor::process_G10(const GCodeReader::GCodeLine& line)
 {
+    // Orca: RepRapFirmware's G10 with parameters sets tool temperatures, offsets or workplaces, only a bare G10 retracts
+    if (m_flavor == gcfRepRapFirmware &&
+        (line.has('P') || line.has('R') || line.has('S') || line.has('L') || line.has_x() || line.has_y() || line.has_z())) {
+        float new_temp;
+        if (line.has_value('S', new_temp)) {
+            float tool;
+            const int filament_id = line.has_value('P', tool) ? static_cast<int>(tool) : get_filament_id();
+            // Orca: RRF turns a heater off with a negative temperature
+            if (filament_id >= 0 && filament_id < static_cast<int>(m_extruder_temps.size()))
+                m_extruder_temps[filament_id] = std::max(new_temp, 0.f);
+        }
+        return;
+    }
+
     // Emulate G1 retract, decrement G1 count as it's will be incremented in process_G1, but it's fake G1
     GCodeReader::GCodeLine g10;
     g10.set(Axis::E, -this->m_parser.config().retraction_length.get_at(m_extruder_id));
@@ -6482,6 +6770,7 @@ static std::array<bool, 3> g28_homed_axes(const GCodeReader::GCodeLine &line)
 
 void GCodeProcessor::process_G28(const GCodeReader::GCodeLine& line)
 {
+    const size_t previous_moves = m_result.moves.size();
     std::string_view cmd = line.cmd();
     std::string new_line_raw = { cmd.data(), cmd.size() };
     const std::array<bool, 3> homed = g28_homed_axes(line);
@@ -6513,6 +6802,11 @@ void GCodeProcessor::process_G28(const GCodeReader::GCodeLine& line)
             m_axis_position_known[axis] = false;
             m_axis_origin_known[axis] = true;
         }
+    }
+    if (m_tool_kinematics) {
+        m_rotary_position_known_axes = 0;
+        for (size_t i = previous_moves; i < m_result.moves.size(); ++i)
+            m_result.moves[i].clearance_pose_known = false;
     }
 }
 
@@ -6754,6 +7048,10 @@ void GCodeProcessor::process_M191(const GCodeReader::GCodeLine& line)
 void GCodeProcessor::process_M201(const GCodeReader::GCodeLine& line)
 {
     // see http://reprap.org/wiki/G-code#M201:_Set_max_printing_acceleration
+    if (m_tool_kinematics)
+        for (int axis = 0; axis < 2; ++axis)
+            if (float value; line.has_value(m_tool_kinematics->rotary_axes()[axis].letter, value))
+                m_rotary_acceleration[axis] = std::max(0.f, value);
     float factor = ((m_flavor != gcfRepRapSprinter && m_flavor != gcfRepRapFirmware) && m_units == EUnits::Inches) ? INCHES_TO_MM : 1.0f;
 
     // The arrays are slot-major ([slot*2 + mode]); a firmware M201 changes the machine's live
@@ -6856,6 +7154,10 @@ void GCodeProcessor::process_M204(const GCodeReader::GCodeLine& line)
 
 void GCodeProcessor::process_M205(const GCodeReader::GCodeLine& line)
 {
+    if (m_tool_kinematics)
+        for (int axis = 0; axis < 2; ++axis)
+            if (float value; line.has_value(m_tool_kinematics->rotary_axes()[axis].letter, value))
+                m_rotary_jerk[axis] = std::max(0.f, value);
     for (size_t i = 0; i < static_cast<size_t>(PrintEstimatedStatistics::ETimeMode::Count); ++i) {
         if (static_cast<PrintEstimatedStatistics::ETimeMode>(i) == PrintEstimatedStatistics::ETimeMode::Normal ||
             m_time_processor.machine_envelope_processing_enabled) {
@@ -6933,6 +7235,18 @@ void GCodeProcessor::process_SET_VELOCITY_LIMIT(const GCodeReader::GCodeLine& li
             }
         }
     }
+    std::smatch matches;
+    static const std::regex cruise_ratio_pattern("\\sMINIMUM_CRUISE_RATIO\\s*=\\s*([0-9]*\\.*[0-9]*)");
+    static const std::regex accel_to_decel_pattern("\\sACCEL_TO_DECEL\\s*=\\s*([0-9]*\\.*[0-9]*)");
+    try {
+        if (std::regex_search(line.raw(), matches, cruise_ratio_pattern) && matches.size() == 2)
+            m_klipper_min_cruise_ratio = std::clamp(std::stof(matches[1]), 0.0f, 0.99f);
+        else if (std::regex_search(line.raw(), matches, accel_to_decel_pattern) && matches.size() == 2) {
+            const float accel = get_acceleration(PrintEstimatedStatistics::ETimeMode::Normal);
+            if (accel > 0.0f)
+                m_klipper_min_cruise_ratio = std::clamp(1.0f - std::stof(matches[1]) / accel, 0.0f, 0.99f);
+        }
+    } catch (...) {}
 }
 
 void GCodeProcessor::process_M221(const GCodeReader::GCodeLine& line)
@@ -7377,6 +7691,8 @@ void GCodeProcessor::process_filament_change(int id, int nozzle_id)
         block.layer_id            = std::max<unsigned int>(1, m_layer_id);
         block.g1_line_id          = m_g1_line_id;
         block.flags.prepare_stage = m_processing_start_custom_gcode;
+        block.flags.nonplanar = m_nonplanar_patch_shell != 0xFF;
+        block.feed_interval = m_nonplanar_feed_interval;
         block.distance            = 0.0f;
         block.calculate_trapezoid();
         machine.blocks.push_back(block);
@@ -7501,6 +7817,8 @@ void GCodeProcessor::process_filament_change(int id)
         block.layer_id            = std::max<unsigned int>(1, m_layer_id);
         block.g1_line_id          = m_g1_line_id;
         block.flags.prepare_stage = m_processing_start_custom_gcode;
+        block.flags.nonplanar = m_nonplanar_patch_shell != 0xFF;
+        block.feed_interval = m_nonplanar_feed_interval;
         block.distance            = 0.0f;
         block.calculate_trapezoid();
         machine.blocks.push_back(block);
@@ -7511,6 +7829,33 @@ void GCodeProcessor::process_filament_change(int id)
     m_machine_config_idx = get_machine_config_idx();
 }
 
+void GCodeProcessor::set_print(Print* print)
+{
+    m_print = print;
+    m_keep_tips = print != nullptr && std::any_of(print->objects().begin(), print->objects().end(), [](const PrintObject* object) {
+        return object->config().nonplanar_mode.value != NonplanarMode::Off;
+    });
+    m_marlin_junctions = print != nullptr && (Nonplanar::requests_conformal_shells(*print) ||
+                                              Nonplanar::curved_planar_measurement() ||
+                                              std::any_of(print->objects().begin(), print->objects().end(), [](const PrintObject *object) {
+                                                  return curved_tops_mode(object->config().nonplanar_mode.value);
+                                              }) ||
+                                              print->config().nonplanar_kinematics.value != RotaryLayout::None);
+}
+
+unsigned int GCodeProcessor::intern_move_state(const GCodeProcessorResult::MoveState& state)
+{
+    const std::vector<GCodeProcessorResult::MoveState>& states = m_result.move_states;
+    if (states[m_recent_move_states[0]] == state)
+        return m_recent_move_states[0];
+    std::swap(m_recent_move_states[0], m_recent_move_states[1]);
+    if (states[m_recent_move_states[0]] == state)
+        return m_recent_move_states[0];
+    const auto [it, inserted] = m_move_state_ids.try_emplace(state, static_cast<unsigned int>(states.size()));
+    if (inserted)
+        m_result.move_states.push_back(state);
+    return m_recent_move_states[0] = it->second;
+}
 void GCodeProcessor::store_move_vertex(EMoveType type, EMovePathType path_type, bool internal_only)
 {
     int filament_id = get_filament_id();
@@ -7570,6 +7915,19 @@ void GCodeProcessor::store_move_vertex(EMoveType type, EMovePathType path_type, 
         ? m_first_layer_height
         : m_end_position[Z] - m_z_offset;
 
+    GCodeProcessorResult::MoveState state;
+    state.fan_speed = m_fan_speed;
+    state.temperature = m_extruder_temps[filament_id];
+    state.pressure_advance = m_pressure_advance;
+    state.acceleration = move_acceleration;
+    state.jerk = move_jerk;
+    state.print_z = m_print_z;
+    state.object_label_id = m_object_label_id;
+    state.nonplanar_patch_shell = m_nonplanar_patch_shell;
+    state.nonplanar_band = m_nonplanar_band;
+    state.nonplanar_patch = m_nonplanar_patch;
+    state.wave_object = m_wave_object;
+    state.native_road_id = m_native_road_id;
     m_result.moves.push_back({
         m_last_line_id,
         type,
@@ -7584,23 +7942,31 @@ void GCodeProcessor::store_move_vertex(EMoveType type, EMovePathType path_type, 
         m_width,
         m_height,
         m_mm3_per_mm,
-        m_travel_dist,
-        m_fan_speed,
-        m_extruder_temps[filament_id],
-// ORCA: Add Pressure Advance visualization support
-        m_pressure_advance,
-        // ORCA: Add Acceleration visualization support
-        move_acceleration,
-        // ORCA: Add Jerk visualization support
-        move_jerk,
         { 0.0f, 0.0f }, // time
-        static_cast<float>(m_layer_id), //layer_duration: set later
         std::max<unsigned int>(1, m_layer_id) - 1,
-        internal_only,
-        m_object_label_id,
-        m_print_z
+        intern_move_state(state),
+        internal_only
     });
 
+    auto &view = m_result.moves.back();
+    view.fan_speed = state.fan_speed;
+    view.temperature = state.temperature;
+    view.pressure_advance = state.pressure_advance;
+    view.acceleration = state.acceleration;
+    view.jerk = state.jerk;
+    view.print_z = state.print_z;
+    view.object_label_id = state.object_label_id;
+    view.travel_dist = m_travel_dist;
+    m_result.moves.back().clearance_pose_known = !m_tool_kinematics || m_rotary_position_known_axes == 7;
+    if (keep_joints()) {
+        m_result.joints.resize(m_result.moves.size() - 1);
+        m_result.joints.push_back(m_joints);
+        if (!m_tool_kinematics)
+            m_result.joints.back().xyz = Vec3d(m_end_position[X], m_end_position[Y], m_end_position[Z]);
+    }
+    if (!internal_only)
+        m_result.move_type_distances[size_t(type)] += (type == EMoveType::Retract || type == EMoveType::Unretract) ?
+            std::fabs(m_result.moves.back().delta_extruder) : m_travel_dist;
     if (type == EMoveType::Seam) {
         m_seams_count++;
     }
@@ -7872,9 +8238,11 @@ float GCodeProcessor::calc_junction_acceleration(const TimeBlock& block, const V
 }
 
 // Ported from PrusaSlicer (src/libslic3r/GCode/GCodeProcessor.cpp).
+static constexpr float KlipperExtruderCornerVelocity = 1.0f;
 float GCodeProcessor::calc_vmax_junction_deviation(const TimeBlock& block, const TimeMachine::State& prev,
                                                    const TimeMachine::State& curr, bool has_prev_move,
-                                                   PrintEstimatedStatistics::ETimeMode mode) const
+                                                   PrintEstimatedStatistics::ETimeMode mode,
+                                                   const TimeBlock* prev_block) const
 {
     if (m_flavor == gcfKlipper) {
         if (!has_prev_move || curr.enter_direction.isZero() || prev.exit_direction.isZero())
@@ -7931,6 +8299,24 @@ float GCodeProcessor::calc_vmax_junction_deviation(const TimeBlock& block, const
 
     // Marlin's JD_HANDLE_SMALL_SEGMENTS: a short move through a shallow corner is treated as an arc and
     // capped by the centripetal acceleration it needs.
+if (m_result.nonplanar && m_flavor == gcfKlipper && prev_block != nullptr) {
+        const float scv = get_option_value(m_time_processor.machine_limits.machine_max_jerk_x, static_cast<size_t>(mode));
+        const float toolhead_accel = std::max(get_acceleration(mode), block.acceleration);
+        const float cos_theta_d2 = std::sqrt(0.5f * (1.0f + junction_cos_theta));
+        if (scv > 0.0f && toolhead_accel > 0.0f && cos_theta_d2 > 0.0f) {
+            const float jd     = sqr(scv) * (std::sqrt(2.0f) - 1.0f) / toolhead_accel;
+            const float r_jd   = sin_theta_d2 / (1.0f - sin_theta_d2);
+            const float accel  = std::min(block.acceleration, prev_block->acceleration);
+            const float q      = 0.25f * sin_theta_d2 / cos_theta_d2;
+            vmax_junction_sqr  = std::min({ r_jd * jd * accel, 2.0f * block.distance * block.acceleration * q,
+                                            2.0f * prev_block->distance * prev_block->acceleration * q });
+}
+        if (curr.feedrate > 0.0f && prev.feedrate > 0.0f) {
+            const float diff_r = std::abs(curr.axis_feedrate[E] / curr.feedrate - prev.axis_feedrate[E] / prev.feedrate);
+            if (diff_r > 0.0f)
+                vmax_junction_sqr = std::min(vmax_junction_sqr, sqr(KlipperExtruderCornerVelocity / diff_r));
+}
+}
     if (block.distance < 1.0f && junction_cos_theta < -0.7071067812f) {
         // Fast acos(-t), max. error +-0.033rad. MinMax polynomial by W. Randolph Franklin:
         // https://wrf.ecse.rpi.edu/Research/Short_Notes/arcsin/onlyelem.html
@@ -8114,7 +8500,10 @@ void GCodeProcessor::calculate_time(GCodeProcessorResult& result, size_t keep_la
 
     // actual_speed_moves holds, per block in move order, the moves to insert before the block's move and then an
     // entry without a position for that move; positioned entries after the last such entry are dropped.
-    std::vector<GCodeProcessorResult::MoveVertex>& moves = result.moves;
+    assert(&result == &m_result);
+    GCodeProcessorResult::Moves& moves = result.moves;
+    ChunkedVector<JointPose>& joints = result.joints;
+    const bool with_joints = !joints.empty();
     size_t inserted_actual_speed_moves_count = 0;
     size_t kept                              = 0;
     size_t group_start                       = 0;
@@ -8140,16 +8529,24 @@ void GCodeProcessor::calculate_time(GCodeProcessorResult& result, size_t keep_la
     // Walks the blocks back to front, so each shifted move is moved once, into its final slot.
     size_t read  = moves.size(); // one past the last move not yet placed
     moves.resize(moves.size() + inserted_actual_speed_moves_count);
+    if (with_joints)
+        joints.resize(moves.size());
     size_t write = moves.size(); // one past the last free slot
     m_actual_speed_id_map.clear();
     size_t entry = actual_speed_moves.size();
     while (entry > 0) {
         const unsigned int block_id = actual_speed_moves[--entry].move_id;
         assert(block_id < read);
-        while (read > block_id + 1)
+        while (read > block_id + 1) {
             moves[--write] = moves[--read];
+            if (with_joints)
+                joints[write] = joints[read];
+        }
         const GCodeProcessorResult::MoveVertex block_move = moves[--read];
+        const JointPose block_joints = with_joints ? joints[read] : JointPose();
         moves[--write] = block_move;
+            if (with_joints)
+                joints[write] = block_joints;
         m_actual_speed_id_map.emplace_back(block_id, (unsigned int)write);
         for (; entry > 0 && actual_speed_moves[entry - 1].position.has_value(); --entry) {
             const TimeMachine::ActualSpeedMove& it = actual_speed_moves[entry - 1];
@@ -8162,16 +8559,32 @@ void GCodeProcessor::calculate_time(GCodeProcessorResult& result, size_t keep_la
             new_move.width = *it.width;
             new_move.height = *it.height;
             new_move.mm3_per_mm = *it.mm3_per_mm;
-            new_move.fan_speed = *it.fan_speed;
-            new_move.temperature = *it.temperature;
+            GCodeProcessorResult::MoveState state = result.state(block_move);
+            state.fan_speed = *it.fan_speed;
+            state.temperature = *it.temperature;
+            new_move.state = intern_move_state(state);
+            new_move.fan_speed = state.fan_speed;
+            new_move.temperature = state.temperature;
             new_move.internal_only = true;
+            new_move.timing_only = true;
             moves[--write] = new_move;
+            if (with_joints)
+                joints[write] = block_joints;
         }
     }
     assert(read == write);
 
     // synchronize blocks' move_ids with after moves for actual speed insertion
     std::reverse(m_actual_speed_id_map.begin(), m_actual_speed_id_map.end());
+    const auto remap_move_id = [&](size_t id) {
+        auto it = std::lower_bound(m_actual_speed_id_map.begin(), m_actual_speed_id_map.end(), id,
+                                   [](const std::pair<unsigned int, unsigned int>& entry, size_t value) { return entry.first < value; });
+        if (it != m_actual_speed_id_map.end() && it->first == id)
+            return size_t(it->second);
+        return it == m_actual_speed_id_map.begin() ? id : id + (it - 1)->second - (it - 1)->first;
+    };
+    if (const auto id = m_options_z_corrector.move_id())
+        m_options_z_corrector.remap_move_id(remap_move_id(*id));
     for (size_t i = 0; i < static_cast<size_t>(PrintEstimatedStatistics::ETimeMode::Count); ++i) {
         for (GCodeProcessor::TimeBlock& block : m_time_processor.machines[i].blocks) {
             auto it = std::lower_bound(m_actual_speed_id_map.begin(), m_actual_speed_id_map.end(), block.move_id,
@@ -8180,7 +8593,7 @@ void GCodeProcessor::calculate_time(GCodeProcessorResult& result, size_t keep_la
                                 it->second : block.move_id + (unsigned int)inserted_actual_speed_moves_count;
         }
     }
-    m_options_z_corrector.on_moves_inserted(m_actual_speed_id_map);
+
 }
 
 void GCodeProcessor::simulate_st_synchronize(float additional_time, EMoveType target_move_type)

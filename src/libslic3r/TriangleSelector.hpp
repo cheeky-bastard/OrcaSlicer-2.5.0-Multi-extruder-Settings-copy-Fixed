@@ -433,6 +433,7 @@ public:
         TriangleSplittingData seam;
         TriangleSplittingData mmu;
         TriangleSplittingData fuzzy;
+        TriangleSplittingData nonplanar;
     };
 
     // Remap painting data from source mesh to target mesh using spatial mapping.

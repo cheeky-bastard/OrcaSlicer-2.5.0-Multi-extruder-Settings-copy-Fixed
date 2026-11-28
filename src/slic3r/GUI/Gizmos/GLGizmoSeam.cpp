@@ -45,15 +45,16 @@ void GLGizmoSeam::on_shutdown()
 
 bool GLGizmoSeam::on_init()
 {
-    m_shortcut = Shortcut::GizmoSeam;
+    if (m_target == FacetTarget::Seam)
+        m_shortcut = Shortcut::GizmoSeam;
 
     const wxString ctrl  = GUI::shortkey_ctrl_prefix();
     const wxString shift = GUI::shortkey_shift_prefix();
 
     m_desc["cursor_size"]      = _L("Brush size");
     m_desc["tool_type"]        = _L("Tool type");
-    m_desc["enforce"]          = _L("Enforce seam");
-    m_desc["block"]            = _L("Block seam");
+    m_desc["enforce"]          = (m_target == FacetTarget::Nonplanar ? _L("Include non-planar region") : _L("Enforce seam"));
+    m_desc["block"]            = (m_target == FacetTarget::Nonplanar ? _L("Exclude non-planar region") : _L("Block seam"));
     m_desc["remove"]           = _L("Erase");
     m_desc["remove_all"]       = _L("Erase all");
     m_desc["circle"]           = _L("Circle");
@@ -69,8 +70,8 @@ bool GLGizmoSeam::on_init()
     return true;
 }
 
-GLGizmoSeam::GLGizmoSeam(GLCanvas3D& parent, const std::string& icon_filename, unsigned int sprite_id)
-    : GLGizmoPainterBase(parent, icon_filename, sprite_id), m_current_tool(ImGui::CircleButtonIcon)
+GLGizmoSeam::GLGizmoSeam(GLCanvas3D& parent, const std::string& icon_filename, unsigned int sprite_id, FacetTarget target)
+    : GLGizmoPainterBase(parent, icon_filename, sprite_id), m_current_tool(ImGui::CircleButtonIcon), m_target(target)
 {
 
 }
@@ -78,7 +79,7 @@ GLGizmoSeam::GLGizmoSeam(GLCanvas3D& parent, const std::string& icon_filename, u
 
 std::string GLGizmoSeam::on_get_name() const
 {
-    return _u8L("Seam painting");
+    return m_target == FacetTarget::Nonplanar ? _u8L("Non-planar region painting") : _u8L("Seam painting");
 }
 
 
@@ -242,7 +243,7 @@ void GLGizmoSeam::on_render_input_window(float x, float y, float bottom_limit)
     GLGizmoUtils::render_tooltip_button(m_imgui, m_parent, m_shortcuts, x, y);
 
     ImGui::SameLine();
-    m_imgui->disabled_begin(m_c->selection_info()->model_object()->is_seam_painted() == false);
+    m_imgui->disabled_begin(!has_painted_facets());
     if (m_imgui->button(m_desc.at("remove_all"))) {
         Plater::TakeSnapshot snapshot(wxGetApp().plater(), "Reset selection", UndoRedo::SnapshotType::GizmoAction);
         ModelObject         *mo  = m_c->selection_info()->model_object();
@@ -284,6 +285,16 @@ void GLGizmoSeam::on_set_state()
 }
 
 //BBS: remove const
+bool GLGizmoSeam::has_painted_facets() const
+{
+    const ModelObject *object = m_c->selection_info()->model_object();
+    if (m_target == FacetTarget::Seam)
+        return object->is_seam_painted();
+    return std::any_of(object->volumes.begin(), object->volumes.end(), [](const ModelVolume *volume) {
+        return volume->is_model_part() && volume->is_nonplanar_painted();
+    });
+}
+
 void GLGizmoSeam::update_model_object()
 {
     bool updated = false;
@@ -293,7 +304,8 @@ void GLGizmoSeam::update_model_object()
         if (! mv->is_model_part())
             continue;
         ++idx;
-        updated |= mv->seam_facets.set(*m_triangle_selectors[idx].get());
+        FacetsAnnotation &facets = m_target == FacetTarget::Nonplanar ? mv->nonplanar_facets : mv->seam_facets;
+        updated |= facets.set(*m_triangle_selectors[idx].get());
     }
 
     if (updated) {
@@ -329,7 +341,7 @@ void GLGizmoSeam::update_from_model_object(bool first_update)
         m_triangle_selectors.emplace_back(std::make_unique<TriangleSelectorPatch>(*mesh, ebt_colors));
         // Reset of TriangleSelector is done inside TriangleSelectorGUI's constructor, so we don't need it to perform it again in deserialize().
         // The colour table has NONE/ENFORCER/BLOCKER only: a higher state in the file is reset to NONE.
-        m_triangle_selectors.back()->deserialize(mv->seam_facets.get_data(), false, EnforcerBlockerType::BLOCKER);
+        m_triangle_selectors.back()->deserialize((m_target == FacetTarget::Nonplanar ? mv->nonplanar_facets : mv->seam_facets).get_data(), false, EnforcerBlockerType::BLOCKER);
         m_triangle_selectors.back()->request_update_render_data();
     }
 }
@@ -337,7 +349,7 @@ void GLGizmoSeam::update_from_model_object(bool first_update)
 
 PainterGizmoType GLGizmoSeam::get_painter_type() const
 {
-    return PainterGizmoType::SEAM;
+    return m_target == FacetTarget::Nonplanar ? PainterGizmoType::NONPLANAR : PainterGizmoType::SEAM;
 }
 
 wxString GLGizmoSeam::handle_snapshot_action_name(bool shift_down, GLGizmoPainterBase::Button button_down) const
@@ -347,9 +359,9 @@ wxString GLGizmoSeam::handle_snapshot_action_name(bool shift_down, GLGizmoPainte
         action_name = _L("Remove selection");
     else {
         if (button_down == Button::Left)
-            action_name = _L("Enforce seam");
+            action_name = m_desc.at("enforce");
         else
-            action_name = _L("Block seam");
+            action_name = m_desc.at("block");
     }
     return action_name;
 }

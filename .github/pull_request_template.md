@@ -1,27 +1,13 @@
-# Description
+## Change
 
-<!--
-> Please provide a summary of the changes made in this PR. Include details such as:
-  > * What issue does this PR address or fix?
-  > * What new features or enhancements does this PR introduce?
-  > * Are there any breaking changes or dependencies that need to be considered?
--->
+Describe the resulting behavior and why it is needed. Link original work and preserve attribution.
 
-# Screenshots/Recordings/Graphs
+## Validation
 
-<!--
-> Please attach relevant screenshots to showcase the UI changes.
-> Please attach images that can help explain the changes.
--->
+List the checks actually run, affected platforms, enabled/disabled mode behavior and any untested hardware or clearance limits.
 
-## Tests
+## Reproduction
 
-<!--
-> Please describe the tests that you have conducted to verify the changes made in this PR.
--->
+Give concise steps and sanitized inputs. Remove credentials, access codes, network details and personal data.
 
-<!--
-> A guide for users on how to download the artifacts from this PR.
--->
-
-[How to Download Pull Requests Artifacts for Testing](https://www.orcaslicer.com/wiki/how_to_download_pr_artifacts)
+Development packages: [Build installers runs](https://github.com/cheeky-bastard/OrcaSlicer-Nonplanar/actions/workflows/build-installers.yml).

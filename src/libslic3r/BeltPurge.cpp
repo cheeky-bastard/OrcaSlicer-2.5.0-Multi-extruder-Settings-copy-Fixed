@@ -187,7 +187,7 @@ void Print::_plan_belt_purge()
     // full flush matrix for single extruder multi material with purging enabled,
     // plain prime volume otherwise.
     std::vector<float> flush_matrix(cast<float>(
-        get_flush_volumes_matrix(m_config.flush_volumes_matrix.values, 0, m_config.nozzle_diameter.values.size())));
+        get_flush_volumes_matrix(m_config.flush_volumes_matrix.values, 0, m_config.nozzle_diameter.values.size(), number_of_extruders)));
     std::vector<std::vector<float>> wipe_volumes;
     for (unsigned int i = 0; i < number_of_extruders; ++i)
         wipe_volumes.push_back(std::vector<float>(flush_matrix.begin() + i * number_of_extruders,
@@ -306,7 +306,7 @@ void Print::_plan_belt_purge()
 
     if (total_leftover > 1.f) {
         this->active_step_add_warning(
-            PrintStateBase::WarningLevel::CRITICAL,
+            PrintStateBase::WarningLevel::CRITICAL, WarningCode{ "belt_purge_overflow" },
             Slic3r::format(_u8L("The belt purge tower cannot absorb the full purge volume: %1% mm³ in total could not "
                                 "be purged (worst layer: %2% mm³ at height %3%). The print may show color bleeding. "
                                 "Increase the belt purge tower width, or reduce flushing volumes."),

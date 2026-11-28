@@ -348,6 +348,7 @@ src/slic3r/GUI/MixedFilamentDialog.cpp
 src/slic3r/GUI/ModelMall.cpp
 src/slic3r/GUI/OAuthDialog.cpp
 src/slic3r/GUI/PluginPickerDialog.cpp
+src/slic3r/GUI/PluginPermissionValidation.cpp
 src/slic3r/GUI/PluginsConfigDialog.cpp
 src/slic3r/GUI/PluginsDialog.cpp
 src/slic3r/GUI/PrinterWebView.cpp
@@ -394,3 +395,16 @@ src/slic3r/GUI/PostProcessor.cpp
 src/slic3r/GUI/TaskManager.cpp
 src/slic3r/GUI/Widgets/ProgressDialog.hpp
 src/slic3r/GUI/Widgets/StepCtrl.cpp
+src/libslic3r/Nonplanar/AutoMode.cpp
+src/libslic3r/Nonplanar/Calibration.cpp
+src/libslic3r/Nonplanar/ConformalLayers.cpp
+src/libslic3r/Nonplanar/DeformSlice.cpp
+src/libslic3r/Nonplanar/HeadEnvelope.cpp
+src/libslic3r/Nonplanar/LayerFieldOpt.cpp
+src/libslic3r/Nonplanar/Multiplanar.cpp
+src/libslic3r/Nonplanar/NativePrint.cpp
+src/libslic3r/Nonplanar/OrientationField.cpp
+src/libslic3r/Nonplanar/Report.cpp
+src/libslic3r/Nonplanar/Rests.cpp
+src/libslic3r/Nonplanar/RotaryRouter.cpp
+src/libslic3r/Nonplanar/Validate.cpp

@@ -1,4 +1,5 @@
 #include "PrintConfig.hpp"
+#include "ProcessSettings.hpp"
 #include "CommonDefs.hpp"
 #include "Point.hpp"
 #include "Polygon.hpp"
@@ -44,6 +45,7 @@
 #include <boost/format.hpp>
 #include <boost/lexical_cast.hpp>
 #include <boost/log/trivial.hpp>
+#include "LocalesUtils.hpp"
 #include <boost/thread.hpp>
 #include <float.h>
 #include <string>
@@ -148,9 +150,14 @@ size_t get_extruder_index(const GCodeConfig& config, unsigned int filament_id)
 double nozzle_diameter_for_filament(const PrintConfig& config, int filament_id, bool is_bbl_printer)
 {
     int extruder = filament_id;
-    if (is_bbl_printer && config.nozzle_diameter.size() > 1 &&
-        filament_id >= 1 && static_cast<size_t>(filament_id - 1) < config.filament_map.size())
-        extruder = config.filament_map.get_at(filament_id - 1);
+    // Independent toolchangers use the same filament-to-nozzle map as BBL
+    // multi-nozzle printers. Percentage widths must follow the selected nozzle.
+    if ((is_bbl_printer || !config.single_extruder_multi_material.value) && config.nozzle_diameter.size() > 1 &&
+        filament_id >= 1 && static_cast<size_t>(filament_id - 1) < config.filament_map.size()) {
+        const int mapped = config.filament_map.get_at(filament_id - 1);
+        if (mapped >= 1 && static_cast<size_t>(mapped) <= config.nozzle_diameter.size())
+            extruder = mapped;
+    }
     return config.nozzle_diameter.get_at(extruder - 1);
 }
 
@@ -266,6 +273,25 @@ static t_config_enum_values s_keys_map_CenterOfSurfacePattern{
     {"each_assembly", int(CenterOfSurfacePattern::Each_Assembly)}};
 CONFIG_OPTION_ENUM_DEFINE_STATIC_MAPS(CenterOfSurfacePattern)
 
+static t_config_enum_values s_keys_map_WaveOverhangSpacingMode {
+    { "uniform",     wosmUniform },
+    { "progressive", wosmProgressive }
+};
+CONFIG_OPTION_ENUM_DEFINE_STATIC_MAPS(WaveOverhangSpacingMode)
+
+static t_config_enum_values s_keys_map_WaveOverhangSeamMode {
+    { "alternating", woseAlternating },
+    { "aligned",     woseAligned },
+    { "random",      woseRandom }
+};
+CONFIG_OPTION_ENUM_DEFINE_STATIC_MAPS(WaveOverhangSeamMode)
+
+static t_config_enum_values s_keys_map_WaveOverhangPattern {
+    { "monotonic", int(WaveOverhangPattern::Monotonic) },
+    { "zigzag",    int(WaveOverhangPattern::ZigZag) },
+    { "smart",     int(WaveOverhangPattern::Smart) }
+};
+CONFIG_OPTION_ENUM_DEFINE_STATIC_MAPS(WaveOverhangPattern)
 static t_config_enum_values s_keys_map_FuzzySkinType {
     { "none",           int(FuzzySkinType::None) },
     { "external",       int(FuzzySkinType::External) },
@@ -463,7 +489,8 @@ static t_config_enum_values s_keys_map_SupportMaterialStyle {
     { "organic",        smsTreeOrganic },
     { "tree_slim",      smsTreeSlim },
     { "tree_strong",    smsTreeStrong },
-    { "tree_hybrid",    smsTreeHybrid }
+    { "tree_hybrid",    smsTreeHybrid },
+    { "native",         smsNative }
 };
 CONFIG_OPTION_ENUM_DEFINE_STATIC_MAPS(SupportMaterialStyle)
 
@@ -765,6 +792,104 @@ static const t_config_enum_values s_keys_map_ImexVizTheme = {
 CONFIG_OPTION_ENUM_DEFINE_STATIC_MAPS(ImexVizTheme)
 
 // PrimeVolumeMode. Serialized string keys must stay stable; they round-trip through .3mf.
+static const t_config_enum_values s_keys_map_RotaryLayout = {
+    { "none",     int(RotaryLayout::None)    },
+    { "table_bc", int(RotaryLayout::TableBC) },
+    { "table_ac", int(RotaryLayout::TableAC) },
+    { "head_ab",  int(RotaryLayout::HeadAB)  },
+    { "head_bc",  int(RotaryLayout::HeadBC)  },
+    { "hybrid_ac", 5 }
+};
+CONFIG_OPTION_ENUM_DEFINE_STATIC_MAPS(RotaryLayout)
+
+static const t_config_enum_values s_keys_map_NonplanarTopPattern = {
+    { "contour",     int(NonplanarTopPattern::Contour)     },
+    { "rectilinear", int(NonplanarTopPattern::Rectilinear) },
+    { "concentric",  int(NonplanarTopPattern::Concentric)  }
+};
+CONFIG_OPTION_ENUM_DEFINE_STATIC_MAPS(NonplanarTopPattern)
+
+static const t_config_enum_values s_keys_map_NonplanarTopOrder = {
+    { "continuous", int(NonplanarTopOrder::Continuous) },
+    { "monotonic",  int(NonplanarTopOrder::Monotonic)  },
+    { "follow",     int(NonplanarTopOrder::Follow)     }
+};
+CONFIG_OPTION_ENUM_DEFINE_STATIC_MAPS(NonplanarTopOrder)
+
+bool nonplanar_top_monotonic(const PrintRegionConfig &config)
+{
+    switch (config.nonplanar_top_order.value) {
+    case NonplanarTopOrder::Monotonic: return true;
+    case NonplanarTopOrder::Follow:
+        return config.top_surface_pattern.value == ipMonotonic || config.top_surface_pattern.value == ipMonotonicLine;
+    case NonplanarTopOrder::Continuous: break;
+    }
+    return false;
+}
+
+static const t_config_enum_values s_keys_map_NonplanarFallback = {
+    { "zaa",    int(NonplanarFallback::ZAA)    },
+    { "planar", int(NonplanarFallback::Planar) },
+    { "none",   int(NonplanarFallback::None)   }
+};
+CONFIG_OPTION_ENUM_DEFINE_STATIC_MAPS(NonplanarFallback)
+
+static const t_config_enum_values s_keys_map_TopTexture = {
+    { "none",  int(TopTexture::None)  },
+    { "ribs",  int(TopTexture::Ribs)  },
+    { "knurl", int(TopTexture::Knurl) }
+};
+CONFIG_OPTION_ENUM_DEFINE_STATIC_MAPS(TopTexture)
+
+static const t_config_enum_values s_keys_map_NonplanarCollisionCheck = {
+    { "off",   int(NonplanarCollisionCheck::Off)   },
+    { "warn",  int(NonplanarCollisionCheck::Warn)  },
+    { "block", int(NonplanarCollisionCheck::Block) }
+};
+CONFIG_OPTION_ENUM_DEFINE_STATIC_MAPS(NonplanarCollisionCheck)
+
+static const t_config_enum_values s_keys_map_NonplanarWave = {
+    { "off", int(NonplanarWave::Off) }, { "top", int(NonplanarWave::Top) },
+    { "whole", int(NonplanarWave::Whole) }, { "infill", int(NonplanarWave::Infill) }
+};
+CONFIG_OPTION_ENUM_DEFINE_STATIC_MAPS(NonplanarWave)
+
+static const t_config_enum_values s_keys_map_NonplanarWavePattern = {
+    { "waves", int(NonplanarWavePattern::Waves) }, { "ripple", int(NonplanarWavePattern::Ripple) },
+    { "crosshatch", int(NonplanarWavePattern::Crosshatch) }
+};
+CONFIG_OPTION_ENUM_DEFINE_STATIC_MAPS(NonplanarWavePattern)
+
+static const t_config_enum_values s_keys_map_NonplanarMode = {
+    { "off",    int(NonplanarMode::Off)    },
+    { "auto",   int(NonplanarMode::Auto)   },
+    { "manual", int(NonplanarMode::Manual) },
+    { "multiplanar", int(NonplanarMode::Multiplanar) },
+    { "field",  int(NonplanarMode::Field)  },
+    { "oneshot", int(NonplanarMode::OneShot) },
+    { "curved_tops", int(NonplanarMode::CurvedTops) },
+    { "smooth_morph", int(NonplanarMode::SmoothMorph) },
+    { "nonplanar_top", int(NonplanarMode::NonplanarTop) },
+    { "slant", int(NonplanarMode::Slant) },
+    { "conformal_layers", int(NonplanarMode::ConformalLayers) }
+};
+CONFIG_OPTION_ENUM_DEFINE_STATIC_MAPS(NonplanarMode)
+
+static const t_config_enum_values s_keys_map_NonplanarRegionSource = {
+    {"auto", int(NonplanarRegionSource::Auto)},
+    {"paint_only", int(NonplanarRegionSource::PaintOnly)}
+};
+CONFIG_OPTION_ENUM_DEFINE_STATIC_MAPS(NonplanarRegionSource)
+
+static const t_config_enum_values s_keys_map_NonplanarDeform = {
+    { "off",  int(NonplanarDeform::Off)  },
+    { "auto", int(NonplanarDeform::Auto) },
+    { "on",   int(NonplanarDeform::On)   },
+    { "quickcurve", int(NonplanarDeform::QuickCurve) },
+    { "conical",    int(NonplanarDeform::Conical)    },
+    { "optimized",  int(NonplanarDeform::Optimized)  }
+};
+CONFIG_OPTION_ENUM_DEFINE_STATIC_MAPS(NonplanarDeform)
 static const t_config_enum_values s_keys_map_PrimeVolumeMode = {
     { "Default", pvmDefault },
     { "Saving",  pvmSaving },
@@ -1004,6 +1129,9 @@ PrintConfigDef::PrintConfigDef()
     assign_printer_technology_to_unknown(this->options, ptFFF);
     this->init_sla_params();
     assign_printer_technology_to_unknown(this->options, ptSLA);
+    for (auto &[key, def] : this->options)
+        if (def.type == coEnums && def.default_value && def.enum_keys_map)
+            def.set_default_value(def.create_default_option());
 }
 
 void PrintConfigDef::init_common_params()
@@ -1175,8 +1303,8 @@ void PrintConfigDef::init_common_params()
     def->set_default_value(new ConfigOptionStrings());
 
     def = this->add("bbl_use_printhost", coBool);
-    def->label = L("Use 3rd-party print host");
-    def->tooltip = L("Allow controlling BambuLab's printer through 3rd party print hosts.");
+    def->label = L("Use third-party print host");
+    def->tooltip = L("Control a Bambu Lab printer through a third-party host instead of native cloud/LAN control.");
     def->mode = comAdvanced;
     def->cli = ConfigOptionDef::nocli;
     def->set_default_value(new ConfigOptionBool(false));
@@ -1515,7 +1643,7 @@ void PrintConfigDef::init_fff_params()
 
     def = this->add("before_layer_change_gcode", coString);
     def->label = L("Before layer change G-code");
-    def->tooltip = L("This G-code is inserted at every layer change before the Z lift.");
+    def->tooltip = L("Custom G-code run at every layer change, right before the Z lift.");
     def->multiline = true;
     def->full_width = true;
     def->height = 5;
@@ -1526,17 +1654,15 @@ void PrintConfigDef::init_fff_params()
     def->label = L("Bottom shell layers");
     def->category = L("Strength");
     def->sidetext = L("layers"); // ORCA add side text
-    def->tooltip =  L("This is the number of solid layers of bottom shell, including the bottom "
-                      "surface layer. When the thickness calculated by this value is thinner "
-                      "than bottom shell thickness, the bottom shell layers will be increased.");
+    def->tooltip = L("Number of solid bottom layers. If this comes out thinner than Bottom shell thickness, PancakeSlicer automatically adds layers to meet the minimum thickness.");
     def->full_label = L("Bottom shell layers");
     def->min = 0;
     def->set_default_value(new ConfigOptionInt(3));
 
     def = this->add("bottom_shell_thickness", coFloat);
-    def->label = L("Bottom shell thickness");
+    def->label = L("Minimum bottom thickness");
     def->category = L("Strength");
-    def->tooltip = L("The number of bottom solid layers is increased when slicing if the thickness calculated by bottom shell layers is thinner than this value. This can avoid having too thin a shell when layer height is small. 0 means that this setting is disabled and the thickness of the bottom shell is determined simply by the number of bottom shell layers.");
+    def->tooltip = L("Minimum thickness of the bottom solid shell, so thin layers still give a solid floor. 0 uses the layer count only.");
     def->full_label = L("Bottom shell thickness");
     def->sidetext = L("mm");	// millimeters, CIS languages need translation
     def->min = 0;
@@ -1626,16 +1752,10 @@ void PrintConfigDef::init_fff_params()
     def->set_default_value(new ConfigOptionEnumsGeneric{ (int)Overhang_threshold_bridge });
 
     def = this->add("bridge_angle", coFloat);
-    def->label = L("External bridge infill direction");
+    def->label = L("External bridge angle");
     def->category = L("Strength");
     // xgettext:no-c-format, no-boost-format
-    def->tooltip = L("External Bridging angle override.\n"
-        "If left to zero, the bridging angle will be calculated automatically for each specific bridge.\n"
-        "Otherwise the provided angle will be used according to:\n"
-        " - The absolute coordinates\n"
-        " - The absolute coordinates + Model rotation: If Align directions to model is enabled\n"
-        " - The optimal automatic angle + this value: If 'Relative Bridge Angle' is enabled\n\n"
-        "Use 180° for zero absolute angle.");
+    def->tooltip = L("Fixed angle for external bridges. Leave at 0° to automatically bridge across the shortest span, or use 180° to force a 0° horizontal bridge.");
     def->sidetext = u8"°";	// degrees, don't need translation
     def->min = 0;
     def->max = 180;
@@ -1670,14 +1790,7 @@ void PrintConfigDef::init_fff_params()
     def = this->add("bridge_density", coPercent);
     def->label = L("External bridge density");
     def->category = L("Strength");
-    def->tooltip = L("Controls the density (spacing) of external bridge lines.\n"
-                     "Theoretically, 100% means a solid bridge, but due to the tendency of bridge extrusions to sag, 100% may not be sufficient.\n\n"
-                     "- Higher than 100% density (Recommended Max 125%):\n"
-                     "  - Pros: Produces smoother bridge surfaces, as overlapping lines provide additional support during printing.\n"
-                     "  - Cons: Can cause overextrusion, which may reduce lower and upper surface quality and increase the risk of warping.\n\n"
-                     "- Lower than 100% density (Min 10%):\n"
-                     "  - Pros: Can create a string-like first layer. Faster and with better cooling because there is more space for air to circulate around the extruded bridge.\n"
-                     "  - Cons: May lead to sagging and poorer surface finish.");
+    def->tooltip = L("Spacing density of external bridge lines. 100% is a solid bridge; lower values space the lines out.");
     def->sidetext = "%";
     def->min = 10;
     def->max = 125;
@@ -1756,8 +1869,7 @@ void PrintConfigDef::init_fff_params()
     def = this->add("bottom_solid_infill_flow_ratio", coFloat);
     def->label = L("Bottom surface flow ratio");
     def->category = L("Advanced");
-    def->tooltip = L("This factor affects the amount of material for bottom solid infill.\n\n"
-                     "The actual bottom solid infill flow used is calculated by multiplying this value with the filament flow ratio, and if set, the object's flow ratio.");
+    def->tooltip = L("Flow multiplier for bottom solid layers (multiplied with your filament and object flow ratios).");
     def->min = 0;
     def->max = 2;
     def->mode = comAdvanced;
@@ -2218,7 +2330,7 @@ void PrintConfigDef::init_fff_params()
 
     //BBS.
     def        = this->add("upward_compatible_machine", coStrings);
-    def->label = L("upward compatible machine");
+    def->label = L("Upward compatible machine");
     def->mode  = comAdvanced;
     def->set_default_value(new ConfigOptionStrings());
     def->cli   = ConfigOptionDef::nocli;
@@ -2337,9 +2449,9 @@ void PrintConfigDef::init_fff_params()
     def->set_default_value(new ConfigOptionFloatsOrPercentsNullable{FloatOrPercent(100, true)});
 
     def = this->add("bridge_acceleration", coFloatsOrPercents);
-    def->label = L("Bridge");
+    def->label = L("Bridge acceleration");
     def->category = L("Speed");
-    def->tooltip = L("Acceleration of bridges. If the value is expressed as a percentage (e.g. 50%), it will be calculated based on the outer wall acceleration.");
+    def->tooltip = L("Acceleration used while bridging (% values scale from outer wall acceleration).");
     def->sidetext = L(u8"mm/s² or %");
     def->min = 0;
     def->mode = comAdvanced;
@@ -2368,13 +2480,13 @@ void PrintConfigDef::init_fff_params()
 
     def = this->add("activate_air_filtration_during_print", coBools);
     def->full_label = L("During print");
-    def->tooltip=L("Enable this to override the fan speed set in custom G-code during print.");
+    def->tooltip = L("Overrides any filtration fan speed set in custom G-code while printing.");
     def->mode = comSimple;
     def->set_default_value(new ConfigOptionBools{true});
 
     def = this->add("activate_air_filtration_on_completion", coBools);
-    def->full_label = L("On completion");
-    def->tooltip=L("Enable this to override the fan speed set in custom G-code after print completion.");
+    def->full_label = L("After print finishes");
+    def->tooltip = L("Overrides any filtration fan speed set in custom G-code once the print is done.");
     def->mode = comSimple;
     def->set_default_value(new ConfigOptionBools{true});
 
@@ -2627,18 +2739,16 @@ void PrintConfigDef::init_fff_params()
     def = this->add("bottom_surface_pattern", coEnum);
     def->label = L("Bottom surface pattern");
     def->category = L("Strength");
-    def->tooltip = L("This is the line pattern of bottom surface infill, not including bridge infill.");
+    def->tooltip = L("Toolpath pattern used for the bottom surface (excluding bridges).");
     def->enum_keys_map = &ConfigOptionEnum<InfillPattern>::get_enum_values();
     def->enum_values = def_top_fill_pattern->enum_values;
     def->enum_labels = def_top_fill_pattern->enum_labels;
     def->set_default_value(new ConfigOptionEnum<InfillPattern>(ipMonotonic));
 
     def           = this->add("bottom_surface_density", coPercent);
-    def->label    = L("Bottom surface density");
+    def->label = L("Bottom surface density");
     def->category = L("Strength");
-    def->tooltip = L("Density of the bottom surface layer. "
-                     "Intended for aesthetic or functional purposes, not to fix issues such as over-extrusion.\n"
-                     "WARNING: Lowering this value may negatively affect bed adhesion.");
+    def->tooltip = L("Line density of the first bottom layer. For visual textures, not to correct over-extrusion. Lower values reduce bed grip.");
     def->sidetext = ("%");
     def->min      = 10;
     def->max      = 100;
@@ -2664,14 +2774,9 @@ void PrintConfigDef::init_fff_params()
     def->set_default_value(new ConfigOptionEnum<SurfaceFillOrder>(SurfaceFillOrder::Default));
 
     def = this->add("bottom_surface_fill_order", coEnum);
-    def->label = L("Bottom surface fill order");
+    def->label = L("Bottom surface fill direction");
     def->category = L("Strength");
-    def->tooltip = L("Direction in which bottom surfaces are filled when using a center-based pattern "
-                     "(Concentric, Spiral Inset, Archimedean Chords, Octagram Spiral).\n"
-                     "Inward starts each surface with the wider outer curves, which improves first layer "
-                     "adhesion on build plates where the tight curves at the center may not stick. "
-                     "Outward starts at the center, pushing any excess material towards the edge.\n"
-                     "Default uses shortest-path ordering, which may run in either direction.");
+    def->tooltip = L("Fill direction for center-based bottom patterns (Concentric, Spiral Inset, Archimedean Chords, Octagram Spiral). Inward prints the outer loops first, so small center rings do not peel up on the first layer. Outward starts in the middle and pushes excess plastic outward.");
     def->enum_keys_map = &ConfigOptionEnum<SurfaceFillOrder>::get_enum_values();
     def->enum_values = def_top_fill_order->enum_values;
     def->enum_labels = def_top_fill_order->enum_labels;
@@ -2878,17 +2983,16 @@ void PrintConfigDef::init_fff_params()
     def->set_default_value(new ConfigOptionPoint(Vec2d(99999, 99999)));
 
     def          = this->add("bed_mesh_probe_distance", coPoint);
-    def->label   = L("Probe point distance");
-    def->tooltip = L("This option sets the preferred distance between probe points (grid size) for the X and Y directions, with the "
-                     "default being 50mm for both X and Y.");
+    def->label = L("Probe grid spacing");
+    def->tooltip = L("Target X/Y spacing between bed mesh probe points (50 mm by default).");
     def->min     = 0;
     def->sidetext = L("mm");	// millimeters, CIS languages need translation
     def->mode    = comAdvanced;
     def->set_default_value(new ConfigOptionPoint(Vec2d(50, 50)));
 
     def          = this->add("adaptive_bed_mesh_margin", coFloat);
-    def->label   = L("Mesh margin");
-    def->tooltip = L("This option determines the additional distance by which the adaptive bed mesh area should be expanded in the XY directions.");
+    def->label = L("Mesh margin");
+    def->tooltip = L("Extra padding around the print area (in X and Y) when probing an adaptive bed mesh.");
     def->sidetext = L("mm");	// millimeters, CIS languages need translation
     def->mode    = comAdvanced;
     def->set_default_value(new ConfigOptionFloat(0));
@@ -2957,38 +3061,24 @@ void PrintConfigDef::init_fff_params()
     
     // Orca: Adaptive pressure advance option and calibration values
     def = this->add("adaptive_pressure_advance", coBools);
-    def->label = L("Enable adaptive pressure advance (beta)");
+    def->label = L("Adaptive pressure advance (beta)");
     // xgettext:no-c-format, no-boost-format
-    def->tooltip = L("With increasing print speeds (and hence increasing volumetric flow through the nozzle) and increasing accelerations, "
-                     "it has been observed that the effective PA value typically decreases. "
-                     "This means that a single PA value is not always 100% optimal for all features and a compromise value is usually used "
-                     "that does not cause too much bulging on features with lower flow speed and accelerations while also not causing gaps on faster features.\n\n"
-                     "This feature aims to address this limitation by modeling the response of your printer's extrusion system depending "
-                     "on the volumetric flow speed and acceleration it is printing at. Internally, it generates a fitted model that can extrapolate the needed pressure "
-                     "advance for any given volumetric flow speed and acceleration, which is then emitted to the printer depending on the current print conditions.\n\n"
-                     "When enabled, the pressure advance value above is overridden. However, a reasonable default value above is "
-                     "strongly recommended to act as a fallback and for when tool changing.\n\n");
+    def->tooltip = L("The best Pressure Advance (PA) usually falls as speed and acceleration rise, so one fixed PA trades bulging slow corners against thin fast moves. Adaptive PA sets PA from the measured flow and acceleration while printing. The PA value above remains the fallback and the value at tool changes.");
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionBools{ false });
 
     // Orca: Adaptive pressure advance option and calibration values
     def = this->add("adaptive_pressure_advance_model", coStrings);
-    def->label = L("Adaptive pressure advance measurements (beta)");
+    def->label = L("Adaptive PA measurements (beta)");
     // xgettext:no-c-format, no-boost-format
-    def->tooltip = L("Add sets of pressure advance (PA) values, the volumetric flow speeds and accelerations they were measured at, separated by a comma. "
-                     "One set of values per line. For example\n"
+    def->tooltip = L("Calibrated PA, volumetric flow and acceleration triplets, one per line, separated by commas. For example:\n"
                      "0.04,3.96,3000\n0.033,3.96,10000\n0.029,7.91,3000\n0.026,7.91,10000\n\n"
                      "How to calibrate:\n"
-                     "1. Run the pressure advance test for at least 3 speeds per acceleration value. It is recommended that the test is run "
-                     "for at least the speed of the external perimeters, the speed of the internal perimeters and the fastest feature "
-                     "print speed in your profile (usually its the sparse or solid infill). Then run them for the same speeds for the slowest and fastest print accelerations, "
-                     "and no faster than the recommended maximum acceleration as given by the Klipper input shaper\n"
-                     "2. Take note of the optimal PA value for each volumetric flow speed and acceleration. You can find the flow number by selecting "
-                     "flow from the color scheme drop down and move the horizontal slider over the PA pattern lines. The number should be visible "
-                     "at the bottom of the page. The ideal PA value should be decreasing the higher the volumetric flow is. "
-                     "If it is not, confirm that your extruder is functioning correctly. The slower and with less acceleration you print, "
-                     "the larger the range of acceptable PA values. If no difference is visible, use the PA value from the faster test\n"
-                     "3. Enter the triplets of PA values, Flow and Accelerations in the text box here and save your filament profile.");
+                     "1. Run the PA test at 3 or more speeds (outer wall, inner wall and the fastest infill), at the lowest and highest "
+                     "print accelerations, up to the input shaper's maximum.\n"
+                     "2. Note the best PA for each flow and acceleration. Set the preview color scheme to Flow to read the mm³/s value. "
+                     "The best PA should fall as flow rises.\n"
+                     "3. Enter the triplets here and save the filament profile.");
     def->mode = comAdvanced;
     //def->gui_flags = "serialized";
     def->multiline = true;
@@ -2998,10 +3088,8 @@ void PrintConfigDef::init_fff_params()
     
     // xgettext:no-c-format, no-boost-format
     def = this->add("adaptive_pressure_advance_overhangs", coBools);
-    def->label = L("Enable adaptive pressure advance within features (beta)");
-    def->tooltip = L("Enable adaptive PA whenever there are flow changes in a feature, such as line width changes in a corner or overhangs.\n\n" 
-					"Not compatible with Prusa printers as they pause to process PA changes, which causes delays and defects.\n\n"
-					"This is an experimental option, as if the PA profile is not set accurately, it will cause uniformity issues.");
+    def->label = L("Adaptive PA inside features (beta)");
+    def->tooltip = L("Changes Pressure Advance within a feature when its flow changes, as on variable-width corners and overhangs. Experimental: calibrate the PA model first. Not for Prusa firmware, which pauses briefly on each PA change and leaves blobs.");
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionBools{ false });
 
@@ -3225,8 +3313,8 @@ void PrintConfigDef::init_fff_params()
     def->set_default_value(new ConfigOptionBool(false));
 
     def = this->add("bed_temperature_formula", coEnum);
-    def->label = L("Bed temperature type");
-    def->tooltip = L("This option determines how the bed temperature is set during slicing: based on the temperature of the first filament or the highest temperature of the printed filaments.");
+    def->label = L("Multi-filament bed temp rule");
+    def->tooltip = L("Sets whether the heated bed uses the first filament's temperature or the highest temperature among all filaments on the plate.");
     def->mode = comAdvanced;
     def->enum_keys_map = &ConfigOptionEnum<BedTempFormula>::get_enum_values();
     def->enum_values.push_back("by_first_filament");
@@ -3679,9 +3767,9 @@ void PrintConfigDef::init_fff_params()
     def->set_default_value(new ConfigOptionFloat(-1));
 
     def = this->add("bottom_layer_direction", coFloat);
-    def->label = L("Bottom layer direction");
+    def->label = L("Bottom layer line angle");
     def->category = L("Strength");
-    def->tooltip = L("Fixed angle for the bottom solid infill lines.\nSet to -1 to follow the default solid infill direction.");
+    def->tooltip = L("Fixed angle for bottom solid infill lines (-1 uses the default solid infill angle).");
     def->sidetext = u8"°";	// degrees, don't need translation
     def->min = -1;
     def->max = 360;
@@ -3699,11 +3787,9 @@ void PrintConfigDef::init_fff_params()
     def->set_default_value(new ConfigOptionPercent(20));
 
     def           = this->add("align_infill_direction_to_model", coBool);
-    def->label    = L("Align directions to model");
+    def->label = L("Rotate infill with model");
     def->category = L("Strength");
-    def->tooltip  = L("Aligns infill, bridge, ironing, and top/bottom surface directions to follow the model's orientation on the build plate.\n"
-                      "When enabled, these directions rotate together with the model so the printed features keep their intended orientation "
-                      "relative to the part, preserving optimal strength and surface characteristics regardless of how the model is placed.");
+    def->tooltip = L("Rotates infill, bridging, ironing, and top/bottom surface lines along with the model on the build plate, so part strength and surface grain stay consistent no matter how you orient it.");
     def->mode     = comAdvanced;
     def->set_default_value(new ConfigOptionBool(false));
 
@@ -3885,6 +3971,28 @@ void PrintConfigDef::init_fff_params()
     def->nullable = true;
     def->set_default_value(new ConfigOptionFloatsNullable{500});
 
+    def = this->add("nonplanar_fallback_top_acceleration", coFloats);
+    def->label = L("Planar fallback top surface");
+    def->category = L("Speed");
+    def->tooltip = L("Acceleration of top surface infill on an object Auto prints in planar layers because it found no curved "
+                     "surface for it, while the top surface acceleration keeps the value the process raised it to. 0 uses the "
+                     "top surface acceleration.");
+    def->sidetext = L(u8"mm/s²");
+    def->min = 0;
+    def->mode = comAdvanced;
+    def->nullable = true;
+    def->set_default_value(new ConfigOptionFloatsNullable{0});
+
+    def = this->add("nonplanar_raised_top_acceleration", coFloats);
+    def->label = L("Raised top surface");
+    def->category = L("Speed");
+    def->tooltip = L("The top surface acceleration the process raised for curved tops. The planar fallback top surface "
+                     "acceleration replaces only this value.");
+    def->sidetext = L(u8"mm/s²");
+    def->min = 0;
+    def->mode = comDevelop;
+    def->nullable = true;
+    def->set_default_value(new ConfigOptionFloatsNullable{0});
     def = this->add("outer_wall_acceleration", coFloats);
     def->label = L("Outer wall");
     def->category = L("Speed");
@@ -3938,14 +4046,14 @@ void PrintConfigDef::init_fff_params()
     def->set_default_value(new ConfigOptionFloatsNullable{300});
 
     def = this->add("accel_to_decel_enable", coBool);
-    def->label = L("Enable accel_to_decel");
+    def->label = L("Auto-adjust accel_to_decel");
     def->category = L("Speed");
-    def->tooltip = L("Klipper's max_accel_to_decel will be adjusted automatically.");
+    def->tooltip = L("Lets PancakeSlicer automatically tune Klipper's max_accel_to_decel.");
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionBool(true));
     
     def = this->add("accel_to_decel_factor", coPercent);
-    def->label = L("accel_to_decel");
+    def->label = L("Accel to decel ratio");
     def->category = L("Speed");
     // xgettext:no-c-format, no-boost-format
     def->tooltip = L("Klipper's max_accel_to_decel will be adjusted to this % of acceleration.");
@@ -4423,6 +4531,29 @@ void PrintConfigDef::init_fff_params()
     def->set_default_value(new ConfigOptionBool(0));
 
     // BBS
+    def          = this->add("adaptive_layer_height_error", coFloat);
+    def->label = L("Adaptive layer height");
+    def->category = L("Quality");
+    def->tooltip = L("Automatically adjusts layer height so stair-stepping on sloped surfaces stays within this distance of the true shape. Vertical walls keep your standard layer height, shallow slopes get thinner layers, and flat tops or bridges land cleanly on a layer boundary. Set to 0 to turn off. (Skipped when using manual variable layer heights, height modifiers, prime towers, organic tree supports, or vase mode.)");
+    def->sidetext = L("mm");
+    def->min     = 0;
+    def->mode    = comAdvanced;
+    def->set_default_value(new ConfigOptionFloat(0));
+
+    def          = this->add("overhang_layer_contact", coPercent);
+    def->label   = L("Overhang layer contact");
+    def->category = L("Quality");
+    def->tooltip = L("Thinner layers under overhangs: where a sloped underside would leave the outer wall resting on less "
+                     "than this share of its width on the layer below, the layers there get thin enough to keep it, down "
+                     "to the printer's minimum layer height. Undersides too flat for that are left to bridges and "
+                     "supports. Like the adaptive layer height, it also lands flat surfaces on layer boundaries and is "
+                     "not applied in the cases listed there, nor under the non-planar modes, whose curved overhangs "
+                     "print the undersides. 0 disables.");
+    def->sidetext = "%";
+    def->min     = 0;
+    def->max     = 90;
+    def->mode    = comAdvanced;
+    def->set_default_value(new ConfigOptionPercent(0));
     def = this->add("enable_arc_fitting", coEnum);
     def->label = L("Arc fitting");
     def->tooltip = L("Fit G2 and G3 arc moves to the toolpaths. Walls and surfaces are fitted within the resolution, while "
@@ -4523,8 +4654,8 @@ void PrintConfigDef::init_fff_params()
     def->set_default_value(new ConfigOptionEnum<PrinterStructure>(psUndefine));
 
     def = this->add("best_object_pos", coPoint);
-    def->label = L("Best object position");
-    def->tooltip = L("Best auto arranging position in range [0,1] w.r.t. bed shape.");
+    def->label = L("Default auto-arrange position");
+    def->tooltip = L("Preferred [0, 1] bed coordinates where auto-arrange centers parts.");
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionPoint(Vec2d(0.5, 0.5)));
 
@@ -4755,6 +4886,23 @@ void PrintConfigDef::init_fff_params()
     def->set_default_value(new ConfigOptionFloat(0.4));
 
     //Orca
+    def           = this->add("z_rivets", coBool);
+    def->label    = L("Z rivets");
+    def->category = L("Strength");
+    def->tooltip  = L("Fill the small closed cells of the sparse infill with single pours of plastic, a few layers at a time, so each "
+                      "poured cell is solid across the layers it fills. Neighbouring cells change pour layer so the seams are staggered.");
+    def->mode     = comSimple;
+    def->set_default_value(new ConfigOptionBool(false));
+
+    def           = this->add("z_rivet_span", coInt);
+    def->label    = L("Z rivet span");
+    def->category = L("Strength");
+    def->tooltip  = L("Number of layers each pour fills.");
+    def->sidetext = L("layers");
+    def->min      = 2;
+    def->max      = 20;
+    def->mode     = comAdvanced;
+    def->set_default_value(new ConfigOptionInt(16));
     def           = this->add("sparse_infill_rotate_template", coString);
     def->label    = L("Sparse infill rotation template");
     def->category = L("Strength");
@@ -5183,8 +5331,10 @@ void PrintConfigDef::init_fff_params()
     def->enum_keys_map = &ConfigOptionEnum<InfillPattern>::get_enum_values();
     def->enum_values.push_back("rectilinear");
     def->enum_values.push_back("concentric");
+    def->enum_values.push_back("archimedeanchords");
     def->enum_labels.push_back(L("Rectilinear"));
     def->enum_labels.push_back(L("Concentric"));
+    def->enum_labels.push_back(L("Archimedean Chords"));
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionEnum<InfillPattern>(ipRectilinear));
     
@@ -5292,6 +5442,1003 @@ void PrintConfigDef::init_fff_params()
     def->mode     = comExpert;
     def->set_default_value(new ConfigOptionFloat(0.05));
 
+    def = this->add("zaa_mid_layer_slice", coBool);
+    def->label    = L("Slice at mid-layer");
+    def->category = L("Quality");
+    def->tooltip  = L("Slice each layer at its middle, as without Z contouring, and move top surface lines up or down by up "
+                      "to half a layer onto the surface. Walls and steep faces then print as flat layers do, instead of "
+                      "from a slice near the bottom of the layer. Default: off.");
+    def->mode     = comExpert;
+    def->set_default_value(new ConfigOptionBool(false));
+
+    def = this->add("top_texture", coEnum);
+    def->label    = L("Top texture");
+    def->category = L("Quality");
+    def->tooltip  = L("A grip relief on top surfaces, grown through the last three solid layers under each top and faded out "
+                      "near its edges, so it stands on the layers below it. Ribs are rounded diagonal ridges, Knurl a diamond "
+                      "pattern of rounded bumps. The relief adds to the model's height. Default: None.");
+    def->enum_keys_map = &ConfigOptionEnum<TopTexture>::get_enum_values();
+    def->enum_values.push_back("none");
+    def->enum_values.push_back("ribs");
+    def->enum_values.push_back("knurl");
+    def->enum_labels.push_back(L("None"));
+    def->enum_labels.push_back(L("Ribs"));
+    def->enum_labels.push_back(L("Knurl"));
+    def->mode     = comAdvanced;
+    def->set_default_value(new ConfigOptionEnum<TopTexture>(TopTexture::None));
+
+    def = this->add("top_texture_depth", coFloat);
+    def->label    = L("Top texture depth");
+    def->category = L("Quality");
+    def->tooltip  = L("Height of the top texture's ridges or bumps over the flat top. Default: 0.18 mm.");
+    def->sidetext = L("mm");
+    def->min      = 0.02;
+    def->max      = 0.5;
+    def->mode     = comAdvanced;
+    def->set_default_value(new ConfigOptionFloat(0.18));
+
+    def = this->add("top_texture_pitch", coFloat);
+    def->label    = L("Top texture pitch");
+    def->category = L("Quality");
+    def->tooltip  = L("Distance between the top texture's ridges or bumps. Default: 5 mm.");
+    def->sidetext = L("mm");
+    def->min      = 1.;
+    def->max      = 50.;
+    def->mode     = comAdvanced;
+    def->set_default_value(new ConfigOptionFloat(5.));
+
+    def = this->add("nonplanar_top_shells", coInt);
+    def->label    = L("Curved top shells");
+    def->category = L("Quality");
+    def->tooltip  = L("Number of curved shells printed along the model's top surface. 0 prints none; -1 chooses the number for each "
+                      "curved area from its slope and size, as Auto does."
+                      " Default: 0. Unit: shells. Auto replaces this count with 2 to 6 shells per area, capped by the planar "
+                      "top and available depth.");
+    def->min      = -1;
+    def->max      = 10;
+    def->mode     = comSimple;
+    def->set_default_value(new ConfigOptionInt(0));
+
+    def = this->add("nonplanar_bottom_shells", coInt);
+    def->label    = L("Curved bottom shells");
+    def->category = L("Quality");
+    def->tooltip  = L("Number of curved shells printed along the model's underside, usually over support. 0 prints none; -1 prints "
+                      "one nozzle diameter of skin, 2 to 6 shells. With height bands, undersides steeper than 60° keep their planar "
+                      "walls. Auto prints them only with supports on, under undersides of 10° or less."
+                      " Default: 0. Unit: shells. Auto ignores this count and chooses 2 to 6 shells from nozzle diameter and shell height, "
+                      "only with supports enabled, on undersides up to 10 degrees.");
+    def->min      = -1;
+    def->max      = 10;
+    def->mode     = comAdvanced;
+    def->set_default_value(new ConfigOptionInt(0));
+
+    def = this->add("nonplanar_shell_layer_height", coFloat);
+    def->label    = L("Curved shell layer height");
+    def->category = L("Quality");
+    // xgettext:no-c-format, no-boost-format
+    def->tooltip  = L("Vertical thickness of each curved shell. 0 uses the layer height. At most 75% of the nozzle diameter."
+                      " Default: 0. Unit: mm. Auto retains a positive value; 0 derives the shell height from the layer "
+                      "profile.");
+    def->sidetext = L("mm");
+    def->min      = 0;
+    def->mode     = comExpert;
+    def->set_default_value(new ConfigOptionFloat(0));
+
+    def = this->add("nonplanar_max_slope", coFloat);
+    def->label    = L("Non-planar maximum slope");
+    def->category = L("Quality");
+    def->tooltip  = L("Curved shells and curved layers flatten wherever the surface is steeper than this. With the Z contouring or "
+                      "Planar fallback the head's own slope limit applies too, and areas flattened by more than the surface tolerance "
+                      "use the fallback. Curved overhangs bend by at most this angle, 40° when it is 0. 0 adds no limit."
+                      " Default: 0. Unit: degrees. Auto ignores this cap for top and bottom shells; head clearance and the steep planar "
+                      "admission rule still apply.");
+    def->sidetext = u8"°";
+    def->min      = 0;
+    def->max      = 90;
+    def->mode     = comExpert;
+    def->set_default_value(new ConfigOptionFloat(0));
+
+    def = this->add("nonplanar_max_surface_error", coFloat);
+    def->label    = L("Non-planar surface tolerance");
+    def->category = L("Quality");
+    def->tooltip  = L("Largest vertical gap allowed between the model and the curved shells. With the Z contouring or Planar "
+                      "fallback, areas the head cannot follow more closely use the fallback. With height bands the shells follow "
+                      "the surface, and adaptive curved shell height may thicken the outermost bead until its step reaches this "
+                      "tolerance. On rotary printers a top line tilts where an upright line would stand prouder than this. Auto "
+                      "chooses its own value per area."
+                      " Default: 0.05. Unit: mm. Auto replaces this tolerance with one quarter of the shell height, clamped "
+                      "to 0.02 to 0.1 mm.");
+    def->sidetext = L("mm");
+    def->min      = 0;
+    def->mode     = comExpert;
+    def->set_default_value(new ConfigOptionFloat(0.05));
+
+    def = this->add("nonplanar_min_patch_area", coFloat);
+    def->label    = L("Non-planar minimum patch area");
+    def->category = L("Quality");
+    def->tooltip  = L("With the Z contouring or Planar fallback, curved areas smaller than this, seen from above, use the fallback. "
+                      "Height bands keep every area."
+                      " Default: 16. Unit: mm². Auto derives its own area threshold; height bands bypass the area cut.");
+    def->sidetext = u8"mm²";
+    def->min      = 0;
+    def->mode     = comExpert;
+    def->set_default_value(new ConfigOptionFloat(16));
+
+    def = this->add("nonplanar_top_pattern", coEnum);
+    def->label    = L("Curved top pattern");
+    def->category = L("Quality");
+    def->tooltip  = L("Line pattern of the curved shells. Contour follows the surface's level lines: a spiral on round tops such as "
+                      "domes, straight lines elsewhere, and the only pattern that stays continuous across height bands. Rectilinear "
+                      "uses the solid infill direction. Concentric follows nested outlines."
+                      " Default: Contour. Unit: unitless choice. Auto chooses Contour, except where an object, modifier or "
+                      "height range overrides the top pattern.");
+    def->enum_keys_map = &ConfigOptionEnum<NonplanarTopPattern>::get_enum_values();
+    def->enum_values.push_back("contour");
+    def->enum_values.push_back("rectilinear");
+    def->enum_values.push_back("concentric");
+    def->enum_labels.push_back(L("Contour"));
+    def->enum_labels.push_back(L("Rectilinear"));
+    def->enum_labels.push_back(L("Concentric"));
+    def->mode     = comAdvanced;
+    def->set_default_value(new ConfigOptionEnum<NonplanarTopPattern>(NonplanarTopPattern::Contour));
+
+    def = this->add("nonplanar_top_order", coEnum);
+    def->label    = L("Curved top line order");
+    def->category = L("Quality");
+    def->tooltip  = L("How the lines of the outermost curved shell follow one another. Continuous zig-zag joins each line to the "
+                      "next at its end, as the solid layers under it print, so the nozzle stays on the surface without a stop, "
+                      "travel or lift between lines. Monotonic lays every line after its neighbour on one side, joined by "
+                      "moves without extrusion. As top surface pattern is monotonic when the top surface pattern is Monotonic or "
+                      "Monotonic line, and zig-zag otherwise; Smooth morph's, Conformal layers' and Slant's curved layers then "
+                      "use the top surface pattern itself. On Conformal layers, Monotonic line's separate lines step against "
+                      "each other on sloped layers and the export can step down to flat layers (chevron and pyramid samples)."
+                      " Default: Continuous zig-zag. Unit: unitless choice. Auto uses the same order.");
+    def->enum_keys_map = &ConfigOptionEnum<NonplanarTopOrder>::get_enum_values();
+    def->enum_values.push_back("continuous");
+    def->enum_values.push_back("monotonic");
+    def->enum_values.push_back("follow");
+    def->enum_labels.push_back(L("Continuous zig-zag"));
+    def->enum_labels.push_back(L("Monotonic"));
+    def->enum_labels.push_back(L("As top surface pattern"));
+    def->mode     = comAdvanced;
+    def->set_default_value(new ConfigOptionEnum<NonplanarTopOrder>(NonplanarTopOrder::Continuous));
+
+    def = this->add("nonplanar_top_direction", coFloat);
+    def->label    = L("Curved top direction");
+    def->category = L("Quality");
+    def->tooltip  = L("Direction of the lines on curved tops. Auto (-2) follows each top's longest stretch for fewer "
+                      "lines and turns; -1 follows the surface's contour lines; a custom angle is used exactly as "
+                      "set in every method. Default: Auto. Unit: degrees.");
+    def->sidetext = u8"°";
+    def->min      = -2;
+    def->max      = 180;
+    def->mode     = comAdvanced;
+    def->set_default_value(new ConfigOptionFloat(-2));
+
+    def = this->add("nonplanar_surface_spacing", coBool);
+    def->label    = L("Curved line spacing along surface");
+    def->category = L("Quality");
+    def->tooltip  = L("Space the lines of the curved shells by the line width measured along the surface, not from above. On slopes "
+                      "the lines lie closer and each carries less material, so the shell keeps its thickness. Applies to line "
+                      "patterns, not to the spirals and height-band lines of the Contour pattern."
+                      " Default: on. Unit: unitless on/off. Auto retains this setting.");
+    def->mode     = comExpert;
+    def->set_default_value(new ConfigOptionBool(true));
+
+    def = this->add("nonplanar_spiral_top", coBool);
+    def->label    = L("Spiral curved tops");
+    def->category = L("Quality");
+    def->tooltip  = L("Print the outermost shell of a round curved top, such as a dome or a bowl with a median slope of 12° or more, "
+                      "as one spiral from the rim to the apex, with no seam and no retraction. In spiral vase mode, in Auto and "
+                      "Manual, the wall carries on into a closed curved lid in the same extrusion unless curved bottom shells are "
+                      "printed. Otherwise Auto keeps the rings."
+                      " Default: on. Unit: unitless on/off. Auto disables this spiral except for the spiral-vase lid.");
+    def->mode     = comAdvanced;
+    def->set_default_value(new ConfigOptionBool(true));
+
+    def = this->add("nonplanar_sublayer_walls", coBool);
+    def->label    = L("Half-height outer walls");
+    def->category = L("Quality");
+    def->tooltip  = L("In Auto, Off and Curved tops (3-axis), print the outer wall as two lines of half the layer height where the face is steeper than "
+                      "25 degrees, vertical walls included, each at the outline of its own half of the layer, so the wall "
+                      "shows half the layer's ridges and a slope half its stair. The lower line prints at the end of the "
+                      "layer below. Slopes near 45 degrees are taken first, until the extra lines would add about 40 % "
+                      "of the part's estimated extrusion time; on typical parts every outer wall fits, for 5 to 20 % more "
+                      "print time. Walls already raised onto a top by Z contouring keep their single line.");
+    def->mode     = comAdvanced;
+    def->set_default_value(new ConfigOptionBool(false));
+
+    def = this->add("nonplanar_flow_mod", coBool);
+    def->label    = L("Non-planar flow modulation");
+    def->category = L("Quality");
+    def->tooltip  = L("Extrude each curved shell line by the bead the nozzle can lay there: the thickness above the material below, "
+                      "how far the flat nozzle tip reaches on a slope, and a smooth change along the line. Thin and steep parts of "
+                      "the shells print slower, within the filament's maximum volumetric speed."
+                      " Default: on. Unit: unitless on/off. Auto retains this setting.");
+    def->mode     = comExpert;
+    def->set_default_value(new ConfigOptionBool(true));
+
+    def = this->add("nonplanar_adaptive_bands", coBool);
+    def->label    = L("Adaptive curved shell height");
+    def->category = L("Quality");
+    def->tooltip  = L("Vary the thickness of the curved top shells with the surface, as adaptive layer height does for flat layers: "
+                      "thin outer beads where slope or curvature would leave steps larger than the non-planar surface tolerance, "
+                      "thick beads on gentle slopes, from 0.2 to 0.75 of the nozzle diameter (0.6 for the outermost bead). The shells "
+                      "keep their total thickness, so gentle areas need fewer of them. Height bands only. Where the clearance repair "
+                      "finds the head hitting printed material, the shells there keep a uniform thickness."
+                      " Default: off. Unit: unitless on/off. Auto retains this setting.");
+    def->mode     = comExpert;
+    def->set_default_value(new ConfigOptionBool(false));
+
+    def = this->add("nonplanar_infill_depth", coFloat);
+    def->label    = L("Curved infill depth");
+    def->category = L("Quality");
+    def->tooltip  = L("With height bands, this much sparse infill under the curved top shells follows the surface too, so the shells "
+                      "rest on a curved base instead of the steps of the flat layers. The step to the flat layers moves into the "
+                      "sparse infill, where it does not show. Rounded to whole shell layers. 0 curves only the shells. Manual only: Auto "
+                      "curves only the shells."
+                      " Default: 2. Unit: mm. Auto overrides this depth with 0 mm.");
+    def->sidetext = L("mm");
+    def->min      = 0;
+    def->max      = 20;
+    def->mode     = comAdvanced;
+    def->set_default_value(new ConfigOptionFloat(2.));
+
+    def = this->add("nonplanar_strength_roads", coBool);
+    def->label    = L("Load-aligned curved infill");
+    def->category = L("Strength");
+    def->tooltip  = L("Lay the hidden curved layers for strength: their infill runs along and across the direction that carries "
+                      "the load (where the surface curves least, else the part's long axis), turning 90° from layer to layer, and "
+                      "each curved layer under the top shells gets a curved wall along its edge instead of ending against the flat "
+                      "layers. The visible top shell keeps its own pattern."
+                      " Default: on. Unit: unitless on/off. Auto retains this setting.");
+    def->mode     = comExpert;
+    def->set_default_value(new ConfigOptionBool(true));
+
+    def = this->add("nonplanar_ironing", coBool);
+    def->label    = L("Curved ironing");
+    def->category = L("Quality");
+    def->tooltip  = L("Iron the curved top after its last shell, with the process ironing pattern, spacing, flow, speed and inset. "
+                      "An ironing type other than \"No ironing\" irons curved tops too. Ironing stops where the slope would press "
+                      "the flat nozzle tip through the shell, and flexible filaments are not ironed. Auto irons a curved area only "
+                      "when ironing is asked for and the flat nozzle tip fits its curvature; an object, modifier or height range set "
+                      "to \"No ironing\" irons none."
+                      " Default: off. Unit: unitless on/off. Auto admits requested ironing only where the nozzle land fits "
+                      "the curvature, and disables it on rotary printers.");
+    def->mode     = comAdvanced;
+    def->set_default_value(new ConfigOptionBool(false));
+
+    def = this->add("nonplanar_top_finish_flow", coFloat);
+    def->label    = L("Curved top flow");
+    def->category = L("Quality");
+    def->tooltip  = L("Flow for curved top layers. Lower it if curved tops look over-extruded. Default: 0.95.");
+    def->sidetext = u8"×";
+    def->min      = 0.5;
+    def->max      = 1.5;
+    def->mode     = comAdvanced;
+    def->set_default_value(new ConfigOptionFloat(0.95));
+
+    def = this->add("nonplanar_curved_shell_flow", coFloat);
+    def->label    = L("Curved shell flow");
+    def->category = L("Quality");
+    def->tooltip  = L("Flow for the curved shells under the curved top of Curved tops. Default: 1.");
+    def->sidetext = u8"×";
+    def->min      = 0.5;
+    def->max      = 1.5;
+    def->mode     = comExpert;
+    def->set_default_value(new ConfigOptionFloat(1.));
+
+    def = this->add("nonplanar_tilt_flow", coFloats);
+    def->label    = L("Curved top flow by slope");
+    def->category = L("Quality");
+    def->tooltip  = L("Flow of the curved top shells by surface slope, at 0, 10, 20, 30 and 40°, interpolated between and held beyond "
+                      "40°. A tilted bead wets the layer below differently from a level one. Use experimentally calibrated flow "
+                      "multipliers for your printer and filament."
+                      " Default: 1, 1, 1, 1, 1. Unit: unitless multipliers at 0/10/20/30/40 degrees. Auto retains this "
+                      "setting.");
+    def->min      = 0.5;
+    def->max      = 1.5;
+    def->mode     = comAdvanced;
+    def->set_default_value(new ConfigOptionFloats{ 1., 1., 1., 1., 1. });
+
+    def = this->add("nonplanar_top_speed_factor", coPercent);
+    def->label    = L("Curved top speed");
+    def->category = L("Speed");
+    // xgettext:no-c-format, no-boost-format
+    def->tooltip  = L("Speed of the visible curved top lines. Below 100%, a share of the speed each line would otherwise run after "
+                      "the slope, Z and flow limits; above, a share of the top surface speed, under the same limits. Calibration > "
+                      "Non-planar > Curved-top quality measures it."
+                      " Default: 100. Unit: percent. Auto retains this setting.");
+    def->sidetext = "%";
+    def->min      = 10;
+    def->max      = 200;
+    def->mode     = comAdvanced;
+    def->set_default_value(new ConfigOptionPercent(100));
+
+    def = this->add("nonplanar_top_fan_boost", coPercent);
+    def->label    = L("Curved top fan boost");
+    def->category = L("Cooling");
+    def->tooltip  = L("Extra part cooling on the visible curved top lines, as a share of the way from the layer's fan speed to the "
+                      "overhang fan speed. 0 leaves the fan to curved line cooling; 100 runs those lines at the overhang fan speed. "
+                      "Needs curved line cooling. Tune this using a curved-top test print."
+                      " Default: 0. Unit: percent. Auto retains this setting.");
+    def->sidetext = "%";
+    def->min      = 0;
+    def->max      = 100;
+    def->mode     = comAdvanced;
+    def->set_default_value(new ConfigOptionPercent(0));
+
+    def = this->add("nonplanar_overhangs", coBool);
+    def->label    = L("Curved overhangs");
+    def->category = L("Quality");
+    def->tooltip  = L("Print overhangs too steep for flat layers without support: under the overhang the layers bend down and away "
+                      "from the supported part, so each layer reaches only a fraction of a line width beyond the one below. Covers "
+                      "undersides down to flat roofs, and bridges that curved bridges do not take. The layers bend by at most the "
+                      "non-planar maximum slope, 40° when it is 0. With supports and the curved support interface on, supported "
+                      "overhangs get that interface instead. Auto always prints them and leaves support out under them."
+                      " Default: off. Unit: unitless on/off. Auto enables curved overhangs regardless of this switch.");
+    def->mode     = comAdvanced;
+    def->set_default_value(new ConfigOptionBool(false));
+
+    def = this->add("nonplanar_bridges", coBool);
+    def->label    = L("Curved bridges");
+    def->category = L("Quality");
+    def->tooltip  = L("Print bridges spanning 4 to 45 mm as shallow curves that sag 1/80 of the span from both ends, the shape the hot "
+                      "bead settles into, instead of straight lines that droop after they are laid. The layers above level the sag "
+                      "out with thicker beads. Not with supports on, which would stand in the sag. Auto prints them whenever supports "
+                      "are off."
+                      " Default: off. Unit: unitless on/off. Auto enables curved bridges when supports are off regardless of "
+                      "this switch.");
+    def->mode     = comAdvanced;
+    def->set_default_value(new ConfigOptionBool(false));
+
+    def = this->add("nonplanar_fallback", coEnum);
+    def->label    = L("Non-planar fallback");
+    def->category = L("Quality");
+    def->tooltip  = L("How to print top areas the head cannot follow in one curved pass. Height bands prints every top area curved, "
+                      "in thin bands from the lowest up, so the head never meets material printed before. Z contouring and Planar "
+                      "curve only the areas the head can print in any order; Z contouring smooths the steps of the flat layers left "
+                      "elsewhere, Planar prints them as usual. Quality > Z contouring stays separate."
+                      " Default: Height bands. Unit: unitless choice. Auto always selects Height bands.");
+    def->enum_keys_map = &ConfigOptionEnum<NonplanarFallback>::get_enum_values();
+    def->enum_values.push_back("none");
+    def->enum_values.push_back("zaa");
+    def->enum_values.push_back("planar");
+    def->enum_labels.push_back(L("Height bands"));
+    def->enum_labels.push_back(L("Z contouring"));
+    def->enum_labels.push_back(L("Planar"));
+    def->mode     = comExpert;
+    def->set_default_value(new ConfigOptionEnum<NonplanarFallback>(NonplanarFallback::None));
+
+    def = this->add("nonplanar_full_conformal_max_thickness", coFloat);
+    def->label    = L("Curved thin-part thickness");
+    def->category = L("Quality");
+    def->tooltip  = L("Print parts up to this thick entirely in curved layers that blend from the underside to the top, walls and "
+                      "infill included, with no flat layers: wing skins, domes, canopies, panels. Thicker or steeper areas stay "
+                      "planar. 0 prints none in Manual and Multiplanar. Auto prints them only on a model with holes in its surface "
+                      "(open edges on more than 1 in 100 facets), up to this thickness or 15 shell layers at 0; on a closed model, "
+                      "none. Not in spiral vase mode."
+                      " Default: 0. Unit: mm. Auto uses a positive value only on open meshes, or 15 shell layers at 0; closed "
+                      "meshes use none.");
+    def->sidetext = L("mm");
+    def->min      = 0;
+    def->mode     = comAdvanced;
+    def->set_default_value(new ConfigOptionFloat(0));
+
+    def = this->add("nonplanar_surface_resolution", coFloat);
+    def->label    = L("Non-planar surface resolution");
+    def->category = L("Quality");
+    def->tooltip  = L("Grid spacing used to sample curved surfaces. Smaller values follow finer detail but take more time and memory."
+                      " Default: 0.2. Unit: mm. Auto retains this setting.");
+    def->sidetext = L("mm");
+    def->min      = 0.05;
+    def->max      = 2;
+    def->mode     = comExpert;
+    def->set_default_value(new ConfigOptionFloat(0.2));
+
+    def = this->add("nonplanar_max_patch_height", coFloat);
+    def->label    = L("Maximum curved band height");
+    def->category = L("Quality");
+    def->tooltip  = L("Height of the bands the curved top shells print in. With height bands, 0 uses the head's reach (how far it can "
+                      "sink beside material already printed) and a smaller value makes the bands shorter. With the Z contouring or "
+                      "Planar fallback, a positive value splits tall areas into bands this high and 0 leaves them whole. Curved bottom "
+                      "bands keep their own limit."
+                      " Default: 0. Unit: mm. Auto replaces this cap with a head-derived limit; height bands also obey the "
+                      "head reach.");
+    def->sidetext = L("mm");
+    def->min      = 0;
+    def->mode     = comExpert;
+    def->set_default_value(new ConfigOptionFloat(0));
+
+    def = this->add("nonplanar_wave", coEnum);
+    def->label = L("Non-planar waves");
+    def->category = L("Quality");
+    def->tooltip = L("Ripple the top shells, the whole object above a flat base, or sparse infill. Works on fixed-head printers with any non-planar mode. Rotary printers ignore this setting. Default: Off. Unit: unitless choice.");
+    def->enum_keys_map = &ConfigOptionEnum<NonplanarWave>::get_enum_values();
+    def->enum_values = { "off", "top", "whole", "infill" };
+    def->enum_labels = { L("Off"), L("Top shells"), L("Whole object"), L("Sparse infill") };
+    def->mode = comSimple;
+    def->set_default_value(new ConfigOptionEnum<NonplanarWave>(NonplanarWave::Off));
+
+    def = this->add("nonplanar_wave_amplitude", coFloat);
+    def->label = L("Wave amplitude");
+    def->category = L("Quality");
+    def->tooltip = L("Peak height of the waves. Sparse infill is limited to half the layer height. Top shells are limited to half a layer height for nozzle-land clearance. Default: 0.4. Unit: mm.");
+    def->sidetext = L("mm");
+    def->min = 0.;
+    def->max = 5.;
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionFloat(0.4));
+
+    def = this->add("nonplanar_wave_wavelength", coFloat);
+    def->label = L("Wave wavelength");
+    def->category = L("Quality");
+    def->tooltip = L("Distance between wave crests. Longer waves are gentler. Default: 30. Unit: mm.");
+    def->sidetext = L("mm");
+    def->min = 2.;
+    def->max = 1000.;
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionFloat(30.));
+
+    def = this->add("nonplanar_wave_pattern", coEnum);
+    def->label = L("Wave pattern");
+    def->category = L("Quality");
+    def->tooltip = L("Waves run in one direction, ripples spread from the object's centre, and crosshatch waves cross in X and Y. Default: Waves. Unit: unitless choice.");
+    def->enum_keys_map = &ConfigOptionEnum<NonplanarWavePattern>::get_enum_values();
+    def->enum_values = { "waves", "ripple", "crosshatch" };
+    def->enum_labels = { L("Waves"), L("Ripple"), L("Crosshatch") };
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionEnum<NonplanarWavePattern>(NonplanarWavePattern::Waves));
+
+    def = this->add("nonplanar_wave_direction", coFloat);
+    def->label = L("Wave direction");
+    def->category = L("Quality");
+    def->tooltip = L("Direction of the wave field in the XY plane. Used by the Waves pattern. Default: 45. Unit: degrees.");
+    def->sidetext = L("°");
+    def->min = 0.;
+    def->max = 360.;
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionFloat(45.));
+    def = this->add("nonplanar_region_source", coEnum);
+    def->label = L("Non-planar regions");
+    def->category = L("Quality");
+    def->tooltip = L("Auto detects curved tops. Paint only uses enforced areas. Blocked areas always stay planar.");
+    def->enum_keys_map = &ConfigOptionEnum<NonplanarRegionSource>::get_enum_values();
+    def->enum_values = {"auto", "paint_only"};
+    def->enum_labels = {L("Auto"), L("Paint only")};
+    def->mode = comSimple;
+    def->set_default_value(new ConfigOptionEnum<NonplanarRegionSource>(NonplanarRegionSource::Auto));
+
+    def = this->add("nonplanar_enabled", coBool);
+    def->label = L("Enable non-planar slicing");
+    def->category = L("Others");
+    def->tooltip = L("Use curved or tilted toolpaths with the selected non-planar mode. Turn this off to use normal planar slicing, including for objects with saved non-planar overrides. Your non-planar settings are retained.");
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionBool(false));
+
+    def = this->add("nonplanar_mode", coEnum);
+    def->label    = L("Non-planar mode");
+    def->category = L("Quality");
+    def->tooltip  = L("Flat layers: every layer flat, just like standard OrcaSlicer — fastest.\n"
+                      "Auto: on a fixed print head, picks Smooth morph for a single gentle curved top (like a low "
+                      "dome, wave, ramp, or lid) and Curved tops otherwise; on a printer with rotary axes, uses "
+                      "curved layers wherever the head clears them.\n"
+                      "Manual: uses the curved settings below, exactly as you set them.\n"
+                      "Multiplanar: splits the part into chunks of flat layers, tilting each chunk so overhangs need "
+                      "less support.\n"
+                      "Rotary curved layers: prints the whole part in curved layers, tilting the table so each line "
+                      "lays level under the nozzle (needs two rotary axes).\n"
+                      "One-shot field (advanced): rotary curved layers solved automatically for your part — "
+                      "balancing surface smoothness, support, print time, and head clearance in under a minute.\n"
+                      "Curved tops: bends the top layers (3 by default) over every gentle top the print head clears, "
+                      "while flat tops get mid-layer Z smoothing.\n"
+                      "Smooth morph: gently bends every layer from the flat base up to the top — lowest error on "
+                      "domes and lids, taking up to ~1.4× flat time.\n"
+                      "Slant: tilts layers from the bed like a belt printer on a fixed 3-axis head (flat first "
+                      "layer, then each layer tilts a little more up to the slant angle); makes faces sloping the "
+                      "same way smoother, while flat tops step.\n"
+                      "Conformal layers (experimental): top shells follow every top up to 20° at a steady thickness, "
+                      "each top one whole layer sliced right on the model; flat layers elsewhere, printed in bands "
+                      "the head clears.\n"
+                      "Default: Flat layers. Unit: unitless choice. Auto is picked explicitly by a process or object "
+                      "and won't overwrite your stored mode.");
+    def->enum_keys_map = &ConfigOptionEnum<NonplanarMode>::get_enum_values();
+    def->enum_values.push_back("off");
+    def->enum_values.push_back("auto");
+    def->enum_values.push_back("manual");
+    def->enum_values.push_back("multiplanar");
+    def->enum_values.push_back("field");
+    def->enum_values.push_back("smooth_morph");
+    def->enum_values.push_back("oneshot");
+    def->enum_values.push_back("nonplanar_top");
+    def->enum_values.push_back("slant");
+    def->enum_values.push_back("conformal_layers");
+    def->enum_labels.push_back(L("Flat layers"));
+    def->enum_labels.push_back(L("Auto"));
+    def->enum_labels.push_back(L("Manual"));
+    def->enum_labels.push_back(L("Multiplanar"));
+    def->enum_labels.push_back(L("Rotary curved layers"));
+    def->enum_labels.push_back(L("Smooth morph"));
+    def->enum_labels.push_back(L("One-shot field (advanced)"));
+    def->enum_labels.push_back(L("Curved tops"));
+    def->enum_labels.push_back(L("Slant"));
+    def->enum_labels.push_back(L("Conformal layers"));
+    def->mode     = comSimple;
+    def->set_default_value(new ConfigOptionEnum<NonplanarMode>(NonplanarMode::Off));
+
+    def = this->add("nonplanar_continuous_top", coBool);
+    def->label = L("Continuous curved top");
+    def->category = L("Quality");
+    def->tooltip = L("Generate a connected stripe field over each curved top to reduce transitions. Experimental; normal clearance checks still apply.");
+    def->mode = comDevelop;
+    def->set_default_value(new ConfigOptionBool(false));
+
+    def = this->add("nonplanar_curved_max_angle", coFloat);
+    def->label = L("Maximum curved top angle");
+    def->category = L("Quality");
+    def->tooltip = L("The steepest surface any curved slicing method will try to follow. If the print head would collide "
+                     "deeper than your collision tolerance, the angle steps down (40, 35, 30, 25, 20, 16, 12) and "
+                     "the slice tells you which angle it used. Supported range: 0–45°. Default: 30°. Unit: degrees.");
+    def->sidetext = L("°");
+    def->min = 0;
+    def->max = 45;
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionFloat(30));
+    def = this->add("nonplanar_curved_top_layers", coInt);
+    def->label = L("Curved top layers");
+    def->category = L("Quality");
+    def->tooltip = L("How many layers on top follow the curved surface. A number is used exactly as set; only a head collision beyond "
+                     "the Head clearance limits flattens a patch. 0 (Auto): each method's own count, Curved tops 3, "
+                     "Conformal layers and Smooth morph the profile's top shell layers. Default: Auto. Unit: layers.");
+    def->sidetext = L("layers");
+    def->min = 0;
+    def->max = 20;
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionInt(0));
+    def = this->add("nonplanar_curved_min_area", coFloat);
+    def->label = L("Minimum curved top area");
+    def->category = L("Quality");
+    def->tooltip = L("Smaller tops print flat. Applies to Curved tops and Conformal layers. 0: every top. Default: 0. Unit: mm².");
+    def->sidetext = u8"mm²";
+    def->min = 0;
+    def->max = 10000;
+    def->mode = comExpert;
+    def->set_default_value(new ConfigOptionFloat(0));
+    def = this->add("nonplanar_curved_shell_speed", coPercent);
+    def->label = L("Curved shell speed");
+    def->category = L("Speed");
+    def->tooltip = L("Speed of the curved shells of Curved tops. Below 100%, a share of the speed each line "
+                     "would otherwise run after the slope and Z limits; above, a share of its flat speed, under the same limits. "
+                     "Default: 100. Unit: percent.");
+    def->sidetext = "%";
+    def->min = 10;
+    def->max = 200;
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionPercent(100));
+    def = this->add("nonplanar_morph_layers", coInt);
+    def->label = L("Morph layers");
+    def->category = L("Quality");
+    def->tooltip = L("Fewest layers over which Smooth morph blends a curved top back into flat layers. More layers give a gentler "
+                     "blend. Default: 5. Unit: layers.");
+    def->sidetext = L("layers");
+    def->min = 2;
+    def->max = 30;
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionInt(5));
+    def = this->add("nonplanar_conformal_rounding", coFloat);
+    def->label = L("Shell rounding");
+    def->category = L("Quality");
+    def->tooltip = L("How far the shells under a curved top are smoothed, so the Z axis need not slow for every crest. The top "
+                     "layer stays exact. 0: follow the top exactly. Default: 8. Unit: mm.");
+    def->sidetext = L("mm");
+    def->min = 0;
+    def->max = 20;
+    def->mode = comExpert;
+    def->set_default_value(new ConfigOptionFloat(8));
+    def = this->add("nonplanar_conformal_fallback_angle", coFloat);
+    def->label = L("Fallback angle");
+    def->category = L("Quality");
+    def->tooltip = L("Steepest top Conformal layers follows on its retry after the print head met the part. Only an angle under "
+                     "the maximum curved top angle changes the retry. Default: 15. Unit: degrees.");
+    def->sidetext = u8"°";
+    def->min = 5;
+    def->max = 45;
+    def->mode = comExpert;
+    def->set_default_value(new ConfigOptionFloat(15));
+    def = this->add("nonplanar_conformal_ramp_layers", coInt);
+    def->label = L("Ramp layers");
+    def->category = L("Quality");
+    def->tooltip = L("Fewest layers of the ramp under Conformal layers' curved band, from the flat layers up to the band. Tops too "
+                     "close to the flat base for the band and this ramp print flat. Default: 2. Unit: layers.");
+    def->sidetext = L("layers");
+    def->min = 1;
+    def->max = 20;
+    def->mode = comExpert;
+    def->set_default_value(new ConfigOptionInt(2));
+    def = this->add("nonplanar_deform", coEnum);
+    def->label    = L("Curved layers through the whole part");
+    def->category = L("Quality");
+    def->tooltip  = L("Print the whole part in curved layers, walls, infill, top and bottom, in height bands the head clears.\n"
+                      "Chosen explicitly (any value but Auto and Off), the outer walls on faces steeper than 25° stay planar, "
+                      "with their half-height beads, around the curved inside; the bands are then 1 mm tall, which costs time.\n"
+                      "Auto (recommended): in Auto mode, only where it measures better than curved top shells alone.\n"
+                      "Column field: every layer stretched column by column so the top lies on one layer. Best on domes; "
+                      "flat and saddle tops cross thin layers.\n"
+                      "QuickCurve (experimental): one smooth surface fitted to the top, every layer above a short base that "
+                      "surface shifted up, all of one thickness. Best on low parts with gently curved tops; a tall dome's rim "
+                      "still crosses layers.\n"
+                      "Conical (experimental): shallow cones sloping down outward from the part's centre, for overhangs that "
+                      "lean outward. Tops cross the cones.\n"
+                      "Optimized field (experimental): curved layers solved to follow the top and lean under overhangs within "
+                      "the head's reach.\n"
+                      "Off: never. A layer source that cannot slice a part falls back to Auto's curved shells with a warning."
+                      " Default: Auto. Unit: unitless choice. In Auto mode, Auto compares the column-field slice with the "
+                      "shells: a whole-surface gain that pays for its time, no worse top and bounded added overhang. The "
+                      "other values force their field.");
+    def->enum_keys_map = &ConfigOptionEnum<NonplanarDeform>::get_enum_values();
+    def->enum_values.push_back("off");
+    def->enum_values.push_back("auto");
+    def->enum_values.push_back("on");
+    def->enum_values.push_back("quickcurve");
+    def->enum_values.push_back("conical");
+    def->enum_values.push_back("optimized");
+    def->enum_labels.push_back(L("Off"));
+    def->enum_labels.push_back(L("Auto"));
+    def->enum_labels.push_back(L("Column field"));
+    def->enum_labels.push_back(L("QuickCurve (experimental)"));
+    def->enum_labels.push_back(L("Conical (experimental)"));
+    def->enum_labels.push_back(L("Optimized field (experimental)"));
+    def->mode     = comAdvanced;
+    def->set_default_value(new ConfigOptionEnum<NonplanarDeform>(NonplanarDeform::Auto));
+    def = this->add("multiplanar_max_planes", coInt);
+    def->label    = L("Multiplanar maximum planes");
+    def->category = L("Quality");
+    def->tooltip  = L("Most cut planes in one object. Each plane starts a new chunk of flat layers.");
+    def->min      = 1;
+    def->max      = 16;
+    def->mode     = comAdvanced;
+    def->set_default_value(new ConfigOptionInt(3));
+    def = this->add("multiplanar_overhang_threshold", coFloat);
+    def->label    = L("Multiplanar overhang threshold");
+    def->category = L("Quality");
+    def->tooltip  = L("Undersides flatter than this, measured from their own layers, count as overhangs. Multiplanar places its cut "
+                      "planes to remove them; rotary curved layers tilt until they clear it by 5°. Auto uses it too when it plans "
+                      "chunks on a rotary printer.");
+    def->sidetext = u8"°";
+    def->min      = 5;
+    def->max      = 85;
+    def->mode     = comAdvanced;
+    def->set_default_value(new ConfigOptionFloat(45));
+    def = this->add("nonplanar_slant_angle", coFloat);
+    def->label    = L("Slant angle");
+    def->category = L("Quality");
+    def->tooltip  = L("Tilt of Slant's layers from the bed, used as set. Only an angle at which the print head would hit the part "
+                      "is lowered, to the steepest it clears (on an A1 mini about 25° front to back, 7° left to right). "
+                      "Default: 15. Unit: degrees.");
+    def->sidetext = u8"°";
+    def->min      = 1;
+    def->max      = 45;
+    def->mode     = comExpert;
+    def->set_default_value(new ConfigOptionFloat(15));
+    def = this->add("nonplanar_slant_direction", coFloat);
+    def->label    = L("Slant direction");
+    def->category = L("Quality");
+    def->tooltip  = L("Which way Slant's layers face and slope down (around Z, counterclockwise from +X). -1 picks "
+                      "the best of 8 directions for the least stair-stepping and overhang on your part. Default: -1. "
+                      "Unit: degrees.");
+    def->sidetext = u8"°";
+    def->min      = -1;
+    def->max      = 360;
+    def->mode     = comExpert;
+    def->set_default_value(new ConfigOptionFloat(-1));
+    def = this->add("nonplanar_slant_start_height", coFloat);
+    def->label    = L("Slant start height");
+    def->category = L("Quality");
+    def->tooltip  = L("Height of the last flat layer before Slant starts tilting. 0 starts tilting right after the "
+                      "first layer, as low as the print head can clear. Without morphing, a negative height drops "
+                      "the tilted start plane below the bed so tilted layers reach further down the part. Default: "
+                      "0. Unit: mm.");
+    def->sidetext = L("mm");
+    def->min      = -1000;
+    def->max      = 1000;
+    def->mode     = comExpert;
+    def->set_default_value(new ConfigOptionFloat(0));
+    def = this->add("nonplanar_slant_morph_layers", coInt);
+    def->label    = L("Slant morph layers");
+    def->category = L("Quality");
+    def->tooltip  = L("How many layers Slant takes to bend from flat to the full slant angle, tilting a bit more on "
+                      "each layer. Wider parts or steeper angles need more layers so every layer stays between 0.2× "
+                      "and 0.8× your nozzle diameter thick. Set to 0 to turn morphing off (cuts straight with the "
+                      "tilted start plane — flat layers below, tilted above). Default: 0.");
+    def->min      = 0;
+    def->max      = 1000;
+    def->mode     = comExpert;
+    def->set_default_value(new ConfigOptionInt(0));
+    def = this->add("nonplanar_auto_support", coBool);
+    def->label    = L("Add support where a part would float");
+    def->category = L("Support");
+    def->tooltip  = L("With support off, Auto and One-shot still add tree support, critical regions only, where the part "
+                      "would otherwise print in the air (floating regions, a floating cantilever), and say so. Off: no support "
+                      "unless you enable it.");
+    def->mode     = comAdvanced;
+    def->set_default_value(new ConfigOptionBool(true));
+    def = this->add("nonplanar_support_interface", coBool);
+    def->label    = L("Curved support interface");
+    def->category = L("Support");
+    def->tooltip  = L("Under a curved underside, print the top support interface along the underside, offset down by the top Z "
+                      "distance, and the first bottom layer over it as a curved layer. The support body stays planar. At most two "
+                      "interface layers are curved, fewer where the head's reach requires. Every non-planar mode but Off; needs a "
+                      "print head on the printer's Non-planar page. With supports on it replaces curved overhangs, except in Auto, "
+                      "which curves it only under curved overhangs, curved bottom shells and undersides of 10° or less."
+                      " Default: on. Unit: unitless on/off. Auto retains this switch and restricts curved interfaces to the "
+                      "curved underside areas it admits.");
+    def->mode     = comAdvanced;
+    def->set_default_value(new ConfigOptionBool(true));
+    def = this->add("nonplanar_steep_skin", coBool);
+    def->label    = L("Tilted skin on steep faces");
+    def->category = L("Quality");
+    def->tooltip  = L("On a printer with a tilting table or head, replace the outer wall of steep faces (39° to 80° from "
+                      "horizontal, such as chamfers) with roads laid up the face with the nozzle tilted toward it, after the "
+                      "object's last layer. This removes the layer stair on those faces. Only faces bounded by edges are "
+                      "skinned, and only when they make at least 300 mm² and 10% of the visible surface; curved and organic "
+                      "surfaces keep their planar wall. Needs non-planar mode Auto."
+                      " Default: off. Unit: unitless on/off.");
+    def->mode     = comAdvanced;
+    def->set_default_value(new ConfigOptionBool(false));
+    def = this->add("nonplanar_oneshot_routes", coBool);
+    def->label    = L("One-shot tilted routes");
+    def->category = L("Quality");
+    def->tooltip  = L("On a printer with a tilting table or head, non-planar mode One-shot also offers to print overhanging "
+                      "branches in tilted planar chunks, as Auto plans them, and picks a chunked print over the planar one "
+                      "only where it is better on the same objective and within the same time limit. Printers without "
+                      "rotary axes ignore it."
+                      " Default: on. Unit: unitless on/off.");
+    def->mode     = comAdvanced;
+    def->set_default_value(new ConfigOptionBool(true));
+    def = this->add("nonplanar_oneshot_fan_step", coFloat);
+    def->label    = L("One-shot route joint step");
+    def->category = L("Quality");
+    def->tooltip  = L("Where two chunks of a One-shot tilted route meet, the layers turn from one direction to the other in "
+                      "steps of at most this angle, so the joint shows as a gradual turn instead of a line. Smaller steps make "
+                      "the joint less visible and add a few layers. Where a route planned this way would exceed One-shot's "
+                      "time limit, it is planned again with 10 degree steps. Printers without rotary axes ignore it."
+                      " Default: 7. Unit: degrees.");
+    def->sidetext = u8"°";
+    def->min      = 1;
+    def->max      = 45;
+    def->mode     = comAdvanced;
+    def->set_default_value(new ConfigOptionFloat(7.));
+    def = this->add("nonplanar_atom_toolpath", coString);
+    def->label    = L("Atomizer toolpath");
+    def->category = L("Quality");
+    def->tooltip  = L("Path of a toolpath written by Atomizer (.poses or .npz) for this object. When set, the "
+                      "object prints that whole-part curved toolpath instead of its layers. Empty slices normally."
+                      " Default: empty. Unit: file path. Auto retains this setting.");
+    def->mode     = comDevelop;
+    def->set_default_value(new ConfigOptionString(""));
+    def = this->add("nonplanar_field_file", coString);
+    def->label    = L("Layer field file");
+    def->category = L("Quality");
+    def->tooltip  = L("Path of a layer field (.npz, npfield v1) for this object. When set, rotary curved layers follow that field "
+                      "instead of solving their own. Empty solves the field. Default: empty. Unit: file path.");
+    def->mode     = comDevelop;
+    def->set_default_value(new ConfigOptionString(""));
+    def = this->add("nonplanar_collision_check", coEnum);
+    def->label    = L("Head clearance check");
+    def->category = L("Quality");
+    def->tooltip  = L("Check that the print head clears material printed before. Off skips it, Warn reports moves that would hit, "
+                      "Block export refuses to export while curved moves still hit. Auto checks at least as Warn. Only the parts of "
+                      "the machine in the head model are checked; the Clearance view lists what it leaves out."
+                      " Default: Warn. Unit: unitless choice. Auto raises Off to Warn and retains Block export.");
+    def->enum_keys_map = &ConfigOptionEnum<NonplanarCollisionCheck>::get_enum_values();
+    def->enum_values.push_back("off");
+    def->enum_values.push_back("warn");
+    def->enum_values.push_back("block");
+    def->enum_labels.push_back(L("Off"));
+    def->enum_labels.push_back(L("Warn"));
+    def->enum_labels.push_back(L("Block export"));
+    def->mode     = comAdvanced;
+    def->set_default_value(new ConfigOptionEnum<NonplanarCollisionCheck>(NonplanarCollisionCheck::Warn));
+    def = this->add("nonplanar_repair_iterations", coInt);
+    def->label    = L("Clearance repair passes");
+    def->category = L("Quality");
+    def->tooltip  = L("When the clearance check finds the head hitting printed material, regenerate the curved shells and the G-code "
+                      "with local repairs (lower surface, higher travel, fewer ironing lines) up to this many times. 0 only reports "
+                      "the hits."
+                      " Default: 3. Unit: passes. Auto retains this setting.");
+    def->min      = 0;
+    def->max      = 10;
+    def->mode     = comExpert;
+    def->set_default_value(new ConfigOptionInt(3));
+    def = this->add("nonplanar_road_cooling", coBool);
+    def->label    = L("Curved line cooling");
+    def->category = L("Cooling");
+    def->tooltip  = L("Cool and pace each curved line by what it needs. The part and auxiliary fans rise toward the overhang fan speed "
+                      "with the share of the line over nothing and on lines running steeply downhill, early enough to be up when the "
+                      "line arrives. Top surfaces never print faster than the top surface speed, and lines under 2 mm run at the small "
+                      "perimeter speed. With the filament's slowdown for layer cooling on, a curved pass shorter than the minimum "
+                      "layer time slows down and, below the minimum print speed, the nozzle waits above it with the fan at full speed. "
+                      "Printers with rotary axes do not wait."
+                      " Default: on. Unit: unitless on/off. Auto retains this setting.");
+    def->mode     = comExpert;
+    def->set_default_value(new ConfigOptionBool(true));
+    def = this->add("nonplanar_head", coString);
+    def->label    = L("Print head");
+    def->category = L("Non-planar");
+    def->tooltip  = L("Library ID of the head shape that limits curved surfaces: nozzle, ducts and gantry where modelled. An empty or "
+                      "unknown ID uses the generic conservative head."
+                      " Default: empty. Unit: head ID or JSON path. Auto retains this setting.");
+    def->mode     = comAdvanced;
+    def->set_default_value(new ConfigOptionString(""));
+    def = this->add("nonplanar_ignore_duct", coBool);
+    def->label    = L("Ignore cooling duct (experimental)");
+    def->category = L("Quality");
+    def->tooltip  = L("Checks only the nozzle and heater block in every curved slicing method. Allows steeper curved surfaces; the fan duct may brush the part. "
+                      "Needs a print head whose heater block is marked. Default: off.");
+    def->mode     = comAdvanced;
+    def->set_default_value(new ConfigOptionBool(false));
+    def = this->add("nonplanar_collision_tolerance", coFloat);
+    def->label    = L("Collision tolerance");
+    def->category = L("Quality");
+    def->tooltip  = L("How deep the nozzle, its cone or the heater block may touch printed plastic before every curved slicing method "
+                      "counts it as a collision and falls back. Default: 1. Unit: mm.");
+    def->sidetext = L("mm");
+    def->min      = 0;
+    def->max      = 3;
+    def->mode     = comAdvanced;
+    def->set_default_value(new ConfigOptionFloat(1.));
+    def = this->add("nonplanar_duct_graze_limit", coInt);
+    def->label    = L("Duct graze limit");
+    def->category = L("Quality");
+    def->tooltip  = L("Moves the cooling duct may brush printed plastic, deeper than the collision tolerance, before a curved slicing method "
+                      "counts them as collisions. Fewer are reported as a warning. Default: 200.");
+    def->min      = 0;
+    def->mode     = comAdvanced;
+    def->set_default_value(new ConfigOptionInt(200));
+    def = this->add("nonplanar_head_snapshot", coString);
+    def->tooltip = L("Project-owned resolved print-head envelope. Default: empty. Unit: serialized head JSON. "
+                     "Auto retains the saved envelope; changing the head selection clears it.");
+    def->set_default_value(new ConfigOptionString(""));
+    def = this->add("nonplanar_segment_rate", coFloat);
+    def->label    = L("Segment rate");
+    def->category = L("Non-planar");
+    def->tooltip  = L("How many moves per second the firmware can plan without its move buffer running empty. Curved "
+                      "shells are made of short moves; they are joined and slowed down so that this rate is never "
+                      "exceeded, which avoids stuttering. 0 picks a value from the G-code flavor and printer."
+                      " Default: 0. Unit: moves/s. Auto retains this setting.");
+    def->sidetext = L("moves/s");
+    def->min      = 0;
+    def->mode     = comExpert;
+    def->set_default_value(new ConfigOptionFloat(0));
+    def = this->add("nonplanar_kinematics", coEnum);
+    def->label    = L("Rotary axes");
+    def->category = L("Non-planar");
+    def->tooltip  = L("Choose the printer's rotary layout; None keeps ordinary three-axis XYZ motion. Rotary layouts can "
+                      "tilt the tool or bed, but require measured geometry and matching firmware settings."
+                      " Default: None. Unit: unitless choice. Auto retains this setting.");
+    def->enum_keys_map = &ConfigOptionEnum<RotaryLayout>::get_enum_values();
+    def->enum_values.push_back("none");
+    def->enum_values.push_back("table_bc");
+    def->enum_values.push_back("table_ac");
+    def->enum_values.push_back("head_ab");
+    def->enum_values.push_back("head_bc");
+    def->enum_values.push_back("hybrid_ac");
+    def->enum_labels.push_back(L("None (3-axis)"));
+    def->enum_labels.push_back(L("BC rotary table"));
+    def->enum_labels.push_back(L("AC rotary table"));
+    def->enum_labels.push_back(L("AB tilting head"));
+    def->enum_labels.push_back(L("BC tilting head"));
+    def->enum_labels.push_back(L("A tilting head, C turntable"));
+    def->mode     = comAdvanced;
+    def->set_default_value(new ConfigOptionEnum<RotaryLayout>(RotaryLayout::None));
+    def = this->add("rotary_axis_limits", coFloats);
+    def->label    = L("Rotary axis limits");
+    def->category = L("Non-planar");
+    def->tooltip  = L("Allowed firmware angles for the two rotary axes, in order: first minimum, first maximum, second "
+                      "minimum, second maximum. Poses outside these ranges are rejected unless the axis is continuous.");
+    def->sidetext = u8"°";
+    def->mode     = comAdvanced;
+    def->set_default_value(new ConfigOptionFloats{ -90., 90., -180., 180. });
+    def = this->add("rotary_axis_continuous", coBools);
+    def->label    = L("Continuous rotary axis");
+    def->category = L("Non-planar");
+    def->tooltip  = L("Allow each rotary axis to turn beyond its configured angle limits. Enable only if the hardware, "
+                      "wiring and firmware permit continuous rotation.");
+    def->mode     = comAdvanced;
+    def->set_default_value(new ConfigOptionBools{ false, false });
+    def = this->add("rotary_max_speed", coFloats);
+    def->label    = L("Rotary axis maximum speed");
+    def->category = L("Non-planar");
+    def->tooltip  = L("Maximum speed of each rotary axis, used to slow moves and choose rotary motion. Set to 0 to leave "
+                      "that axis without a slicer speed limit.");
+    def->sidetext = u8"°/s";
+    def->min      = 0;
+    def->mode     = comAdvanced;
+    def->set_default_value(new ConfigOptionFloats{ 0., 0. });
+    def = this->add("rotary_pivot", coFloats);
+    def->label    = L("Rotary pivot");
+    def->category = L("Non-planar");
+    def->tooltip  = L("X, Y and Z of the rotary axes' intersection in machine coordinates with all linear axes at zero. "
+                      "This point is used to convert nozzle positions into joint moves.");
+    def->sidetext = L("mm");
+    def->mode     = comAdvanced;
+    def->set_default_value(new ConfigOptionFloats{ 0., 0., 0. });
+    def = this->add("rotary_tool_length", coFloat);
+    def->label    = L("Tool length");
+    def->category = L("Non-planar");
+    def->tooltip  = L("Distance from a tilting head's rotation center to the nozzle tip, or from a rotary table printer's tool mount "
+                      "down to the tip. Used to compensate nozzle motion as the rotary axes turn.");
+    def->sidetext = L("mm");
+    def->min      = 0;
+    def->mode     = comAdvanced;
+    def->set_default_value(new ConfigOptionFloat(0));
+    def = this->add("rotary_tool_mount", coFloats);
+    def->label    = L("Tool mount");
+    def->category = L("Non-planar");
+    def->tooltip  = L("For rotary tables, X, Y and Z of the tool mount in machine coordinates with all linear axes at zero. "
+                      "The nozzle tip sits one tool length below this point.");
+    def->sidetext = L("mm");
+    def->mode     = comAdvanced;
+    def->set_default_value(new ConfigOptionFloats{ 0., 0., 0. });
+    def = this->add("rotary_table_height", coFloat);
+    def->label    = L("Bed height above pivot");
+    def->category = L("Non-planar");
+    def->tooltip  = L("For rotary tables, distance from the rotary pivot to the bed surface along the turntable axis. The "
+                      "work origin is where that axis meets the bed.");
+    def->sidetext = L("mm");
+    def->mode     = comAdvanced;
+    def->set_default_value(new ConfigOptionFloat(0));
+    def = this->add("rotary_linear_moves_table", coBools);
+    def->label    = L("Linear axis carries the table");
+    def->category = L("Non-planar");
+    def->tooltip  = L("For rotary tables using joint coordinates, select the X, Y and Z stages that move the table. Their "
+                      "motion has the opposite sign relative to the part from a stage that moves the tool.");
+    def->mode     = comAdvanced;
+    def->set_default_value(new ConfigOptionBools{ false, false, false });
+    def = this->add("rotary_axis_home", coFloats);
+    def->label    = L("Rotary axis upright angle");
+    def->category = L("Non-planar");
+    def->tooltip  = L("Firmware angle of each rotary axis when the tool is upright and the table is unturned. These offsets "
+                      "let ordinary paths print in the machine's upright pose.");
+    def->sidetext = u8"°";
+    def->mode     = comAdvanced;
+    def->set_default_value(new ConfigOptionFloats{ 0., 0. });
+    def = this->add("rotary_axis_reversed", coBools);
+    def->label    = L("Reverse rotary axis");
+    def->category = L("Non-planar");
+    def->tooltip  = L("Reverse each rotary angle's sign when the firmware's positive direction is opposite to the "
+                      "right-hand rule about that machine axis. The upright angle remains the reference.");
+    def->mode     = comAdvanced;
+    def->set_default_value(new ConfigOptionBools{ false, false });
+    def = this->add("rotary_firmware_rtcp", coBool);
+    def->label    = L("Firmware tool center point control");
+    def->category = L("Non-planar");
+    def->tooltip  = L("Enable only when the firmware compensates the tool center point for rotary moves (RTCP/TCPC). XYZ then "
+                      "gives the nozzle tip in the work frame and the firmware works out the joint motion.");
+    def->mode     = comAdvanced;
+    def->set_default_value(new ConfigOptionBool(false));
+    def = this->add("rotary_inverse_time_feed", coBool);
+    def->label    = L("Inverse time feed (G93)");
+    def->category = L("Non-planar");
+    def->tooltip  = L("Write rotary moves with G93 inverse-time feed, where F specifies the reciprocal of the move duration "
+                      "in minutes. Enable only if the controller supports G93; ordinary moves return to G94.");
+    def->mode     = comAdvanced;
+    def->set_default_value(new ConfigOptionBool(false));
+    def = this->add("nonplanar_max_tilt", coFloat);
+    def->label    = L("Maximum tool tilt");
+    def->category = L("Non-planar");
+    def->tooltip  = L("Largest angle the tool may lean from the part's vertical on a printer with rotary axes; the rotary axis limits "
+                      "may allow less. Curved top shells lean toward the surface normal only where an upright line would stand proud "
+                      "of the surface, and their bands get shorter so the upright head clears the tilted lines. Other curved areas in "
+                      "height bands stay upright. Multiplanar chunks tilt within this angle; rotary curved layers need at least 10°. "
+                      "0 keeps the tool upright. On a rotary table, more than 90° lets multiplanar chunks build past horizontal: the table "
+                      "turns a branch that grows sideways or downward until it points up; curved layers still lean at most 90°."
+                      " Default: 0. Unit: degrees. Auto retains this setting.");
+    def->sidetext = u8"°";
+    def->min      = 0;
+    def->max      = 135;
+    def->mode     = comAdvanced;
+    def->set_default_value(new ConfigOptionFloat(0));
     def = this->add("layer_change_gcode", coString);
     def->label = L("Layer change G-code");
     def->tooltip = L("This G-code is inserted at every layer change after the Z lift.");
@@ -5300,7 +6447,6 @@ void PrintConfigDef::init_fff_params()
     def->height = 5;
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionString());
-
     def = this->add("time_lapse_gcode",coString);
     def->label = L("Timelapse G-code");
     def->multiline = true;
@@ -5308,7 +6454,6 @@ void PrintConfigDef::init_fff_params()
     def->height =5;
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionString());
-
     def             = this->add("wrapping_detection_gcode", coString);
     def->label      = L("Clumping detection G-code");
     def->multiline  = true;
@@ -5316,15 +6461,13 @@ void PrintConfigDef::init_fff_params()
     def->height     = 5;
     def->mode       = comAdvanced;
     def->set_default_value(new ConfigOptionString(""));
-
     def = this->add("emit_machine_limits_to_gcode", coBool);
     def->label = L("Emit limits to G-code");
-    def->category = L("Machine limits");
+            def->category = L("Machine limits");
     def->tooltip = L("If enabled, the machine limits will be emitted to G-code file.\nThis option will be ignored if the G-code flavor is "
         "set to Klipper.");
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionBool(true));
-
     def = this->add("machine_pause_gcode", coString);
     def->label = L("Pause G-code");
     def->tooltip = L("This G-code will be used as a code for the pause print. Users can insert pause G-code in the G-code viewer.");
@@ -5333,7 +6476,6 @@ void PrintConfigDef::init_fff_params()
     def->height = 12;
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionString());
-
     def = this->add("template_custom_gcode", coString);
     def->label = L("Custom G-code");
     def->tooltip = L("This G-code will be used as a custom code.");
@@ -5342,14 +6484,12 @@ void PrintConfigDef::init_fff_params()
     def->height = 12;
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionString());
-
     def = this->add("small_area_infill_flow_compensation", coBool);
     def->label = L("Small area flow compensation (beta)");
     def->category = L("Quality");
     def->tooltip = L("Enable flow compensation for small infill areas.");
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionBool(false));
-
     def = this->add("small_area_infill_flow_compensation_model", coStrings);
     def->label = L("Flow Compensation Model");
     def->tooltip = L(
@@ -5703,8 +6843,34 @@ void PrintConfigDef::init_fff_params()
     def->set_default_value(new ConfigOptionInts { 1 });
 
     def = this->add("additional_fan_full_speed_layer", coInts);
+    def->label = L("Full aux fan speed at layer");
+    def->tooltip = L("Ramps the auxiliary fan smoothly from your initial cooling layer up to full speed at this layer.");
+    def->min = 0;
+    def->max = 1000;
+    def->mode = comSimple;
+    def->set_default_value(new ConfigOptionInts { 0 });
+
+    def = this->add("first_x_layer_fan_speed", coFloats);
+    def->label = L("Fan speed");
+    def->tooltip = L("Special auxiliary cooling fan speed, effective only for the first x layers.");
+    def->sidetext = "%";
+    def->min = 0;
+    def->max = 100;
+    def->mode = comSimple;
+    def->set_default_value(new ConfigOptionFloats { 0 });
+
+    def = this->add("close_additional_fan_first_x_layers", coInts);
+    def->label = L("For the first");
+    def->tooltip = L("Set special auxiliary cooling fan for the first certain layers.");
+    def->sidetext = L("layers");
+    def->min = 0;
+    def->max = 1000;
+    def->mode = comSimple;
+    def->set_default_value(new ConfigOptionInts { 1 });
+
+    def = this->add("additional_fan_full_speed_layer", coInts);
     def->label = L("Full fan speed at layer");
-    def->tooltip = L("Auxiliary fan speed will be ramped up linearly from layer \"For the first\" to maximum at layer \"Full fan speed at layer\".\n"
+    def->tooltip = L("Auxiliary fan speed will be ramped up linearly from layer \"For the first\" to maximum at layer \"Full fan speed at layer\". "
                      "\"Full fan speed at layer\" will be ignored if lower than \"For the first\", in which case the fan will run at maximum allowed speed at layer \"For the first\" + 1.");
     def->min = 0;
     def->max = 1000;
@@ -5914,6 +7080,355 @@ void PrintConfigDef::init_fff_params()
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionBool(true));
 
+    def = this->add("wave_overhangs", coBool);
+    def->label = L("Wave overhangs");
+    def->category = L("Strength");
+    def->tooltip = L("Print overhangs too steep for flat layers as rings that grow outward from the supported edge, each "
+                     "anchored to the one before, so 90° ledges print without support. Applies when non-planar mode is not "
+                     "off; where non-planar Auto bends a curved overhang skin under a ledge, that skin prints instead. "
+                     "With supports on, support only fills what the waves leave uncovered.");
+    def->mode = comSimple;
+    def->set_default_value(new ConfigOptionBool(true));
+
+    def = this->add("wave_overhangs_instead_of_bridges", coBool);
+    def->label = L("Use wave overhangs instead of bridges");
+    def->category = L("Strength");
+    def->tooltip = L("When wave overhangs are enabled, suppress every bridge classification "
+                     "in this region and fill with solid infill instead. Off by default: short, "
+                     "wide flat spans stay as regular bridges; long, concave, one-sided or holed "
+                     "overhangs get waves. Turn on to guarantee no bridge patterns anywhere in the region "
+                     "(bottom bridges and internal bridges both become solid infill).");
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionBool(false));
+
+    def = this->add("wave_overhang_outer_perimeters", coInt);
+    def->label = L("Perimeters");
+    def->category = L("Strength");
+    def->tooltip = L("Number of outer perimeters preserved inside the overhang region. The rest of the "
+                     "overhang is replaced by the wave pattern. Independent of Quality > Walls: "
+                     "setting this to 1 always gives one outer wall then wave, regardless of how many "
+                     "walls the rest of the object uses. 1 is usually enough. Set to 0 for pure wave "
+                     "(no perimeter at the overhang boundary). Capped at the effective wall count for "
+                     "the layer (e.g. 1 on topmost layers with \"only one wall top\").");
+    def->mode = comAdvanced;
+    def->min = 0;
+    def->max = 20;
+    def->set_default_value(new ConfigOptionInt(1));
+
+    def = this->add("wave_overhang_perimeter_overlap", coFloat);
+    def->label = L("Perimeter overlap");
+    def->category = L("Strength");
+    def->tooltip = L("How far (mm) the wave region is grown toward the kept perimeter so the outermost wave line touches "
+                     "the perimeter instead of leaving a gap. Raise it if you see a gap between wave and wall; "
+                     "lower it if wave lines bulge into the wall.");
+    def->sidetext = L("mm");
+    def->min = 0;
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionFloat(0.1));
+
+    def = this->add("wave_overhang_minimum_width", coFloat);
+    def->label = L("Minimum wave width");
+    def->category = L("Strength");
+    def->tooltip = L("Necks in the wave region narrower than this get a thin cut before the waves propagate, so thin fragile "
+                     "branches are not printed. Higher values cut more.");
+    def->sidetext = L("mm");
+    def->min = 0;
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionFloat(0.7));
+
+    def = this->add("wave_overhang_pattern", coEnum);
+    def->label = L("Pattern");
+    def->category = L("Strength");
+    def->tooltip = L("Controls whether wave-overhang tracks are printed one direction at a time (monotonic), "
+                     "connected into a back-and-forth meander (zig-zag), or started from the better-supported end of each new wave line (smart).");
+    def->enum_keys_map = &ConfigOptionEnum<WaveOverhangPattern>::get_enum_values();
+    def->enum_values.push_back("monotonic");
+    def->enum_values.push_back("zigzag");
+    def->enum_values.push_back("smart");
+    def->enum_labels.push_back(L("Monotonic"));
+    def->enum_labels.push_back(L("Zig-zag"));
+    def->enum_labels.push_back(L("Smart"));
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionEnum<WaveOverhangPattern>(WaveOverhangPattern::Smart));
+
+    def = this->add("wave_overhang_line_spacing", coFloat);
+    def->label = L("Line spacing");
+    def->category = L("Strength");
+    def->tooltip = L("Center-to-center distance between adjacent wave-overhang extrusions.");
+    def->sidetext = L("mm");
+    def->mode = comAdvanced;
+    def->min = 0.01;
+    def->set_default_value(new ConfigOptionFloat(0.35));
+
+    def = this->add("wave_overhang_flow_mm3_per_mm", coFloat);
+    def->label = L("Wave flow");
+    def->category = L("Strength");
+    def->tooltip = L("Volume of plastic extruded per millimetre of wave-overhang line, in mm³/mm.\n\n"
+                     "Default 0.15 is a calibrated reference value for a 0.4 mm nozzle. "
+                     "The bead hangs in air rather than being squished against a layer below, so layer "
+                     "height has no effect on its cross-section. For non-0.4 mm nozzles, scale as "
+                     "0.15 × (nozzle/0.4)²: about 0.09 for 0.3 mm, 0.34 for 0.6 mm, 0.60 for 0.8 mm.\n\n"
+                     "Raise if wave lines look thin or broken; lower if they blob together.");
+    def->sidetext = L("mm³/mm");
+    def->mode = comAdvanced;
+    def->min = 0.02;
+    def->max = 1.5;
+    def->set_default_value(new ConfigOptionFloat(0.15));
+
+    def = this->add("wave_overhang_print_speed", coFloat);
+    def->label = L("Print speed");
+    def->category = L("Speed");
+    def->tooltip = L("Print speed for wave-overhang extrusions. Slow speeds give better cooling "
+                     "and adhesion of the cantilevered tracks. Typical 1 to 5 mm/s. Global setting: object or region "
+                     "overrides are ignored.");
+    def->sidetext = L("mm/s");
+    def->mode = comAdvanced;
+    def->min = 0.1;
+    def->set_default_value(new ConfigOptionFloat(2.0));
+
+    def = this->add("wave_overhang_perimeter_speed", coFloat);
+    def->label = L("Perimeter speed");
+    def->category = L("Speed");
+    def->tooltip = L("Print speed for the walls (perimeters) on layers that contain wave-overhang "
+                     "traces. The walls in those layers anchor onto the cantilevered wave traces, "
+                     "so printing them at the regular outer/inner wall speed often pulls the wave "
+                     "loose or starves adhesion. 0 = inherit the normal wall speed.");
+    def->sidetext = L("mm/s");
+    def->mode = comAdvanced;
+    def->min = 0;
+    def->max = 1000;
+    def->set_default_value(new ConfigOptionFloat(0.0));
+
+    def = this->add("wave_overhang_corner_taper_enable", coBool);
+    def->label = L("Corner reinforcement");
+    def->category = L("Quality");
+    def->tooltip = L("When enabled, the wave-overhang generator densifies line spacing near sharp "
+                     "convex corners of the overhang outline. Corners warp worst because their "
+                     "cantilevered wave lines are short and have little neighbouring material to "
+                     "fuse with, so they curl as PLA cools. Packing more lines into a small radius "
+                     "around each corner gives each short line a neighbour to bond with, resisting "
+                     "the curl. The corner line spacing, radius and angle threshold appear when "
+                     "this is on.");
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionBool(false));
+
+    def = this->add("wave_overhang_line_spacing_corner", coFloat);
+    def->label = L("Corner line spacing");
+    def->category = L("Quality");
+    def->tooltip = L("Line spacing used inside the corner zones. Must be smaller than Line spacing, otherwise "
+                     "corner reinforcement is skipped. About half of Line spacing is a good start.");
+    def->sidetext = L("mm");
+    def->mode = comAdvanced;
+    def->min = 0;
+    def->max = 2;
+    def->set_default_value(new ConfigOptionFloat(0.18));
+
+    def = this->add("wave_overhang_corner_taper_distance", coFloat);
+    def->label = L("Corner reinforcement radius");
+    def->category = L("Quality");
+    def->tooltip = L("Radius around each detected corner vertex over which the denser "
+                     "spacing is applied. Lines inside this radius use the corner spacing; lines "
+                     "further in use the normal spacing. Larger values widen the reinforced zone "
+                     "at the cost of more extrusion time. Set to 0 to disable corner reinforcement.");
+    def->sidetext = L("mm");
+    def->mode = comAdvanced;
+    def->min = 0;
+    def->max = 20;
+    def->set_default_value(new ConfigOptionFloat(3.0));
+
+    def = this->add("wave_overhang_corner_angle_threshold", coFloat);
+    def->label = L("Corner angle threshold");
+    def->category = L("Quality");
+    def->tooltip = L("A vertex on the overhang contour is classified as a corner when its interior "
+                     "angle is smaller than this threshold. Smaller values catch only very sharp "
+                     "corners; larger values flag gentler turns too. 90° is a reasonable "
+                     "default for most shapes.");
+    def->sidetext = L("°");
+    def->mode = comAdvanced;
+    def->min = 10;
+    def->max = 180;
+    def->set_default_value(new ConfigOptionFloat(90.0));
+
+    def = this->add("wave_overhang_floor_layers", coInt);
+    def->label = L("Floor layers");
+    def->category = L("Strength");
+    def->tooltip = L("Number of solid layers forced directly above wave regions to back them up. "
+                     "These layers bridge over the wave surface and give the cantilever mechanical backing. "
+                     "0 = use only Orca's normal shell settings.");
+    def->sidetext = L("layers");
+    def->mode = comAdvanced;
+    def->min = 0;
+    def->max = 20;
+    def->set_default_value(new ConfigOptionInt(2));
+
+    def = this->add("wave_overhang_floor_use_hilbert", coBool);
+    def->label = L("Hilbert curve floor");
+    def->category = L("Strength");
+    def->tooltip = L("Force the solid floor layers above wave-overhang regions to use a Hilbert curve "
+                     "infill pattern instead of the region's normal solid-infill pattern. Fractal scan "
+                     "paths leave the smallest residual thermal stresses, which significantly reduces "
+                     "warping that pulls long cantilevered overhangs upward as the layers above cool. "
+                     "Opt-in: when off, floor layers retain the existing pattern.");
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionBool(false));
+
+    def = this->add("wave_overhang_floor_hilbert_layers", coInt);
+    def->label = L("Hilbert floor layer count");
+    def->category = L("Strength");
+    def->tooltip = L("Of the N solid floor layers above each wave region, only the bottom M get the "
+                     "Hilbert pattern; the rest use the default solid-infill pattern. The lowest "
+                     "layers warp most, so capping the Hilbert band saves print time without losing "
+                     "much warping benefit. 0 = match Floor layers (Hilbert on every solid floor).");
+    def->sidetext = L("layers");
+    def->mode = comAdvanced;
+    def->min = 0;
+    def->max = 20;
+    def->set_default_value(new ConfigOptionInt(0));
+
+    def = this->add("wave_overhang_floor_hilbert_density", coInt);
+    def->label = L("Hilbert floor density");
+    def->category = L("Strength");
+    def->tooltip = L("Infill percentage for the Hilbert-pattern floor layers. 100 = recipe-spec solid "
+                     "Hilbert (matches the cited research). Below 100 turns the floor into a sparse "
+                     "Hilbert: faster and less material, at the cost of weaker mechanical backing for "
+                     "the wave below. Experimental setting: 100 is the safe default.");
+    def->sidetext = L("%");
+    def->mode = comAdvanced;
+    def->min = 1;
+    def->max = 100;
+    def->set_default_value(new ConfigOptionInt(100));
+
+    def = this->add("wave_overhang_floor_print_speed", coFloat);
+    def->label = L("Hilbert floor print speed");
+    def->category = L("Speed");
+    def->tooltip = L("Print speed for the Hilbert-pattern floor layers above wave-overhang regions. "
+                     "Slower speeds give each line more time to dissipate heat before the next "
+                     "neighbouring line lands on top, reducing the residual thermal stress that drives "
+                     "warping. 0 = inherit the normal solid-infill speed.");
+    def->sidetext = L("mm/s");
+    def->mode = comAdvanced;
+    def->min = 0;
+    def->max = 1000;
+    def->set_default_value(new ConfigOptionFloat(0.0));
+
+    def = this->add("wave_overhang_floor_perimeter_speed", coFloat);
+    def->label = L("Floor perimeter speed");
+    def->category = L("Speed");
+    def->tooltip = L("Print speed for the walls (perimeters) on the floor layers above wave-overhang "
+                     "regions. The fragile wave shadow underneath warps when fast walls land on top, "
+                     "so slowing them lets the substrate stay closer to bed temperature and relaxes "
+                     "thermal stress. 0 = inherit the normal wall speed.");
+    def->sidetext = L("mm/s");
+    def->mode = comAdvanced;
+    def->min = 0;
+    def->max = 1000;
+    def->set_default_value(new ConfigOptionFloat(0.0));
+
+    def = this->add("wave_overhang_floor_speed_ramp", coInt);
+    def->label = L("Floor speed ramp");
+    def->category = L("Speed");
+    def->tooltip = L("Ramps Floor perimeter speed (and Hilbert floor print speed when Hilbert is on) back to "
+                     "normal over this many layers, linearly from the slow override speed up to the normal "
+                     "print/wall speed.\n\n"
+                     "0 = step function: every floor layer prints at the override "
+                     "speed, then snaps back to normal on the next layer.\n"
+                     "1..N = layer 1 above the wave prints at the override speed, layer N (or the last "
+                     "floor layer, whichever comes first) prints at full normal speed, with linear "
+                     "interpolation in between.\n\n"
+                     "Helpful for releasing the thermal stress that builds up at the speed transition: "
+                     "the gradual ramp keeps each layer slightly warmer than the next as the print "
+                     "moves away from the wave shadow, so curl is spread across the ramp instead of "
+                     "concentrated at one boundary.\n\n"
+                     "Capped by Floor layers; if you set a ramp longer than the floor-layer count, "
+                     "the ramp ends at the top floor layer.");
+    def->sidetext = L("layers");
+    def->mode = comAdvanced;
+    def->min = 0;
+    def->max = 64;
+    def->set_default_value(new ConfigOptionInt(0));
+
+    def = this->add("wave_overhang_min_angle", coFloat);
+    def->label = L("Min angle");
+    def->category = L("Strength");
+    def->tooltip = L("Not used. Which overhangs get waves is decided by Strength > Detect overhang walls "
+                     "and Overhang reverse threshold. Kept only so older profiles and 3MF files still load.");
+    def->sidetext = L("°");
+    def->mode = comDevelop;
+    def->min = 0;
+    def->max = 90;
+    def->set_default_value(new ConfigOptionFloat(0));
+
+def = this->add("wave_overhang_spacing_mode", coEnum);
+    def->label = L("Spacing mode");
+    def->category = L("Strength");
+    def->tooltip = L("Reserved, no effect. Ring spacing is always uniform. Kept so older profiles still load.");
+    def->enum_keys_map = &ConfigOptionEnum<WaveOverhangSpacingMode>::get_enum_values();
+    def->enum_values.push_back("uniform");
+    def->enum_values.push_back("progressive");
+    def->enum_labels.push_back(L("Uniform"));
+    def->enum_labels.push_back(L("Progressive"));
+    def->mode = comDevelop;
+    def->set_default_value(new ConfigOptionEnum<WaveOverhangSpacingMode>(wosmUniform));
+
+    def = this->add("wave_overhang_seam_mode", coEnum);
+    def->label = L("Seam mode");
+    def->category = L("Strength");
+    def->tooltip = L("Reserved, no effect. Ring direction is decided by Pattern. Kept so older profiles still load.");
+    def->enum_keys_map = &ConfigOptionEnum<WaveOverhangSeamMode>::get_enum_values();
+    def->enum_values.push_back("alternating");
+    def->enum_values.push_back("aligned");
+    def->enum_values.push_back("random");
+    def->enum_labels.push_back(L("Alternating"));
+    def->enum_labels.push_back(L("Aligned"));
+    def->enum_labels.push_back(L("Random"));
+    def->mode = comDevelop;
+    def->set_default_value(new ConfigOptionEnum<WaveOverhangSeamMode>(woseAlternating));
+
+    def = this->add("wave_overhang_min_length", coFloat);
+    def->label = L("Min length");
+    def->category = L("Strength");
+    def->tooltip = L("Overhang regions whose outline is shorter than this get no wave and are printed as normal overhangs. "
+                     "Useful to skip tiny overhangs where normal perimeters are fine. 0 = no limit.");
+    def->sidetext = L("mm");
+    def->mode = comAdvanced;
+    def->min = 0;
+    def->max = 50;
+    def->set_default_value(new ConfigOptionFloat(0.0));
+
+    def = this->add("wave_overhang_max_iterations", coInt);
+    def->label = L("Max wave rings");
+    def->category = L("Strength");
+    def->tooltip = L("Maximum number of wave rings per overhang region. 0 = unlimited (stops naturally when "
+                     "the waves cannot grow further). Useful for bounding print time on very large overhangs.");
+    def->sidetext = L("rings");
+    def->mode = comAdvanced;
+    def->min = 0;
+    def->max = 500;
+    def->set_default_value(new ConfigOptionInt(0));
+
+    def = this->add("wave_overhang_min_new_area", coFloat);
+    def->label = L("Min new area");
+    def->category = L("Strength");
+    def->tooltip = L("Termination threshold for wave-overhang propagation: when a new wavefront adds less "
+                     "than this much new area over the previous wavefront, stop propagating. "
+                     "Lower = longer propagation, potentially denser coverage. Higher = earlier "
+                     "termination. Default 0.01 mm² is a safe early-stop; lower toward 0.0001 for "
+                     "maximum coverage.");
+    def->sidetext = L("mm²");
+    def->mode = comDevelop;
+    def->min = 0.0;
+    def->max = 100.0;
+    def->set_default_value(new ConfigOptionFloat(0.01));
+
+    def = this->add("support_remaining_areas_after_wave_overhangs", coBool);
+    def->label = L("Support unfilled wave overhang areas");
+    def->category = L("Support");
+    def->tooltip = L("When wave overhangs are enabled AND supports are on, only generate supports "
+                     "for overhang areas the wave toolpaths did NOT cover. Explicit support enforcers "
+                     "still apply normally. Disable to let the support generator ignore wave coverage "
+                     "(treats every overhang as if waves weren't there).");
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionBool(true));
     def = this->add("unsupported_wall_last", coBool);
     def->label = L("Print unsupported walls last");
     def->category = L("Quality");
@@ -5976,9 +7491,7 @@ void PrintConfigDef::init_fff_params()
     def = this->add("alternate_extra_wall", coBool);
     def->label = L("Alternate extra wall");
     def->category = L("Strength");
-    def->tooltip = L("This setting adds an extra wall to every other layer. This way the infill gets wedged vertically between the walls, resulting in stronger prints.\n\n"
-                     "When this option is enabled, the ensure vertical shell thickness option needs to be disabled.\n\n"
-                     "Using lightning infill together with this option is not recommended as there is limited infill to anchor the extra perimeters to.");
+    def->tooltip = L("Adds an extra inner wall on every other layer so infill locks vertically between the walls for a tougher part. Turn off Ensure vertical shell thickness when using this, and skip it with Lightning infill (which doesn't give the extra wall enough to grab onto).");
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionBool(false));
     
@@ -6679,12 +8192,11 @@ void PrintConfigDef::init_fff_params()
     def = this->add("wipe_inward", coBool);
     def->label = L("Wipe inward");
     def->category = L("Quality");
-    def->tooltip = L("Applies only to external walls, including hole boundaries. Moves the hot nozzle toward printed "
+    def->tooltip = L("Applies only to external walls, including hole boundaries. Moves the hot nozzle toward the "
                      "inner walls during wiping to reduce reheating of freshly printed plastic and seam marks.\n\n"
                      "Especially useful at layer heights below 0.1 mm, where wipe marks are more visible.\n\n"
-                     "Uses the regular wipe if no adjacent inner wall is already printed (single-wall areas or "
-                     "Outer/Inner wall order), or if no supported inward path can be found, for example at tight "
-                     "corners or seam gaps.");
+                     "Uses the regular wipe where the outer wall has no adjacent inner wall, such as in single-wall "
+                     "areas, or if no supported inward path can be found, for example at tight corners or seam gaps.");
     def->mode = comExpert;
     def->set_default_value(new ConfigOptionBool(false));
 
@@ -6697,7 +8209,10 @@ void PrintConfigDef::init_fff_params()
                      "For example, 50% shifts the path by half of the outer-wall width. The effective offset is limited "
                      "by both the actual outer-wall width and the available spacing to the adjacent wall, so values "
                      "above 100% or an equivalent absolute distance have no additional effect. "
-                     "Set to 0 to disable the offset.");
+                     "Set to 0 to disable the offset.\n\n"
+                     "With Outer/Inner or Inner/Outer/Inner wall order, the offset is limited to 50% of the actual "
+                     "outer-wall width because the adjacent inner wall is printed after the outer wall. "
+                     "This also applies to equivalent distances specified in millimeters.");
     def->sidetext = L("mm or %");
     def->ratio_over = "outer_wall_line_width";
     def->min = 0;
@@ -6855,9 +8370,9 @@ void PrintConfigDef::init_fff_params()
 
     def = this->add("bottom_surface_filament_id", coInt);
     def->gui_type = ConfigOptionDef::GUIType::i_enum_open;
-    def->label = L("Bottom surface");
+    def->label = L("Bottom surface filament");
     def->category = L("Extruders");
-    def->tooltip = L("Filament to print bottom surface.\n\"Default\" uses the active object/part filament.");
+    def->tooltip = L("Filament used for the bottom surface (Default keeps the object's main filament).");
     def->min = 0;
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionInt(0));
@@ -7630,7 +9145,8 @@ void PrintConfigDef::init_fff_params()
                      "object scarring.\n\n"
                      "For tree support, slim and organic style will merge branches more aggressively and save "
                      "a lot of material (default organic), while hybrid style will create similar structure to normal support "
-                     "under large flat overhangs.");
+                     "under large flat overhangs.\n"
+                     "Native: upright plate support for planar layers, planned from unsupported beads; non-planar Auto prints planar.");
     def->enum_keys_map = &ConfigOptionEnum<SupportMaterialStyle>::get_enum_values();
     def->enum_values.push_back("default");
     def->enum_values.push_back("grid");
@@ -7639,6 +9155,7 @@ void PrintConfigDef::init_fff_params()
     def->enum_values.push_back("tree_slim");
     def->enum_values.push_back("tree_strong");
     def->enum_values.push_back("tree_hybrid");
+    def->enum_values.push_back("native");
     def->enum_labels.push_back(L("Default (Grid/Organic)"));
     def->enum_labels.push_back(L("Grid"));
     def->enum_labels.push_back(L("Snug"));
@@ -7647,9 +9164,30 @@ void PrintConfigDef::init_fff_params()
     def->enum_labels.push_back(L("Tree Strong"));
     def->enum_labels.push_back(L("Tree Hybrid"));
 
+    def->enum_labels.push_back(L("Native"));
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionEnum<SupportMaterialStyle>(smsDefault));
 
+    def = this->add("native_support_base_pad", coFloat);
+    def->label = L("Native base pad");
+    def->category = L("Support");
+    def->tooltip = L("Native support only: widen the first layers of every support column standing on the build plate "
+                     "into a pad this far around it, so tall, slim columns do not tip over. 0 disables the pad.");
+    def->sidetext = L("mm");
+    def->min = 0;
+    def->max = 10;
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionFloat(3.));
+
+    def = this->add("native_support_base_pad_min_ratio", coFloat);
+    def->label = L("Native base pad height/width ratio");
+    def->category = L("Support");
+    def->tooltip = L("Native support only: give the base pad only to a support plate standing taller than this many times its "
+                     "narrowest width. Short or broad plates stand on their own. 0 pads every plate.");
+    def->min = 0;
+    def->max = 1000;
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionFloat(4.));
     def = this->add("independent_support_layer_height", coBool);
     def->label = L("Independent support layer height");
     def->category = L("Support");
@@ -7705,20 +9243,16 @@ void PrintConfigDef::init_fff_params()
     def->set_default_value(new ConfigOptionFloat(0.));
 
     def = this->add("belt_printer", coBool);
-    def->label = L("Enable belt printing");
+    def->label = L("Belt printer mode");
     def->category = L("Printable space");
-    def->tooltip = L("Enable belt printer mode. Belt printers use a conveyor belt as the build surface, "
-                     "tilted at an angle (typically 45 degrees). The slicer will rotate the slicing plane "
-                     "and transform G-code coordinates for the tilted build surface.");
+    def->tooltip = L("Slices at an angle (usually 45°) and transforms G-code for conveyor-belt printers.");
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionBool(false));
 
     def = this->add("belt_printer_infinite_y", coBool);
-    def->label = L("Infinite Y axis");
+    def->label = L("Infinite Y belt length");
     def->category = L("Printable space");
-    def->tooltip = L("Enable infinite Y axis for belt printers. "
-                     "When enabled, the Y axis build volume limit is effectively removed, "
-                     "allowing objects of any length to be printed along the belt direction.");
+    def->tooltip = L("Removes the Y-axis length limit so you can print arbitrarily long parts down the belt.");
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionBool(true));
 
@@ -7742,10 +9276,7 @@ void PrintConfigDef::init_fff_params()
     def = this->add("belt_slice_rotation_angle", coFloat);
     def->label = L("Belt tilt angle");
     def->category = L("Printable space");
-    def->tooltip = L("Tilt angle of the belt surface, in degrees. Most belt printers use "
-                     "45°. Positive values rotate counter-clockwise looking down the "
-                     "positive tilt axis; the magnitude is also the physical belt tilt "
-                     "used for bed rendering and support gravity.");
+    def->tooltip = L("Tilt angle of the belt relative to the gantry (45° on most belt printers).");
     def->sidetext = L("°");
     def->min = -180.;
     def->max = 180.;
@@ -7766,9 +9297,7 @@ void PrintConfigDef::init_fff_params()
     def = this->add("belt_frame_tilt_angle", coFloat);
     def->label = L("Machine-frame tilt angle");
     def->category = L("Printable space");
-    def->tooltip = L("Tilt angle (degrees) used to derive the machine-frame shear (cot) and "
-                     "scale (1/|sin|) applied to G-code. Only used when 'Decouple machine-frame "
-                     "tilt' is enabled; otherwise the belt tilt angle is used.");
+    def->tooltip = L("Physical gantry tilt angle used to transform G-code coordinates. Only used when Decouple machine-frame tilt is turned on; otherwise it follows your Belt tilt angle.");
     def->sidetext = L("°");
     def->min = -89.9;
     def->max = 89.9;
@@ -7805,9 +9334,9 @@ void PrintConfigDef::init_fff_params()
 
     // Belt support floor debug controls
     def = this->add("belt_support_floor_offset", coFloat);
-    def->label = L("Support Floor Z offset");
+    def->label = L("Belt floor Z offset");
     def->category = L("Printable space");
-    def->tooltip = L("Shifts the computed belt floor up or down (mm). Negative values lower the floor, allowing more supports to survive. Use this to diagnose belt floor formula issues.");
+    def->tooltip = L("Nudges the calculated belt floor up or down. Negative values drop the floor so low supports aren't clipped off early.");
     def->sidetext = L("mm");
     def->min = -500;
     def->max = 500;
@@ -7826,14 +9355,9 @@ void PrintConfigDef::init_fff_params()
     def->set_default_value(new ConfigOptionBool(false));
 
     def = this->add("belt_purge_tower_width", coFloat);
-    def->label = L("Belt purge tower width");
+    def->label = L("Belt purge prism width");
     def->category = L("Printable space");
-    def->tooltip = L("Width (machine X, across the belt) of the purge prism that is automatically "
-                     "generated on belt printers when the belt purge tower is enabled and multiple "
-                     "filaments are used. Filament-change purging is routed into this prism's "
-                     "extrusions instead of a classic wipe tower. Its height is computed "
-                     "automatically from the worst-case purge volume per layer: a wider prism "
-                     "results in a shorter one.");
+    def->tooltip = L("Width (across the belt in X) of the purge prism used for multi-filament flushing on belt printers. A wider prism keeps it shorter in Z.");
     def->sidetext = L("mm");
     def->min = 1.;
     def->mode = comAdvanced;
@@ -8509,7 +10033,7 @@ void PrintConfigDef::init_fff_params()
     def = this->add("belt_purge_tower_object", coBool);
     def->category = L("Flush options");
     def->label = L("Belt purge tower object");
-    def->tooltip = L("Marks the auto-generated belt purge prism. Managed automatically; do not set manually.");
+    def->tooltip = L("Internal marker for the auto-generated belt purge prism. Managed automatically.");
     def->mode = comDevelop;
     def->set_default_value(new ConfigOptionBool(false));
 
@@ -9755,6 +11279,30 @@ void PrintConfigDef::init_sla_params()
 void PrintConfigDef::handle_legacy(t_config_option_key &opt_key, std::string &value)
 {
     //BBS: handle legacy options
+    if ((opt_key == "nonplanar_top_shells" || opt_key == "nonplanar_bottom_shells") && value == "auto")
+        value = "-1";
+    if (opt_key == "nonplanar_mode" && value == "conformal")
+        value = "manual";
+    if (opt_key == "nonplanar_curved_cone_tolerance" || opt_key == "nonplanar_clearance_margin") {
+        BOOST_LOG_TRIVIAL(info) << opt_key << " = " << value << " folded into nonplanar_collision_tolerance";
+        const double old = opt_key == "nonplanar_curved_cone_tolerance" ? std::atof(value.c_str()) : 0.;
+        opt_key = "nonplanar_collision_tolerance";
+        value   = float_to_string_decimal_point(std::max(1., old));
+        return;
+    }
+    if (opt_key == "nonplanar_head" && (value == "bambu-h2d-left" || value == "bambu-h2d-right"))
+        value = "bambu-h2d";
+    if (opt_key == "nonplanar_slant_angle" && std::atof(value.c_str()) <= 0.)
+        value = "15";
+    if (opt_key == "nonplanar_curved_shells")
+        opt_key = "nonplanar_curved_top_layers";
+    if (opt_key == "use_nonplanar_layers") {
+        opt_key = "nonplanar_mode";
+        value   = value == "1" ? "nonplanar_top" : "off";
+    } else if (opt_key == "nonplanar_layers_angle")
+        opt_key = "nonplanar_curved_max_angle";
+    else if (opt_key == "nonplanar_layers_height")
+        opt_key = "nonplanar_curved_max_height";
     if (opt_key == "curr_bed_type" && value == "SuperTack Plate") {
         value = "Supertack Plate";
     } else if (opt_key == "enable_wipe_tower") {
@@ -9901,11 +11449,14 @@ void PrintConfigDef::handle_legacy(t_config_option_key &opt_key, std::string &va
         }
     }
     else if(opt_key == "ensure_vertical_shell_thickness") {
-        if(value == "1") {
+        if(value == "1" || value == "enabled") {
             value = "ensure_all";
         }
-        else if (value == "0"){
+        else if (value == "0" || value == "partial"){
             value = "ensure_moderate";
+        }
+        else if (value == "disabled") {
+            value = "none";
         }
     } else if (opt_key == "rotate_solid_infill_direction") {
         opt_key = "solid_infill_rotate_template";
@@ -10034,6 +11585,8 @@ void PrintConfigDef::handle_legacy(t_config_option_key &opt_key, std::string &va
         "belt_slice_rotation_global", "preslice_remap_x", "preslice_remap_y", "preslice_remap_z", "preslice_remap_global",
         "belt_support_z_offset_mode", "first_layer_plane", "first_layer_plane_offset",
         "belt_preslice_global", "gcode_back_transform", "belt_support_floor_mode", "first_layer_plane_thickness",
+        "nonplanar_time_budget",
+        "nonplanar_curved_max_height",
     };
 
     if (ignore.find(opt_key) != ignore.end()) {
@@ -10052,6 +11605,13 @@ void PrintConfigDef::handle_legacy(t_config_option_key &opt_key, std::string &va
 // Don't convert single options here, implement such conversion in PrintConfigDef::handle_legacy() instead.
 void PrintConfigDef::handle_legacy_composite(DynamicPrintConfig &config)
 {
+    if (const auto *mode = config.option<ConfigOptionEnum<NonplanarMode>>("nonplanar_mode"); mode != nullptr && mode->value == NonplanarMode::CurvedTops) {
+        config.set_key_value("nonplanar_mode", new ConfigOptionEnum<NonplanarMode>(NonplanarMode::NonplanarTop));
+        config.set_key_value("nonplanar_curved_top_layers", new ConfigOptionInt(1));
+    }
+    if (config.has("nonplanar_curved_max_angle") && !config.has("nonplanar_duct_graze_limit") &&
+        std::abs(config.opt_float("nonplanar_curved_max_angle") - 12.) < 1e-6)
+        config.set_key_value("nonplanar_curved_max_angle", new ConfigOptionFloat(30.));
     if (config.has("thumbnails")) {
         std::string extention;
         if (config.has("thumbnails_format")) {
@@ -10081,6 +11641,15 @@ void PrintConfigDef::handle_legacy_composite(DynamicPrintConfig &config)
         }
     }
 
+    if (!config.has("nonplanar_mode") && config.has("layer_height") && config.has("nozzle_diameter")) {
+        auto opt = [&config](const char *key) { return config.option(key); };
+        if ((opt("nonplanar_top_shells") && opt("nonplanar_top_shells")->getInt() != 0) ||
+            (opt("nonplanar_bottom_shells") && opt("nonplanar_bottom_shells")->getInt() != 0) ||
+            (opt("nonplanar_overhangs") && opt("nonplanar_overhangs")->getBool()) ||
+            (opt("nonplanar_bridges") && opt("nonplanar_bridges")->getBool()) ||
+            (opt("nonplanar_full_conformal_max_thickness") && opt("nonplanar_full_conformal_max_thickness")->getFloat() != 0.))
+            config.set_key_value("nonplanar_mode", new ConfigOptionEnum<NonplanarMode>(NonplanarMode::Manual));
+    }
     if (config.has("wiping_volumes_matrix") && !config.has("wiping_volumes_use_custom_matrix")) {
         // This is apparently some pre-2.7.3 config, where the wiping_volumes_matrix was always used.
         // The 2.7.3 introduced an option to use defaults derived from config. In case the matrix
@@ -10116,6 +11685,8 @@ std::set<std::string> print_options_with_variant = {
     "inner_wall_speed",
     "small_perimeter_speed",  //coFloatsOrPercents
     "small_perimeter_threshold",
+    "small_support_perimeter_speed",  //coFloatsOrPercents
+    "small_support_perimeter_threshold",
     "sparse_infill_speed",
     "internal_solid_infill_speed",
     "top_surface_speed",
@@ -10143,6 +11714,8 @@ std::set<std::string> print_options_with_variant = {
     "sparse_infill_acceleration", //coFloatsOrPercents
     "internal_solid_infill_acceleration", //coFloatsOrPercents
     "top_surface_acceleration",
+    "nonplanar_fallback_top_acceleration",
+    "nonplanar_raised_top_acceleration",
     "default_jerk",
     "outer_wall_jerk",
     "inner_wall_jerk",
@@ -11598,6 +13171,14 @@ int DynamicPrintConfig::get_extruder_nozzle_volume_count(int extruder_count, std
     return count;
 }
 
+// Orca: BBL system profiles ship full-width print_extruder_id/print_extruder_variant columns, but
+// custom multi-extruder printers only ever get the machine-scope columns synthesized for them (see
+// extend_extruder_variant); the process scope keeps the length-1 defaults, both in presets and in
+// 3mf project configs. Expanding with that degenerate map makes every per-extruder lookup fail, and
+// because both keys are themselves in print_options_with_variant, the expansion then latches a
+// full-width-but-wrong [1,1,...] map that also defeats the generated_extruder_id fallback in
+// get_index_for_extruder. Synthesize the process columns from the printer's extruder_variant_list
+// (same token walk as extend_extruder_variant) before expanding.
 void DynamicPrintConfig::apply_shared_process_settings()
 {
     const auto* shared = this->option<ConfigOptionBool>("share_process_settings");
@@ -11614,18 +13195,10 @@ void DynamicPrintConfig::apply_shared_process_settings()
     }
 }
 
-// Orca: BBL system profiles ship full-width print_extruder_id/print_extruder_variant columns, but
-// custom multi-extruder printers only ever get the machine-scope columns synthesized for them (see
-// extend_extruder_variant); the process scope keeps the length-1 defaults, both in presets and in
-// 3mf project configs. Expanding with that degenerate map makes every per-extruder lookup fail, and
-// because both keys are themselves in print_options_with_variant, the expansion then latches a
-// full-width-but-wrong [1,1,...] map that also defeats the generated_extruder_id fallback in
-// get_index_for_extruder. Synthesize the process columns from the printer's extruder_variant_list
-// (same token walk as extend_extruder_variant) before expanding.
-void DynamicPrintConfig::ensure_process_variant_columns(const DynamicPrintConfig &printer_config)
+void ensure_process_variant_columns(DynamicPrintConfig &config, const DynamicPrintConfig &printer_config)
 {
-    auto id_opt      = this->option<ConfigOptionInts>("print_extruder_id");
-    auto variant_opt = this->option<ConfigOptionStrings>("print_extruder_variant");
+    auto id_opt      = config.option<ConfigOptionInts>("print_extruder_id");
+    auto variant_opt = config.option<ConfigOptionStrings>("print_extruder_variant");
     auto list_opt    = printer_config.option<ConfigOptionStrings>("extruder_variant_list");
     if (!id_opt || !variant_opt || !list_opt)
         return;
@@ -11654,7 +13227,7 @@ void DynamicPrintConfig::ensure_process_variant_columns(const DynamicPrintConfig
     for (const std::string &key : print_options_with_variant) {
         if (key == "print_extruder_id" || key == "print_extruder_variant")
             continue;
-        auto* values = dynamic_cast<ConfigOptionVectorBase*>(this->option(key));
+        auto* values = dynamic_cast<ConfigOptionVectorBase*>(config.option(key));
         if (values && values->size() > 0 && values->size() < variant_opt->size())
             values->resize(variant_opt->size(), values);
     }
@@ -11702,7 +13275,7 @@ std::vector<int> DynamicPrintConfig::update_values_to_printer_extruders(DynamicP
     }
     else {
         if (id_name == "print_extruder_id")
-            ensure_process_variant_columns(printer_config);
+            ensure_process_variant_columns(*this, printer_config);
         // Orca: emit the slots first, then size variant_count from what was actually
         // emitted. extruder_nozzle_volume_count only equals the emitted total when every
         // extruder carries per-type stats; an extruder with an empty stats entry combined
@@ -13429,9 +15002,9 @@ PrintStatisticsConfigDef::PrintStatisticsConfigDef()
     def->label = L("Print time (normal mode)");
     def->tooltip = L("Estimated print time when printed in normal mode (i.e. not in silent mode). Same as normal_print_time.");
 
-    def = this->add("printing_filament_types", coString);
-    def->label = L("Used filament types");
-    def->tooltip = L("Underscore-separated list of all filament types used during the print.");
+    //def = this->add("printing_filament_types", coString);
+    //def->label = L("Used filament types");
+    //def->tooltip = L("Comma-separated list of all filament types used during the print.");
 
     def = this->add("silent_print_time", coString);
     def->label = L("Print time (silent mode)");
@@ -13819,23 +15392,39 @@ static Points to_points(const std::vector<Vec2d> &dpts)
     return pts;
 }
 
-Polygon get_shared_poly(const std::vector<Pointfs>& extruder_polys)
+Polygon get_shared_poly(const std::vector<Pointfs>& extruder_polys, const Pointfs& bed)
 {
     Polygon result;
-    for (int index = 0; index < extruder_polys.size(); index++)
-    {
-        const Pointfs& extruder_area = extruder_polys[index];
-        if (index == 0)
-            result.points = to_points(extruder_area);
-        else {
-            Polygon extruer_poly;
-            extruer_poly.points = to_points(extruder_area);
-            Polygons result_polygon = intersection(extruer_poly, result);
-            result = result_polygon[0];
+    bool    limited = false;
+    for (const Pointfs& extruder_area : extruder_polys) {
+        // Not a shape: this extruder reaches the whole bed.
+        if (extruder_area.size() < 3)
+            continue;
+        Polygon extruder_poly;
+        extruder_poly.points = to_points(extruder_area);
+        if (!limited) {
+            result  = std::move(extruder_poly);
+            limited = true;
+            continue;
         }
+        Polygons shared = intersection(extruder_poly, result);
+        if (shared.empty())
+            return {};
+        result = shared.front();
     }
+    if (!limited)
+        result.points = to_points(make_counter_clockwise(bed));
     return result;
 }
+
+// Objects are placed on the area every extruder reaches. Without one, an object can still be printed
+// by the extruders that reach it, so place on the whole bed: slicing rejects what cannot be reached.
+static Points placement_bed_shape(const std::vector<Pointfs>& extruder_polys, const Pointfs& bed)
+{
+    Points shared = get_shared_poly(extruder_polys, bed).points;
+    return shared.empty() ? to_points(make_counter_clockwise(bed)) : shared;
+}
+
 Points get_bed_shape(const DynamicPrintConfig &config, bool use_share)
 {
     const ConfigOptionPoints *bed_shape_opt = config.opt<ConfigOptionPoints>("printable_area");
@@ -13849,37 +15438,19 @@ Points get_bed_shape(const DynamicPrintConfig &config, bool use_share)
         return {};
     }
 
-    Polygon bed_poly;
     if (use_share) {
         const ConfigOptionPointsGroups *extruder_area_opt = config.opt<ConfigOptionPointsGroups>("extruder_printable_area");
-        if (extruder_area_opt && (extruder_area_opt->size() > 0)) {
-            const std::vector<Pointfs>& extruder_areas = extruder_area_opt->values;
-            bed_poly = get_shared_poly(extruder_areas);
-        }
-        else
-            bed_poly.points = to_points(make_counter_clockwise(bed_shape_opt->values));
+        if (extruder_area_opt)
+            return placement_bed_shape(extruder_area_opt->values, bed_shape_opt->values);
     }
-    else
-        bed_poly.points = to_points(make_counter_clockwise(bed_shape_opt->values));
-
-    return bed_poly.points;
+    return to_points(make_counter_clockwise(bed_shape_opt->values));
 }
 
 Points get_bed_shape(const PrintConfig &cfg, bool use_share)
 {
-    Polygon bed_poly;
-    if (use_share) {
-        const std::vector<Pointfs>& extruder_areas = cfg.extruder_printable_area.values;
-        if (extruder_areas.size() > 0) {
-            bed_poly = get_shared_poly(extruder_areas);
-        }
-        else
-            bed_poly.points = to_points(make_counter_clockwise(cfg.printable_area.values));
-    }
-    else
-        bed_poly.points = to_points(make_counter_clockwise(cfg.printable_area.values));
-
-    return bed_poly.points;
+    if (use_share)
+        return placement_bed_shape(cfg.extruder_printable_area.values, cfg.printable_area.values);
+    return to_points(make_counter_clockwise(cfg.printable_area.values));
 }
 
 Points get_bed_shape(const SLAPrinterConfig &cfg) { return to_points(make_counter_clockwise(cfg.printable_area.values)); }
@@ -14423,17 +15994,24 @@ float get_real_skirt_dist(const DynamicPrintConfig& cfg) {
         loops = 1;
     }
 
-    float width = cfg.opt_float("initial_layer_line_width");
+    float nozzle = 0.4f;
+    auto* nd = cfg.opt<ConfigOptionFloats>("nozzle_diameter");
+    if (nd && !nd->values.empty())
+        nozzle = *std::max_element(nd->values.begin(), nd->values.end());
+
+    // A line width can be a percent of the nozzle diameter.
+    auto line_width = [&](const char *key) -> float {
+        const ConfigOption *opt = cfg.option(key);
+        if (const auto *width = dynamic_cast<const ConfigOptionFloatOrPercent *>(opt))
+            return float(width->get_abs_value(nozzle));
+        return opt ? float(opt->getFloat()) : 0.f;
+    };
+    float width = line_width("initial_layer_line_width");
     if (width <= 0.f) {
-        width = cfg.opt_float("line_width");
+        width = line_width("line_width");
     }
     if (width <= 0.f) {
-        auto* nd = cfg.opt<ConfigOptionFloats>("nozzle_diameter");
-        if (nd && !nd->values.empty()) {
-            width = *std::max_element(nd->values.begin(), nd->values.end());
-        } else {
-            width = 0.4f;
-        }
+        width = nozzle;
     }
 
     return dist + loops * width;
@@ -14460,4 +16038,3 @@ bool is_XL_printer(const PrintConfig &cfg)
 #include <cereal/types/polymorphic.hpp>
 CEREAL_REGISTER_TYPE(Slic3r::DynamicPrintConfig)
 CEREAL_REGISTER_POLYMORPHIC_RELATION(Slic3r::DynamicConfig, Slic3r::DynamicPrintConfig)
-

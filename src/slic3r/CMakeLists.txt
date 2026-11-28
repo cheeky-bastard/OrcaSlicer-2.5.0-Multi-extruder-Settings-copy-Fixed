@@ -124,6 +124,8 @@ set(SLIC3R_GUI_SOURCES
     GUI/PluginStatus.hpp
     GUI/PluginPickerDialog.cpp
     GUI/PluginPickerDialog.hpp
+    GUI/PluginPermissionValidation.cpp
+    GUI/PluginPermissionValidation.hpp
     GUI/PluginsDialog.cpp
     GUI/PluginsDialog.hpp
     GUI/Shortcuts.cpp
@@ -553,9 +555,9 @@ set(SLIC3R_GUI_SOURCES
     GUI/Tabbook.hpp
     GUI/TabButton.cpp
     GUI/TabButton.hpp
+    GUI/ProcessSettingsSync.hpp
     GUI/Tab.cpp
     GUI/Tab.hpp
-    GUI/ProcessSettingsSync.hpp
     GUI/TaskManager.cpp
     GUI/TaskManager.hpp
     GUI/TextLines.cpp
@@ -904,8 +906,6 @@ if (APPLE)
             GUI/GUI_UtilsMac.mm
             GUI/MacIME.mm
             GUI/MacIME.hpp
-            GUI/Accessibility/AccessibilityMac.mm
-            GUI/Accessibility/AccessibilityMac.h
         )
     FIND_LIBRARY(DISKARBITRATION_LIBRARY DiskArbitration)
 endif ()

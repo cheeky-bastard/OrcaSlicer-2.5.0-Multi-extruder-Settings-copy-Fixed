@@ -7,6 +7,8 @@
 #include "libslic3r/Print.hpp"
 
 #include <algorithm>
+#include <cctype>
+#include <string_view>
 #include <cstdlib>
 #include "libslic3r/libslic3r.h"
 #include "libslic3r/Exception.hpp"
@@ -28,6 +30,25 @@
 #include "test_utils.hpp"
 
 namespace Slic3r { namespace Test {
+
+std::set<int> tools_for_feature(const std::string& gcode, std::string_view feature)
+{
+    std::set<int> tools;
+    int  current_tool = 0;
+    bool in_feature   = false;
+    GCodeReader reader;
+    reader.parse_buffer(gcode, [&](GCodeReader& self, const GCodeReader::GCodeLine& line) {
+        const std::string cmd(line.cmd());
+        if (cmd.size() >= 2 && cmd[0] == 'T' && std::isdigit((unsigned char)cmd[1]))
+            current_tool = std::stoi(cmd.substr(1));
+        else if (cmd.empty() && line.comment().substr(0, 5) == "TYPE:")
+            in_feature = line.comment().substr(5) == feature;
+        // Toolchange purges extrude in place under the previous feature's marker.
+        else if (in_feature && line.extruding(self) && line.dist_XY(self) > 0)
+            tools.insert(current_tool);
+    });
+    return tools;
+}
 
 const std::unordered_map<TestMesh, const char*, TestMeshHash> mesh_names {
     std::pair<TestMesh, const char*>(TestMesh::A,						"A"),

@@ -9,6 +9,8 @@
 #include "libslic3r/ExPolygon.hpp"
 #include "Polygon.hpp"
 #include "libslic3r/PrintBase.hpp"
+#include "libslic3r/Print.hpp"
+#include "libslic3r/Nonplanar/Repair.hpp"
 #include "PrintConfig.hpp"
 #include "libslic3r/libslic3r.h"
 #include "libslic3r/TriangleMesh.hpp"
@@ -28,6 +30,8 @@
 #include <optional>
 #include <cassert>
 #include <functional>
+#include <list>
+#include <mutex>
 #include <numeric>
 #include <memory>
 #include <random>
@@ -47,6 +51,7 @@
 #include "libslic3r/ClipperUtils.hpp"
 #include "libslic3r/Layer.hpp"
 
+#include "libslic3r/Nonplanar/Multiplanar.hpp"
 #include "libslic3r/Geometry/Curves.hpp"
 #include "libslic3r/I18N.hpp"
 #include "libslic3r/ShortEdgeCollapse.hpp"
@@ -474,6 +479,19 @@ struct GlobalModelInfo {
 Polygons extract_perimeter_polygons(const Layer *layer, std::vector<const LayerRegion*> &corresponding_regions_out,
                                    std::vector<std::optional<bool>> &boundary_types_out,
                                    bool has_precise_seam_modifiers) {
+  const auto *hints = layer->object()->nonplanar_repair();
+  const bool native = hints != nullptr && hints->curved_finish != Nonplanar::RepairHints::CurvedFinish::Blended;
+  const auto projected = [native](const ExtrusionEntity &entity) {
+    if (native) return false;
+    if (const auto *path = dynamic_cast<const ExtrusionPath *>(&entity))
+      return path->nonplanar_source;
+    const ExtrusionPaths *paths = nullptr;
+    if (const auto *loop = dynamic_cast<const ExtrusionLoop *>(&entity))
+      paths = &loop->paths;
+    else if (const auto *multi = dynamic_cast<const ExtrusionMultiPath *>(&entity))
+      paths = &multi->paths;
+    return paths != nullptr && std::any_of(paths->begin(), paths->end(), [](const ExtrusionPath &path) { return path.nonplanar_source; });
+  };
   Polygons polygons;
   const auto boundary_type = [](const ExtrusionEntity *entity) -> std::optional<bool> {
     if (!entity->is_loop()) return std::nullopt;
@@ -496,6 +514,8 @@ Polygons extract_perimeter_polygons(const Layer *layer, std::vector<const LayerR
               role = ExtrusionRole::erExternalPerimeter;
           }
 
+          if (projected(*perimeter))
+            continue;
           if (role == ExtrusionRole::erExternalPerimeter) {
             Points p;
             perimeter->collect_points(p);
@@ -506,12 +526,18 @@ Polygons extract_perimeter_polygons(const Layer *layer, std::vector<const LayerR
         }
         if (polygons.size() == collection_begin) {
           Points p;
-          ex_entity->collect_points(p);
+          for (const ExtrusionEntity *perimeter : static_cast<const ExtrusionEntityCollection *>(ex_entity)->entities)
+            if (!projected(*perimeter))
+              perimeter->collect_points(p);
+          if (p.empty())
+            continue;
           polygons.emplace_back(std::move(p));
           corresponding_regions_out.push_back(layer_region);
           boundary_types_out.push_back(boundary_type(ex_entity));
         }
       } else {
+        if (projected(*ex_entity))
+          continue;
         Points p;
         ex_entity->collect_points(p);
         polygons.emplace_back(std::move(p));
@@ -986,6 +1012,49 @@ void process_perimeter_polygon(const Polygon &orig_polygon, float z_coord, const
 void compute_global_occlusion(GlobalModelInfo &result, const PrintObject *po,
                               std::function<void(void)> throw_if_canceled,
                               SeamPosition seam_position = spAligned) {
+  struct Occlusion {
+    std::string key;
+    TriangleSetSamples samples;
+    std::vector<float> visibility;
+    float radius;
+  };
+  static std::mutex occlusion_mutex;
+  static std::list<Occlusion> occlusion_cache;
+  std::string key;
+  {
+    const Transform3d trafo = po->trafo_sliced();
+    key.append(reinterpret_cast<const char *>(trafo.data()), 16 * sizeof(double));
+    key.append(reinterpret_cast<const char *>(&seam_position), sizeof(seam_position));
+    for (const ModelVolume *model_volume : po->model_object()->volumes)
+      if (model_volume->type() == ModelVolumeType::MODEL_PART || model_volume->type() == ModelVolumeType::NEGATIVE_VOLUME) {
+        const indexed_triangle_set &its = model_volume->mesh().its;
+        const Transform3d &m = model_volume->get_matrix();
+        key += char(model_volume->type());
+        key.append(reinterpret_cast<const char *>(m.data()), 16 * sizeof(double));
+        const size_t sizes[2] = { its.vertices.size(), its.indices.size() };
+        key.append(reinterpret_cast<const char *>(sizes), sizeof(sizes));
+        key.append(reinterpret_cast<const char *>(its.vertices.data()), its.vertices.size() * sizeof(stl_vertex));
+        key.append(reinterpret_cast<const char *>(its.indices.data()), its.indices.size() * sizeof(stl_triangle_vertex_indices));
+      }
+  }
+  auto adopt = [&result](const Occlusion &cached) {
+    result.mesh_samples = cached.samples;
+    result.mesh_samples_coordinate_functor = CoordinateFunctor(&result.mesh_samples.positions);
+    result.mesh_samples_tree = KDTreeIndirect<3, float, CoordinateFunctor>(result.mesh_samples_coordinate_functor,
+                                                                           result.mesh_samples.positions.size());
+    result.mesh_samples_radius = cached.radius;
+    result.mesh_samples_visibility = cached.visibility;
+  };
+  {
+    std::lock_guard<std::mutex> lock(occlusion_mutex);
+    for (auto it = occlusion_cache.begin(); it != occlusion_cache.end(); ++ it)
+      if (it->key == key) {
+        occlusion_cache.splice(occlusion_cache.begin(), occlusion_cache, it);
+        adopt(occlusion_cache.front());
+        BOOST_LOG_TRIVIAL(debug) << "SeamPlacer: occlusion of an unchanged object reused";
+        return;
+      }
+  }
   BOOST_LOG_TRIVIAL(debug)
       << "SeamPlacer: gather occlusion meshes: start";
   auto obj_transform = po->trafo_sliced();
@@ -1069,6 +1138,12 @@ void compute_global_occlusion(GlobalModelInfo &result, const PrintObject *po,
   result.mesh_samples_visibility = raycast_visibility(raycasting_tree, triangle_set, result.mesh_samples,
                                                       negative_volumes_start_index, seam_position);
   throw_if_canceled();
+  {
+    std::lock_guard<std::mutex> lock(occlusion_mutex);
+    occlusion_cache.push_front({ std::move(key), result.mesh_samples, result.mesh_samples_visibility, result.mesh_samples_radius });
+    if (occlusion_cache.size() > 8)
+      occlusion_cache.pop_back();
+  }
 #ifdef DEBUG_FILES
   result.debug_export(triangle_set);
 #endif
@@ -1139,6 +1214,7 @@ void gather_enforcers_blockers(GlobalModelInfo &result, const PrintObject *po) {
   }
 
   // Unpainted objects need no extra surface copy or tree; only green paint requires a coverage proof.
+  its_merge(result.enforcers, Nonplanar::route_cut_enforcers(*po));
   if (!result.enforcers.empty()) {
     result.non_enforcers = std::move(painted_non_green);
     for (const ModelVolume *mv : po->model_object()->volumes) {

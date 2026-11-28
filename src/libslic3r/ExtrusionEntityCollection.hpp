@@ -40,14 +40,18 @@ public:
     bool no_sort;
     ExtrusionEntityCollection(): no_sort(false) {}
     ExtrusionEntityCollection(const ExtrusionEntityCollection &other) : no_sort(other.no_sort), is_reverse(other.is_reverse) { this->append(other.entities); }
-    ExtrusionEntityCollection(ExtrusionEntityCollection &&other) : entities(std::move(other.entities)), no_sort(other.no_sort), is_reverse(other.is_reverse) {}
+    ExtrusionEntityCollection(ExtrusionEntityCollection &&other) noexcept : entities(std::move(other.entities)), no_sort(other.no_sort), is_reverse(other.is_reverse) {}
     explicit ExtrusionEntityCollection(const ExtrusionPaths &paths);
     ExtrusionEntityCollection& operator=(const ExtrusionEntityCollection &other);
     ExtrusionEntityCollection& operator=(ExtrusionEntityCollection &&other)
     {
+        if (this != &other) {
+            this->clear();
         this->entities = std::move(other.entities);
+            other.entities.clear();
         this->no_sort  = other.no_sort;
         is_reverse     = other.is_reverse;
+        }
         return *this;
     }
     ~ExtrusionEntityCollection() { clear(); }

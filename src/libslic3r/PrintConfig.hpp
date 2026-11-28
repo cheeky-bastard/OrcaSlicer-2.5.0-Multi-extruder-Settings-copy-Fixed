@@ -120,6 +120,22 @@ enum PrintHostType {
     htPrusaLink, htPrusaConnect, htOctoPrint, htDuet, htUltiMaker, htFlashAir, htAstroBox, htRepetier, htMKS, htESP3D, htCrealityPrint, htObico, htFlashforge, htSimplyPrint, htElegooLink, ht3DPrinterOS, htMoonraker
 };
 
+enum WaveOverhangSpacingMode {
+    wosmUniform,
+    wosmProgressive
+};
+
+enum WaveOverhangSeamMode {
+    woseAlternating,
+    woseAligned,
+    woseRandom
+};
+
+enum class WaveOverhangPattern : int {
+    Monotonic,
+    ZigZag,
+    Smart
+};
 enum AuthorizationType {
     atKeyPassword, atUserPassword
 };
@@ -280,6 +296,18 @@ enum class ImexVizTheme {
 
 // Orca: print order of surface fill loops/fragments for center-based fill patterns
 // (Concentric, Archimedean Chords, Octagram Spiral).
+enum class RotaryLayout : unsigned char { None, TableBC, TableAC, HeadAB, HeadBC };
+enum class NonplanarTopPattern : unsigned char { Contour, Rectilinear, Concentric };
+enum class NonplanarTopOrder : unsigned char { Continuous, Monotonic, Follow };
+enum class NonplanarFallback : unsigned char { ZAA, Planar, None };
+enum class TopTexture : unsigned char { None, Ribs, Knurl };
+enum class NonplanarCollisionCheck : unsigned char { Off, Warn, Block };
+enum class NonplanarWave : unsigned char { Off, Top, Whole, Infill };
+enum class NonplanarWavePattern : unsigned char { Waves, Ripple, Crosshatch };
+enum class NonplanarMode : unsigned char { Off, Auto, Manual, Multiplanar, Field, OneShot, CurvedTops, SmoothMorph, NonplanarTop, Slant, ConformalLayers };
+inline bool curved_tops_mode(NonplanarMode mode) { return mode == NonplanarMode::NonplanarTop; }
+enum class NonplanarRegionSource : unsigned char { Auto, PaintOnly };
+enum class NonplanarDeform : unsigned char { Off, Auto, On, QuickCurve, Conical, Optimized };
 enum class SurfaceFillOrder {
     Default,
     Outward,
@@ -362,6 +390,7 @@ enum SupportMaterialPattern {
 
 enum SupportMaterialStyle {
     smsDefault, smsGrid, smsSnug, smsTreeOrganic, smsTreeSlim, smsTreeStrong, smsTreeHybrid,
+    smsNative,
 };
 
 enum LongRectrationLevel
@@ -836,6 +865,20 @@ CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(SurfaceFillOrder)
 CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(AdaptiveInfillMode)
 CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(AdaptiveInfillGradient)
 
+CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(RotaryLayout)
+CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(NonplanarTopPattern)
+CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(NonplanarTopOrder)
+CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(NonplanarFallback)
+CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(TopTexture)
+CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(NonplanarCollisionCheck)
+CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(NonplanarMode)
+CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(NonplanarWave)
+CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(NonplanarWavePattern)
+CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(NonplanarRegionSource)
+CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(NonplanarDeform)
+CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(WaveOverhangSpacingMode)
+CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(WaveOverhangSeamMode)
+CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS(WaveOverhangPattern)
 #undef CONFIG_OPTION_ENUM_DECLARE_STATIC_MAPS
 
 // Defines each and every configuration option of Slic3r, including the properties of the GUI dialogs.
@@ -973,7 +1016,6 @@ public:
     // Fills nozzle_volume_types with each extruder's volume types in ascending enum order.
     int get_extruder_nozzle_volume_count(int extruder_count, std::vector<std::vector<NozzleVolumeType>>& nozzle_volume_types) const;
     int get_index_for_extruder(int extruder_or_filament_id, std::string id_name, ExtruderType extruder_type, NozzleVolumeType nozzle_volume_type, std::string variant_name, unsigned int stride = 1) const;
-    void ensure_process_variant_columns(const DynamicPrintConfig& printer_config);
     void apply_shared_process_settings();
     std::vector<int> update_values_to_printer_extruders(DynamicPrintConfig& printer_config, int extruder_count, int extruder_nozzle_volume_count, std::vector<std::vector<NozzleVolumeType>>& nv_types,
         std::set<std::string>& key_set, std::string id_name, std::string variant_name, unsigned int stride = 1, unsigned int extruder_id = 0, NozzleVolumeType filament_nvt = nvtStandard);
@@ -1345,6 +1387,8 @@ PRINT_CONFIG_CLASS_DEFINE(
     ((ConfigOptionEnum<SupportMaterialStyle>, support_style))
 
     // Orca: a flag enabling the ability to override flow ratios
+    ((ConfigOptionFloat,                native_support_base_pad))
+    ((ConfigOptionFloat,                native_support_base_pad_min_ratio))
     ((ConfigOptionBool,     set_other_flow_ratios))
     // Orca: support-related flow ratios (available for overriding, if set_other_flow_ratios is enabled)
     ((ConfigOptionFloat,    support_flow_ratio))
@@ -1416,6 +1460,8 @@ PRINT_CONFIG_CLASS_DEFINE(
     ((ConfigOptionFloatsNullable,           outer_wall_acceleration))
     ((ConfigOptionFloatsNullable,           inner_wall_acceleration))
     ((ConfigOptionFloatsNullable,           top_surface_acceleration))
+    ((ConfigOptionFloatsNullable,           nonplanar_fallback_top_acceleration))
+    ((ConfigOptionFloatsNullable,           nonplanar_raised_top_acceleration))
     ((ConfigOptionFloatsNullable,           initial_layer_acceleration))
     ((ConfigOptionFloatsOrPercentsNullable, bridge_acceleration))
     ((ConfigOptionFloatsNullable,           travel_acceleration))
@@ -1430,6 +1476,8 @@ PRINT_CONFIG_CLASS_DEFINE(
     ((ConfigOptionFloatsNullable,     initial_layer_jerk))
     ((ConfigOptionFloatsNullable,     travel_jerk))
     ((ConfigOptionBool,               precise_z_height))
+    ((ConfigOptionFloat,              adaptive_layer_height_error))
+    ((ConfigOptionPercent,            overhang_layer_contact))
     ((ConfigOptionFloatsNullable,     default_junction_deviation))
 
     ((ConfigOptionBool, interlocking_beam))
@@ -1448,12 +1496,44 @@ PRINT_CONFIG_CLASS_DEFINE(
     // Serialized as compact "phys:slot,phys:slot" (1-based filament slots, matches UI).
     // Empty string means "use first_filament_for_physical_head defaults everywhere".
     ((ConfigOptionString,              imex_head_filament_map))
+    ((ConfigOptionFloat,               nonplanar_surface_resolution))
+    ((ConfigOptionFloat,               nonplanar_max_patch_height))
+    ((ConfigOptionEnum<NonplanarMode>, nonplanar_mode))
+    ((ConfigOptionBool, nonplanar_continuous_top))
+    ((ConfigOptionFloat, nonplanar_curved_max_angle))
+    ((ConfigOptionInt, nonplanar_curved_top_layers))
+    ((ConfigOptionFloat, nonplanar_curved_min_area))
+    ((ConfigOptionPercent, nonplanar_curved_shell_speed))
+    ((ConfigOptionInt, nonplanar_morph_layers))
+    ((ConfigOptionFloat, nonplanar_conformal_rounding))
+    ((ConfigOptionFloat, nonplanar_conformal_fallback_angle))
+    ((ConfigOptionInt, nonplanar_conformal_ramp_layers))
+    ((ConfigOptionEnum<NonplanarWave>, nonplanar_wave))
+    ((ConfigOptionFloat, nonplanar_wave_amplitude))
+    ((ConfigOptionFloat, nonplanar_wave_wavelength))
+    ((ConfigOptionEnum<NonplanarWavePattern>, nonplanar_wave_pattern))
+    ((ConfigOptionFloat, nonplanar_wave_direction))
+    ((ConfigOptionEnum<NonplanarDeform>, nonplanar_deform))
+    ((ConfigOptionInt,                 multiplanar_max_planes))
+    ((ConfigOptionFloat,               multiplanar_overhang_threshold))
+    ((ConfigOptionFloat,               nonplanar_slant_angle))
+    ((ConfigOptionFloat,               nonplanar_slant_direction))
+    ((ConfigOptionFloat,               nonplanar_slant_start_height))
+    ((ConfigOptionInt,                 nonplanar_slant_morph_layers))
+    ((ConfigOptionBool,                nonplanar_auto_support))
+    ((ConfigOptionBool,                nonplanar_support_interface))
+    ((ConfigOptionBool,                nonplanar_steep_skin))
+    ((ConfigOptionBool,                nonplanar_oneshot_routes))
+    ((ConfigOptionFloat,               nonplanar_oneshot_fan_step))
+    ((ConfigOptionString,              nonplanar_atom_toolpath))
+    ((ConfigOptionString,              nonplanar_field_file))
 )
 
 // This object is mapped to Perl as Slic3r::Config::PrintRegion.
 PRINT_CONFIG_CLASS_DEFINE(
     PrintRegionConfig,
 
+    ((ConfigOptionEnum<NonplanarRegionSource>, nonplanar_region_source))
     ((ConfigOptionInts,  print_extruder_id))
     ((ConfigOptionStrings,  print_extruder_variant))
     ((ConfigOptionInt,                  bottom_shell_layers))
@@ -1485,6 +1565,8 @@ PRINT_CONFIG_CLASS_DEFINE(
     ((ConfigOptionBool,                 symmetric_infill_y_axis))
     ((ConfigOptionBool,                 infill_complete_top))
     ((ConfigOptionFloat,                infill_shift_step))
+    ((ConfigOptionBool,                 z_rivets))
+    ((ConfigOptionInt,                  z_rivet_span))
     ((ConfigOptionString,               sparse_infill_rotate_template))
     ((ConfigOptionPercent,              sparse_infill_density))
     ((ConfigOptionEnum<InfillPattern>,  sparse_infill_pattern))
@@ -1551,6 +1633,34 @@ PRINT_CONFIG_CLASS_DEFINE(
     ((ConfigOptionBool, unsupported_wall_last))
     ((ConfigOptionInt, outer_wall_filament_id))
     ((ConfigOptionInt, inner_wall_filament_id))
+    ((ConfigOptionBool,                 wave_overhangs))
+    ((ConfigOptionBool,                 wave_overhangs_instead_of_bridges))
+    ((ConfigOptionInt,                  wave_overhang_outer_perimeters))
+    ((ConfigOptionFloat,                wave_overhang_perimeter_overlap))
+    ((ConfigOptionFloat,                wave_overhang_minimum_width))
+    ((ConfigOptionEnum<WaveOverhangPattern>, wave_overhang_pattern))
+    ((ConfigOptionFloat,                wave_overhang_line_spacing))
+    ((ConfigOptionFloat,                wave_overhang_flow_mm3_per_mm))
+    ((ConfigOptionFloat,                wave_overhang_print_speed))
+    ((ConfigOptionFloat,                wave_overhang_perimeter_speed))
+    ((ConfigOptionInt,                       wave_overhang_floor_layers))
+    ((ConfigOptionBool,                      wave_overhang_floor_use_hilbert))
+    ((ConfigOptionInt,                       wave_overhang_floor_hilbert_layers))
+    ((ConfigOptionInt,                       wave_overhang_floor_hilbert_density))
+    ((ConfigOptionFloat,                     wave_overhang_floor_print_speed))
+    ((ConfigOptionFloat,                     wave_overhang_floor_perimeter_speed))
+    ((ConfigOptionInt,                       wave_overhang_floor_speed_ramp))
+    ((ConfigOptionFloat,                     wave_overhang_min_angle))
+    ((ConfigOptionEnum<WaveOverhangSpacingMode>, wave_overhang_spacing_mode))
+    ((ConfigOptionEnum<WaveOverhangSeamMode>,    wave_overhang_seam_mode))
+    ((ConfigOptionFloat,                     wave_overhang_min_length))
+    ((ConfigOptionInt,                       wave_overhang_max_iterations))
+    ((ConfigOptionFloat,                     wave_overhang_min_new_area))
+    ((ConfigOptionBool,                      wave_overhang_corner_taper_enable))
+    ((ConfigOptionFloat,                     wave_overhang_line_spacing_corner))
+    ((ConfigOptionFloat,                     wave_overhang_corner_taper_distance))
+    ((ConfigOptionFloat,                     wave_overhang_corner_angle_threshold))
+    ((ConfigOptionBool,                      support_remaining_areas_after_wave_overhangs))
     ((ConfigOptionFloatOrPercent, inner_wall_line_width))
     ((ConfigOptionFloatsNullable, inner_wall_speed))
     // Total number of perimeters.
@@ -1649,8 +1759,40 @@ PRINT_CONFIG_CLASS_DEFINE(
     ((ConfigOptionBool, zaa_dont_alternate_fill_direction))
     ((ConfigOptionFloat, zaa_min_z))
     ((ConfigOptionFloat, zaa_minimize_perimeter_height))
+    ((ConfigOptionBool, zaa_mid_layer_slice))
+    ((ConfigOptionEnum<TopTexture>, top_texture))
+    ((ConfigOptionFloat, top_texture_depth))
+    ((ConfigOptionFloat, top_texture_pitch))
+
+    ((ConfigOptionInt,                       nonplanar_top_shells))
+    ((ConfigOptionInt,                       nonplanar_bottom_shells))
+    ((ConfigOptionFloat,                     nonplanar_shell_layer_height))
+    ((ConfigOptionFloat,                     nonplanar_max_slope))
+    ((ConfigOptionFloat,                     nonplanar_max_surface_error))
+    ((ConfigOptionFloat,                     nonplanar_min_patch_area))
+    ((ConfigOptionEnum<NonplanarTopPattern>, nonplanar_top_pattern))
+    ((ConfigOptionEnum<NonplanarTopOrder>, nonplanar_top_order))
+    ((ConfigOptionFloat,                     nonplanar_top_direction))
+    ((ConfigOptionBool,                      nonplanar_surface_spacing))
+    ((ConfigOptionBool,                      nonplanar_spiral_top))
+    ((ConfigOptionBool,                      nonplanar_sublayer_walls))
+    ((ConfigOptionBool,                      nonplanar_flow_mod))
+    ((ConfigOptionBool,                      nonplanar_adaptive_bands))
+    ((ConfigOptionFloat,                     nonplanar_infill_depth))
+    ((ConfigOptionBool,                      nonplanar_strength_roads))
+    ((ConfigOptionBool,                      nonplanar_ironing))
+    ((ConfigOptionFloat,                     nonplanar_top_finish_flow))
+    ((ConfigOptionFloat,                     nonplanar_curved_shell_flow))
+    ((ConfigOptionFloats,                    nonplanar_tilt_flow))
+    ((ConfigOptionPercent,                   nonplanar_top_speed_factor))
+    ((ConfigOptionPercent,                   nonplanar_top_fan_boost))
+    ((ConfigOptionBool,                      nonplanar_overhangs))
+    ((ConfigOptionBool,                      nonplanar_bridges))
+    ((ConfigOptionEnum<NonplanarFallback>,   nonplanar_fallback))
+    ((ConfigOptionFloat,                     nonplanar_full_conformal_max_thickness))
     )
 
+bool nonplanar_top_monotonic(const PrintRegionConfig &config);
 PRINT_CONFIG_CLASS_DEFINE(
     MachineEnvelopeConfig,
 
@@ -1958,6 +2100,7 @@ PRINT_CONFIG_CLASS_DEFINE(
 PRINT_CONFIG_CLASS_DERIVED_DEFINE(
     PrintConfig,
     (MachineEnvelopeConfig, GCodeConfig),
+    ((ConfigOptionBool, nonplanar_enabled))
 
     // Build plate tilt for off-axis gravity support generation (printer-level setting).
     ((ConfigOptionFloat,               build_plate_tilt_x))
@@ -1980,6 +2123,29 @@ PRINT_CONFIG_CLASS_DERIVED_DEFINE(
     ((ConfigOptionEnum<RemapAxis>,  gcode_remap_x))
     ((ConfigOptionEnum<RemapAxis>,  gcode_remap_y))
     ((ConfigOptionEnum<RemapAxis>,  gcode_remap_z))
+    ((ConfigOptionString,                   nonplanar_head))
+    ((ConfigOptionString,                   nonplanar_head_snapshot))
+    ((ConfigOptionBool,                     nonplanar_ignore_duct))
+    ((ConfigOptionFloat,                    nonplanar_collision_tolerance))
+    ((ConfigOptionInt,                      nonplanar_duct_graze_limit))
+    ((ConfigOptionFloat,                    nonplanar_segment_rate))
+    ((ConfigOptionEnum<RotaryLayout>,       nonplanar_kinematics))
+    ((ConfigOptionFloats,                   rotary_axis_limits))
+    ((ConfigOptionBools,                    rotary_axis_continuous))
+    ((ConfigOptionFloats,                   rotary_max_speed))
+    ((ConfigOptionFloats,                   rotary_pivot))
+    ((ConfigOptionFloat,                    rotary_tool_length))
+    ((ConfigOptionFloats,                   rotary_tool_mount))
+    ((ConfigOptionFloat,                    rotary_table_height))
+    ((ConfigOptionBools,                    rotary_linear_moves_table))
+    ((ConfigOptionFloats,                   rotary_axis_home))
+    ((ConfigOptionBools,                    rotary_axis_reversed))
+    ((ConfigOptionBool,                     rotary_firmware_rtcp))
+    ((ConfigOptionBool,                     rotary_inverse_time_feed))
+    ((ConfigOptionFloat,                    nonplanar_max_tilt))
+    ((ConfigOptionEnum<NonplanarCollisionCheck>, nonplanar_collision_check))
+    ((ConfigOptionInt,                            nonplanar_repair_iterations))
+    ((ConfigOptionBool,                           nonplanar_road_cooling))
     ((ConfigOptionFloat,                          belt_support_floor_offset))
     // Width (machine X, across the belt) of the auto-generated belt purge prism.
     ((ConfigOptionFloat,                          belt_purge_tower_width))
@@ -2548,7 +2714,10 @@ private:
 bool is_XL_printer(const DynamicPrintConfig &cfg);
 bool is_XL_printer(const PrintConfig &cfg);
 
-Polygon get_shared_poly(const std::vector<Pointfs>& extruder_polys);
+// The area every extruder can reach: the whole bed when no extruder has an area of its own, and empty
+// when the extruder areas do not overlap.
+Polygon get_shared_poly(const std::vector<Pointfs>& extruder_polys, const Pointfs& bed);
+// The bed to place objects on. With use_share it is the shared area, or the whole bed when there is none.
 Points get_bed_shape(const DynamicPrintConfig &cfg, bool use_share = true);
 Points get_bed_shape(const PrintConfig &cfg, bool use_share = false);
 Points get_bed_shape(const SLAPrinterConfig &cfg);
@@ -2692,13 +2861,22 @@ private:
 // const std::vector<double> &fv_matrix:  origin matrix from json
 // size_t extruder_id: -1 means single-nozzle for old file, 0 means the 1st extruder, 1 means the 2nd extruder
 template<class T>
-static std::vector<T> get_flush_volumes_matrix(const std::vector<T> &fv_matrix, size_t extruder_id = -1, size_t nozzle_nums = 1)
+static std::vector<T> get_flush_volumes_matrix(const std::vector<T> &fv_matrix, size_t extruder_id = -1, size_t nozzle_nums = 1, size_t filament_nums = 0)
 {
-    if (extruder_id != -1 && nozzle_nums != 1) {
-        return std::vector<T>(fv_matrix.begin() + size_t(fv_matrix.size() / nozzle_nums * extruder_id + EPSILON),
-                                   fv_matrix.begin() + size_t(fv_matrix.size() / nozzle_nums * (extruder_id + 1) + EPSILON));
-    }
+    if (extruder_id == size_t(-1) || nozzle_nums <= 1)
+        return fv_matrix;
+    const auto square = [](size_t size) {
+        const size_t side = size_t(std::llround(std::sqrt(double(size))));
+        return side * side == size;
+    };
+    const size_t size = fv_matrix.size();
+    if (filament_nums > 0 && size == filament_nums * filament_nums)
+        return fv_matrix;
+    if (square(size) && (size % nozzle_nums != 0 || !square(size / nozzle_nums)))
     return fv_matrix;
+    const size_t step = size / nozzle_nums;
+    const size_t id   = std::min(extruder_id, nozzle_nums - 1);
+    return std::vector<T>(fv_matrix.begin() + step * id, fv_matrix.begin() + step * (id + 1));
 }
 
 // std::vector<double> &out_matrix:
@@ -2807,4 +2985,3 @@ namespace cereal {
 }
 
 #endif
-

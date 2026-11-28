@@ -1,6 +1,7 @@
 #include "Orient.hpp"
 #include "Geometry.hpp"
 #include <Eigen/Core>
+#include <Eigen/Geometry>
 #include <ios>
 #include <iomanip>
 #include "TriangleMesh.hpp"
@@ -9,10 +10,13 @@
 #include <cmath>
 #include "libslic3r.h"
 #include <cstddef>
+#include <cstdio>
 #include <iostream>
 #include <algorithm>
 #include <cstdlib>
 #include "Model.hpp"
+#include "AABBMesh.hpp"
+#include "BoundingBox.hpp"
 #include "PrintConfig.hpp"
 #include <numeric>
 #include <boost/geometry/index/rtree.hpp>
@@ -132,7 +136,7 @@ public:
         return Vec3f(floor(n1(0) * 1000) / 1000, floor(n1(1) * 1000) / 1000, floor(n1(2) * 1000) / 1000);
     }
 
-    Vec3d process()
+    void collect_orientations()
     {
         orientations = { { 0,0,-1 } }; // original orientation
 
@@ -150,9 +154,17 @@ public:
         if (progressind)
             progressind(30);
 
+    }
+
+    using Ranked = std::vector<std::pair<Vec3f, CostItems>>;
+
+    Ranked rank(bool log)
+    {
         std::unordered_map<Vec3f, CostItems, VecHash> results;
+        if (log) {
         BOOST_LOG_TRIVIAL(info) << CostItems::field_names();
         std::cout << CostItems::field_names() << std::endl;
+        }
         for (int i = 0; i < orientations.size();i++) {
             Vec3f orientation = -orientations[i];
 
@@ -164,22 +176,28 @@ public:
 
             results[orientation] = cost_items;
 
+            if (log) {
             BOOST_LOG_TRIVIAL(info) << std::fixed << std::setprecision(4) << "orientation:" << orientation.transpose() << ", cost:" << std::fixed << std::setprecision(4) << cost_items.field_values();
             std::cout << std::fixed << std::setprecision(4) << "orientation:" << orientation.transpose() << ", cost:" << std::fixed << std::setprecision(4) << cost_items.field_values() << std::endl;
+        }
         }
         if (progressind)
             progressind(60);
 
-        typedef std::pair<Vec3f, CostItems> PAIR;
-        std::vector<PAIR> results_vector(results.begin(), results.end());
-        sort(results_vector.begin(), results_vector.end(), [](const PAIR& p1, const PAIR& p2) {return p1.second.unprintability < p2.second.unprintability; });
+        Ranked results_vector(results.begin(), results.end());
+        sort(results_vector.begin(), results_vector.end(), [](const auto& p1, const auto& p2) {return p1.second.unprintability < p2.second.unprintability; });
 
         if (progressind)
             progressind(80);
 
         //To avoid flipping, we need to verify if there are orientations with same unprintability.
+        return results_vector;
+    }
+
+    static size_t best_index(const Ranked &results_vector, Vec3f &best_orientation)
+    {
         Vec3f n1 = {0, 0, 1};
-        auto best_orientation = results_vector[0].first;
+        best_orientation = results_vector[0].first;
         size_t best_index = 0;
 
         for (int i = 1; i< results_vector.size()-1; i++) {
@@ -197,7 +215,17 @@ public:
         }
 
         // cooling weights are per-orientation, so take them from the orientation actually chosen
-        areas_cooling = results_vector[best_index].second.areas_cooling;
+        return best_index;
+    }
+
+    Vec3d process()
+    {
+        collect_orientations();
+        Ranked results_vector = rank(true);
+        Vec3f best_orientation;
+        const size_t best = best_index(results_vector, best_orientation);
+
+        areas_cooling = results_vector[best].second.areas_cooling;
 
         BOOST_LOG_TRIVIAL(info) << std::fixed << std::setprecision(6) << "best:" << best_orientation.transpose() << ", costs:" << results_vector[0].second.field_values();
         std::cout << std::fixed << std::setprecision(6) << "best:" << best_orientation.transpose() << ", costs:" << results_vector[0].second.field_values() << std::endl;
@@ -205,6 +233,14 @@ public:
         return best_orientation.cast<double>();
     }
 
+    Ranked candidates(size_t &best)
+    {
+        collect_orientations();
+        Ranked ranked = rank(false);
+        Vec3f  best_orientation;
+        best = best_index(ranked, best_orientation);
+        return ranked;
+    }
     void preprocess()
     {
         int count_apperance = 0;
@@ -571,6 +607,39 @@ public:
     }
 };
 
+static void orient_nonplanar(OrientMesh &mesh, const std::function<bool()> &stopfn)
+{
+    if (stopfn && stopfn())
+        return;
+    const Nonplanar::OrientResult res = Nonplanar::auto_orient(mesh.mesh.its, mesh.nonplanar_params);
+    if (stopfn && stopfn())
+        return;
+    mesh.orientation     = res.chosen.up;
+    mesh.rotation_matrix = Nonplanar::rotation_to_z(res.chosen.up);
+    const Eigen::AngleAxisd turn(mesh.rotation_matrix);
+    mesh.axis         = turn.axis();
+    mesh.angle        = turn.angle();
+    mesh.euler_angles = Geometry::extract_euler_angles(mesh.rotation_matrix);
+    BOOST_LOG_TRIVIAL(info) << mesh.name << ": non-planar orientation " << mesh.orientation.transpose() << (res.rotated ? " (turned)" : " (kept)")
+                            << ", cost " << res.chosen.cost << " against " << res.original.cost;
+    const Nonplanar::OrientScore *other = &res.original;
+    if (!res.rotated)
+        for (const Nonplanar::OrientScore &score : res.ranked)
+            if ((score.up - res.original.up).norm() > 1e-6) {
+                other = &score;
+                break;
+            }
+    char buf[256];
+    if (res.rotated)
+        std::snprintf(buf, sizeof(buf), "turned to up (%.2f, %.2f, %.2f): cost %.0f s against %.0f s as loaded, curved top %.0f mm2 against %.0f mm2",
+                      res.chosen.up.x(), res.chosen.up.y(), res.chosen.up.z(), res.chosen.cost, other->cost, res.chosen.curved_top, other->curved_top);
+    else if (other != &res.original)
+        std::snprintf(buf, sizeof(buf), "kept as loaded: cost %.0f s against %.0f s for the best turn, curved top %.0f mm2", res.chosen.cost,
+                      other->cost, res.chosen.curved_top);
+    else
+        std::snprintf(buf, sizeof(buf), "kept as loaded: no other orientation scored, cost %.0f s", res.chosen.cost);
+    mesh.nonplanar_decision = buf;
+}
 void _orient(OrientMeshs& meshs_,
         const OrientParams           &params,
         std::function<void(unsigned, std::string)> progressfn,
@@ -582,7 +651,11 @@ void _orient(OrientMeshs& meshs_,
             auto& mesh_ = meshs_[i];
             progressfn(i, mesh_.name);
             //auto progressfn_i = [&](unsigned cnt) {progressfn(cnt, "Orienting " + mesh_.name); };
-            AutoOrienter orienter(&mesh_, params, /*progressfn_i*/{}, stopfn);
+            if (mesh_.nonplanar) {
+                orient_nonplanar(mesh_, stopfn);
+                continue;
+            }
+            AutoOrienter orienter(&mesh_, params, {}, stopfn);
             mesh_.orientation = orienter.process();
             Geometry::rotation_from_two_vectors(mesh_.orientation, { 0,0,1 }, mesh_.axis, mesh_.angle, &mesh_.rotation_matrix);
             BOOST_LOG_TRIVIAL(info) << std::fixed << std::setprecision(3) << "v,phi: " << mesh_.axis.transpose() << ", " << mesh_.angle;
@@ -594,6 +667,10 @@ void _orient(OrientMeshs& meshs_,
             for (size_t i = range.begin(); i != range.end(); ++i) {
                 auto& mesh_ = meshs_[i];
                 progressfn(i, mesh_.name);
+                if (mesh_.nonplanar) {
+                    orient_nonplanar(mesh_, stopfn);
+                    continue;
+                }
                 AutoOrienter orienter(&mesh_, params, {}, stopfn);
                 mesh_.orientation = orienter.process();
                 Geometry::rotation_from_two_vectors(mesh_.orientation, { 0,0,1 }, mesh_.axis, mesh_.angle, &mesh_.rotation_matrix);
@@ -647,6 +724,74 @@ void orient(ModelInstance* instance)
     instance->rotate(rotation_matrix);
 }
 
+std::vector<CandidateScore> score_candidates(const TriangleMesh &mesh, double overhang_angle)
+{
+    OrientMesh om;
+    om.mesh           = mesh;
+    om.overhang_angle = overhang_angle;
+    AutoOrienter      orienter(&om, OrientParams{}, {}, {});
+    size_t            best;
+    const auto        ranked = orienter.candidates(best);
+
+    const OrientParams          params;
+    const float                 ascent  = float(cos(PI - overhang_angle * PI / 180));
+    const indexed_triangle_set &its     = mesh.its;
+    const auto                  normals = its_face_normals(its);
+    const AABBMesh              aabb(its);
+
+    std::vector<CandidateScore> out(ranked.size());
+    tbb::parallel_for(size_t(0), ranked.size(), [&](size_t c) {
+        const Vec3f    up = ranked[c].first;
+        CandidateScore &s = out[c];
+        s.up             = up.cast<double>();
+        s.original       = (up - Vec3f(0, 0, 1)).norm() < EPSILON;
+        s.best           = c == best;
+        s.unprintability = ranked[c].second.unprintability;
+        s.support_area   = ranked[c].second.overhang;
+        s.bottom_area    = ranked[c].second.bottom;
+
+        Vec3d    axis;
+        double   angle;
+        Matrix3d rotation;
+        Geometry::rotation_from_two_vectors(s.up, {0, 0, 1}, axis, angle, &rotation);
+        BoundingBoxf3 box;
+        for (const stl_vertex &v : its.vertices)
+            box.merge(rotation * v.cast<double>());
+        s.size = box.size();
+
+        const double  bed  = box.min.z();
+        const Vec3d   down = -s.up;
+        for (size_t f = 0; f < its.indices.size(); ++f) {
+            const double dot = normals[f].cast<double>().dot(s.up);
+            if (dot >= ascent)
+                continue;
+            const Vec3d p[3] = {its.vertices[its.indices[f][0]].cast<double>(), its.vertices[its.indices[f][1]].cast<double>(),
+                                its.vertices[its.indices[f][2]].cast<double>()};
+            const double h[3] = {(rotation * p[0]).z() - bed, (rotation * p[1]).z() - bed, (rotation * p[2]).z() - bed};
+            if (std::max({h[0], h[1], h[2]}) < params.FIRST_LAY_H / 2.f - EPSILON)
+                continue;
+            const double area = 0.5 * (p[1] - p[0]).cross(p[2] - p[0]).norm();
+            const int    n    = std::clamp(int(std::ceil(std::sqrt(area))), 1, 8);
+            int          floating = 0;
+            double       height   = 0;
+            for (int i = 0; i < n; ++i)
+                for (int j = 0; i + j < n; ++j)
+                    for (int k = 0; k < (i + j + 1 < n ? 2 : 1); ++k) {
+                        const double a = (i + (k ? 2. : 1.) / 3.) / n, b = (j + (k ? 2. : 1.) / 3.) / n;
+                        const Vec3d  q = p[0] + a * (p[1] - p[0]) + b * (p[2] - p[0]);
+                        if (!aabb.query_ray_hit(q + 1e-3 * down, down).is_hit()) {
+                            ++floating;
+                            height += (rotation * q).z() - bed;
+                        }
+                    }
+            const double share = double(floating) / double(n * n);
+            s.float_area += area * share;
+            if (floating > 0)
+                s.float_volume += area * std::abs(dot) * share * height / floating;
+        }
+    });
+    return out;
+}
 void orient_for_cooling(TriangleMesh& mesh, const FanDirection& fan_dir)
 {
     Vec3f best_direction{ 0, 0, 0 };

@@ -6,7 +6,9 @@
 #include <vector>
 #include "libslic3r/libslic3r.h"
 #include "libslic3r/Point.hpp"
-#include <nlohmann/json_fwd.hpp>
+#include "nlohmann/json.hpp"
+
+struct indexed_triangle_set;
 
 namespace Slic3r {
 
@@ -31,6 +33,7 @@ struct ThumbnailData
 };
 
 //BBS: add plate id into thumbnail render logic
+ThumbnailData render_thumbnail(const indexed_triangle_set &mesh, unsigned width, unsigned height, bool top, const std::string &colour = "#00AE42");
 using ThumbnailsList = std::vector<ThumbnailData>;
 
 struct ThumbnailsParams

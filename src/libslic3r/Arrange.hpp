@@ -93,6 +93,11 @@ struct ArrangePolygon {
     // Zero-based nozzle owning an exclusion obstacle; -1 means shared.
     int       bed_exclusion_extruder_id{ -1 };
     double    brim_width{ 0 };     // brim width
+    double    nonplanar_relief{ 0 };
+    double    nonplanar_start_z{ 0 };
+    double    occupied_top_z{ 0 };
+    coord_t   nonplanar_inflation{ 0 };
+    bool      nonplanar_inflation_capped{ false };
     std::string name;
 
     // If empty, any rotation is allowed (currently unsupported)
@@ -206,6 +211,10 @@ struct ArrangeParams {
 
 void update_arrange_params(ArrangeParams& params, const DynamicPrintConfig* print_cfg, const ArrangePolygons& selected);
 
+// Runs update_arrange_params() and the item updates below in the order they depend on.
+void update_arrange_items(ArrangePolygons& selected, ArrangePolygons& unselected, const DynamicPrintConfig* print_cfg, ArrangeParams& params);
+
+// Call after update_selected_items_axis_align(), since it measures each item as it is turned.
 void update_selected_items_inflation(ArrangePolygons& selected, const DynamicPrintConfig* print_cfg, ArrangeParams& params);
 
 void update_unselected_items_inflation(ArrangePolygons& unselected, const DynamicPrintConfig* print_cfg, const ArrangeParams& params);

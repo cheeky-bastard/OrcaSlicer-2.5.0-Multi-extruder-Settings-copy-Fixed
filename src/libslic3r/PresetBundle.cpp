@@ -32,6 +32,7 @@
 #include <sstream>
 
 #include "PresetBundle.hpp"
+#include "Nonplanar/Enabled.hpp"
 #include "PrinterBedAssets.hpp"
 
 #include "Config.hpp"
@@ -422,81 +423,58 @@ std::string PresetBundle::find_preset_vendor(const std::string &preset_name, Pre
         return "";
     }
 
-    // A preset's old names are kept in its own file, not in the vendor's list, so they are only read
-    // once no vendor lists the name itself.
-    auto renamed_from = [&preset_name](const fs::path &preset_file) {
-        boost::nowide::ifstream ifs(preset_file.string());
-        const std::string       text((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-        if (text.find(ORCA_JSON_KEY_RENAMED_FROM) == std::string::npos)
-            return false;
-        const json preset = json::parse(text, nullptr, false);
-        if (!preset.is_object() || !preset.contains(ORCA_JSON_KEY_RENAMED_FROM) || !preset[ORCA_JSON_KEY_RENAMED_FROM].is_string())
-            return false;
-        std::vector<std::string> names;
-        return unescape_strings_cstyle(preset[ORCA_JSON_KEY_RENAMED_FROM].get<std::string>(), names) &&
-               std::find(names.begin(), names.end(), preset_name) != names.end();
-    };
+    // A vendor is named by its profile or, where the build ships preset caches
+    // instead of the raw profile JSONs, by its cache alone.
+    for (const std::string& vendor_name : vendor_names_in(system_dir)) {
+        const fs::path vendor_json = system_dir / (vendor_name + ".json");
+        if (! fs::exists(vendor_json)) {
+            if (VendorCacheFile::carries_preset((system_dir / (vendor_name + ".opc")).string(), vendor_name, type, preset_name)) {
+                BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << " Found preset " << preset_name
+                                        << " in vendor cache " << vendor_name;
+                return vendor_name;
+            }
+            continue;
+        }
+        const std::string vendor_file = vendor_json.string();
+        BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << " Checking vendor: " << vendor_file;
 
-    for (const bool renamed : {false, true}) {
-        // A vendor is named by its profile or, where the build ships preset caches
-        // instead of the raw profile JSONs, by its cache alone.
-        for (const std::string& vendor_name : vendor_names_in(system_dir)) {
-            const fs::path vendor_json = system_dir / (vendor_name + ".json");
-            if (! fs::exists(vendor_json)) {
-                if (VendorCacheFile::carries_preset((system_dir / (vendor_name + ".opc")).string(), vendor_name, type, preset_name, renamed)) {
-                    BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << " Found preset " << preset_name << (renamed ? " as an old name" : "")
-                                            << " in vendor cache " << vendor_name;
-                    return vendor_name;
-                }
+        try {
+            // Load and parse the vendor JSON file
+            boost::nowide::ifstream ifs(vendor_file);
+            json j;
+            ifs >> j;
+
+            // Check if the preset list key exists
+            if (!j.contains(preset_list_key))
                 continue;
-            }
-            const std::string vendor_file = vendor_json.string();
-            BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << " Checking vendor: " << vendor_file;
 
-            try {
-                // Load and parse the vendor JSON file
-                boost::nowide::ifstream ifs(vendor_file);
-                json j;
-                ifs >> j;
+            auto& preset_list = j[preset_list_key];
+            if (!preset_list.is_array())
+                continue;
 
-                // Check if the preset list key exists
-                if (!j.contains(preset_list_key))
+            // Search for the preset in the list
+            for (auto& preset_entry : preset_list) {
+                if (!preset_entry.is_object())
                     continue;
 
-                auto& preset_list = j[preset_list_key];
-                if (!preset_list.is_array())
+                // Get the preset name
+                std::string p_name;
+                if (preset_entry.contains(BBL_JSON_KEY_NAME) && preset_entry[BBL_JSON_KEY_NAME].is_string())
+                    p_name = preset_entry[BBL_JSON_KEY_NAME].get<std::string>();
+
+                if (p_name != preset_name)
                     continue;
 
-                // Search for the preset in the list
-                for (auto& preset_entry : preset_list) {
-                    if (!preset_entry.is_object())
-                        continue;
-
-                    if (renamed) {
-                        if (!preset_entry.contains(BBL_JSON_KEY_SUB_PATH) || !preset_entry[BBL_JSON_KEY_SUB_PATH].is_string() ||
-                            !renamed_from(system_dir / vendor_name / preset_entry[BBL_JSON_KEY_SUB_PATH].get<std::string>()))
-                            continue;
-                    } else {
-                        // Get the preset name
-                        std::string p_name;
-                        if (preset_entry.contains(BBL_JSON_KEY_NAME) && preset_entry[BBL_JSON_KEY_NAME].is_string())
-                            p_name = preset_entry[BBL_JSON_KEY_NAME].get<std::string>();
-
-                        if (p_name != preset_name)
-                            continue;
-                    }
-
-                    // Found the preset! Get the vendor name and install the entire bundle
-                    BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << " Found preset " << preset_name << (renamed ? " as an old name" : "")
+                // Found the preset! Get the vendor name and install the entire bundle
+                BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << " Found preset " << p_name
                                             << " in vendor bundle " << vendor_name;
-
-                    return vendor_name;
-                }
+                
+                return vendor_name;
             }
-            catch (const std::exception &e) {
-                BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << " Failed to find vendor name for " << preset_name << ": " << e.what();
-                return "";
-            }
+        }
+        catch (const std::exception &e) {
+            BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << " Failed to find vendor name for " << preset_name << ": " << e.what();
+            return "";
         }
     }
 
@@ -576,10 +554,29 @@ PresetBundle::PresetBundle()
     this->project_config.apply_only(FullPrintConfig::defaults(), s_project_options);
 }
 
+bool PresetBundle::resolve_preset_config(DynamicPrintConfig &config, Preset::Type type, const std::string &source_file,
+                                         ForwardCompatibilitySubstitutionRule compatibility_rule, std::string &error,
+                                         bool allow_source_manifest)
+{
+    return resolve_preset_config(config, type, source_file, compatibility_rule, error, allow_source_manifest, nullptr);
+}
+
+bool PresetBundle::resolve_preset_config_type(DynamicPrintConfig &config, Preset::Type &type, const std::string &source_file,
+                                              ForwardCompatibilitySubstitutionRule compatibility_rule, std::string &error,
+                                              bool allow_source_manifest)
+{
+    return resolve_preset_config_type(config, type, source_file, compatibility_rule, error, allow_source_manifest, nullptr);
+}
+
+bool PresetBundle::resolve_system_preset(DynamicPrintConfig &config, Preset::Type type, const std::string &name,
+                                         ForwardCompatibilitySubstitutionRule compatibility_rule, std::string &error)
+{
+    return resolve_system_preset(config, type, name, compatibility_rule, error, nullptr);
+}
 bool PresetBundle::resolve_preset_config(DynamicPrintConfig &config, Preset::Type type,
                                          const std::string &source_file,
                                          ForwardCompatibilitySubstitutionRule compatibility_rule,
-                                         std::string &error, bool allow_source_manifest)
+                                         std::string &error, bool allow_source_manifest, std::string *filament_id)
 {
     if (compatibility_rule == ForwardCompatibilitySubstitutionRule::EnableSystemSilent)
         compatibility_rule = ForwardCompatibilitySubstitutionRule::EnableSilent;
@@ -624,6 +621,8 @@ bool PresetBundle::resolve_preset_config(DynamicPrintConfig &config, Preset::Typ
 
     if (const Preset *resolved = find_loaded(*this)) {
         config = resolved->config;
+            if (filament_id)
+                *filament_id = resolved->filament_id;
         error.clear();
         return true;
     }
@@ -662,6 +661,8 @@ bool PresetBundle::resolve_preset_config(DynamicPrintConfig &config, Preset::Typ
                 return false;
             }
             config = resolved->config;
+            if (filament_id)
+                *filament_id = resolved->filament_id;
             error.clear();
             return true;
         } catch (const std::exception &ex) {
@@ -706,15 +707,13 @@ const PresetBundle *PresetBundle::load_source_vendor(const boost::filesystem::pa
         error = "Vendor bundle contains invalid presets";
         return nullptr;
     }
-    // Lets find_preset() resolve a name a preset was renamed from.
-    bundle->update_system_maps();
     return m_source_vendor_bundles.emplace(std::move(key), std::move(bundle)).first->second.get();
 }
 
 bool PresetBundle::resolve_preset_config_type(DynamicPrintConfig &config, Preset::Type &type,
                                               const std::string &source_file,
                                               ForwardCompatibilitySubstitutionRule compatibility_rule,
-                                              std::string &error, bool allow_source_manifest)
+                                              std::string &error, bool allow_source_manifest, std::string *filament_id)
 {
     std::optional<std::pair<Preset::Type, DynamicPrintConfig>> resolved;
     for (Preset::Type candidate_type : types_list(ptFFF)) {
@@ -740,6 +739,8 @@ bool PresetBundle::resolve_preset_config_type(DynamicPrintConfig &config, Preset
         return false;
     }
 
+    if (filament_id && !resolve_preset_config(config, resolved->first, source_file, compatibility_rule, error, allow_source_manifest, filament_id))
+        return false;
     type   = resolved->first;
     config = std::move(resolved->second);
     error.clear();
@@ -747,7 +748,7 @@ bool PresetBundle::resolve_preset_config_type(DynamicPrintConfig &config, Preset
 }
 
 bool PresetBundle::resolve_system_preset(DynamicPrintConfig &config, Preset::Type type, const std::string &name,
-                                         ForwardCompatibilitySubstitutionRule compatibility_rule, std::string &error)
+                                         ForwardCompatibilitySubstitutionRule compatibility_rule, std::string &error, std::string *filament_id)
 {
     const std::string vendor_id = find_preset_vendor(name, type);
     if (vendor_id.empty()) {
@@ -775,6 +776,8 @@ bool PresetBundle::resolve_system_preset(DynamicPrintConfig &config, Preset::Typ
             return false;
         }
         config = preset->config;
+        if (filament_id)
+            *filament_id = preset->filament_id;
     } catch (const std::exception &ex) {
         error = ex.what();
         return false;
@@ -5515,7 +5518,7 @@ std::vector<std::vector<std::vector<float>>> PresetBundle::get_full_flush_matrix
 
     std::vector<std::vector<std::vector<float>>> matrix;
     for (size_t extruder_id = 0; extruder_id < extruder_nums; ++extruder_id) {
-        std::vector<float>              flush_matrix(cast<float>(get_flush_volumes_matrix(flush_volume_value, extruder_id, extruder_nums)));
+        std::vector<float>              flush_matrix(cast<float>(get_flush_volumes_matrix(flush_volume_value, extruder_id, extruder_nums, filament_nums)));
         std::vector<std::vector<float>> wipe_volumes;
         for (unsigned int i = 0; i < filament_nums; ++i)
             wipe_volumes.push_back(std::vector<float>(flush_matrix.begin() + i * filament_nums, flush_matrix.begin() + (i + 1) * filament_nums));
@@ -5564,6 +5567,14 @@ DynamicPrintConfig PresetBundle::full_fff_config(bool apply_extruder, std::optio
     // Add the default filament preset to have the "filament_preset_id" defined.
 	out.apply(this->filaments.default_preset().config);
 	out.apply(this->printers.get_edited_preset().config);
+    const auto &process = this->prints.get_edited_preset().config;
+    for (const std::string &key : process.keys()) {
+        if (!Nonplanar::is_setting(key))
+            continue;
+        if (key == "nonplanar_head" && process.opt_string(key).empty())
+            continue;
+        out.set_key_value(key, process.option(key)->clone());
+    }
     out.apply(this->project_config);
 
     // BBS
@@ -6479,6 +6490,9 @@ void PresetBundle::load_config_file_config(const std::string &name_or_path, bool
 
 	this->update_compatible(PresetSelectCompatibleType::Never);
     this->update_multi_material_filament_presets();
+    // The call above does not resize the colour and map arrays, which must match filament_presets.
+    if (printer_technology == ptFFF && this->filament_presets.size() > this->project_config.option<ConfigOptionStrings>("filament_colour")->values.size())
+        this->set_num_filaments(this->filament_presets.size());
 
     // A "published" 3MF project overlays the author-selected published keys onto the user's
     // currently-selected (edited) process preset. Keys that cannot be applied are collected for
@@ -8129,6 +8143,9 @@ size_t PresetBundle::install_vendor(const std::string& path, const std::string& 
         VendorInstall install { path, vendor_name, vendor_profile, base_bundle, flags, presets, is_from_lib, &substitutions };
         install_vendor_entries(install, list, list_parsed);
         count += install.count;
+        if (flags.has(LoadConfigBundleAttribute::KeepBases))
+            for (const auto &[name, config] : install.config_maps)
+                base_configs.emplace(std::make_pair(presets->type(), name), config);
         return install;
     };
     install_collection(entries.process_entries, parsed ? &parsed->process_entries : nullptr, &this->prints, false);
@@ -8185,6 +8202,22 @@ PresetBundle::VendorRead PresetBundle::read_vendor(const std::string& dir, const
                 return read;
             }
         } else if (VendorCacheFile::load(read.cache_path, vendor_name, version, read.data)) {
+            if (!read.data.has_model_bed_defaults && has_profile) {
+                try {
+                    PresetBundle metadata;
+                    metadata.load_vendor_configs_from_json(dir, vendor_name, LoadConfigBundleAttribute::LoadVendorOnly,
+                                                           compatibility_rule, nullptr, false);
+                    const auto& models = metadata.vendors.at(vendor_name).models;
+                    for (auto& model : read.data.vendors.at(vendor_name).models)
+                        for (const auto& source : models)
+                            if (source.id == model.id) {
+                                model.default_bed_type = source.default_bed_type;
+                                break;
+                            }
+                } catch (const std::exception& e) {
+                    BOOST_LOG_TRIVIAL(warning) << "Cannot read model bed defaults for " << vendor_name << ": " << e.what();
+                }
+            }
             read.from_cache = true;
             if (filament_only) {
                 read.data.process_entries.clear();
@@ -8386,6 +8419,9 @@ void PresetBundle::parse_vendor_json(VendorRead& read)
                 }
                 else if (boost::iequals(it.key(), BBL_JSON_KEY_HOTEND_MODEL)) {
                     model.hotend_model = it.value();
+                }
+                else if (boost::iequals(it.key(), "default_bed_type")) {
+                    model.default_bed_type = it.value();
                 }
                 else if (boost::iequals(it.key(), BBL_JSON_KEY_DEFAULT_MATERIALS)) {
                     //get machine list

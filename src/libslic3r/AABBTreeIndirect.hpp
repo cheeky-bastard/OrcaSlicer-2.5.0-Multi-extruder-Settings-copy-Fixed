@@ -9,6 +9,7 @@
 #include <Eigen/Core>
 #include <algorithm>
 #include <cstddef>
+#include <cmath>
 #include <cassert>
 #include <limits>
 #include <type_traits>
@@ -279,6 +280,10 @@ namespace detail {
   		const Scalar 							&t1) {
 		// http://people.csail.mit.edu/amy/papers/box-jgt.pdf
 		// "An Efficient and Robust Ray–Box Intersection Algorithm"
+        if (std::isinf(inv_dir.x()) && (origin.x() < box.min().x() || origin.x() > box.max().x()))
+            return false;
+        if (std::isinf(inv_dir.y()) && (origin.y() < box.min().y() || origin.y() > box.max().y()))
+            return false;
 		if (inv_dir.x() < 0)
 			std::swap(box.min().x(), box.max().x());
 		if (inv_dir.y() < 0)

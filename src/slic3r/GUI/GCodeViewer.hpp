@@ -19,10 +19,8 @@
 #include "libslic3r/BoundingBox.hpp"
 #include <cstddef>
 #include "libslic3r/Config.hpp"
-#include "libslic3r/IMEXZones.hpp"
 #include "libvgcode/include/GCodeInputData.hpp"
 #include <iterator>
-#include <optional>
 #include "libvgcode/include/PathVertex.hpp"
 #include <libvgcode/include/Types.hpp>
 
@@ -87,6 +85,7 @@ public:
             float m_z_offset{ 0.0f };
             // z offset of the model
             float m_model_z_offset{ 0.5f };
+            Vec3d m_nozzle_axis{ Vec3d::UnitZ() }; // ORCA nozzle direction, tilted for belt printers
             bool m_visible{ true };
             bool m_is_dark = false;
             // the G-code was exported with high_precision_gcode, so positions are shown with one more decimal
@@ -106,6 +105,8 @@ public:
             void set_world_position(const Vec3f& position) { m_world_position = position; }
             void set_world_offset(const Vec3f& offset) { m_world_offset = offset; }
             void set_z_offset(float z_offset) { m_z_offset = z_offset; }
+            void set_nozzle_axis(const Vec3d& axis) { m_nozzle_axis = axis.normalized(); } // ORCA
+            const Vec3d& get_nozzle_axis() const { return m_nozzle_axis; }
             void set_high_precision_gcode(bool high_precision) { m_high_precision_gcode = high_precision; }
 
 #if ENABLE_ACTUAL_SPEED_DEBUG
@@ -273,29 +274,61 @@ private:
     // Invalidation key for the plan above: every input the plan is derived from, and
     // nothing that changes between frames. A stale plan would put the preview markers
     // somewhere the plate's own zones and ghosts do not agree with, which is exactly the
-    // drift the shared layout call exists to prevent -- so the layout half is the plate's own
-    // key. The preview adds the plate index and bed extents, which a plate gets for free: zone
-    // centers scale with the bed, and one preview serves every plate, while each plate rebuilds
-    // its zones in set_shape(). The layout key also holds imex_carriage_margin, which only sizes
-    // the plate's advisory bands, so a margin change re-resolves the plan needlessly.
+    // drift the shared layout call exists to prevent -- so this deliberately mirrors
+    // PartPlate::build_imex_cache_key(). The two keys are not field-for-field identical, and
+    // the differences are deliberate rather than incidental:
+    //   - bed extents and plate_index are here and not there. Zone centres scale with the
+    //     extents, and one preview serves every plate, so the preview must key what the plate
+    //     gets for free -- it re-bakes on set_shape() and is keyed by being that plate.
+    //   - mode_names / mode_active_tools hold the printer's WHOLE mode table; the plate resolves
+    //     one active mode and keys that roster plus its primary head. Same information reached
+    //     two ways, so a change to the active mode moves both keys.
+    //   - imex_carriage_margin is there and not here: it only sizes the plate's advisory bands,
+    //     which the preview never draws.
+    // imex_tool_layout is in both, which the plate's key gained for the reason this one has it:
+    // the T0-corner flip moves every zone rectangle while nothing else keyed changes.
     struct ImexMarkerKey
     {
-        std::optional<ImexLayoutKey> layout;
-        struct Plate
+        // Scalar half. Built fresh on the stack each frame -- it allocates nothing -- and
+        // compared as a tuple.
+        struct Scalars
         {
-            int    plate_index = -1;
+            int    plate_index      = -1;
+            int    gantry_count     = 0;
+            int    tools_per_gantry = 0;
+            int    tool_layout      = -1;
+            double clearance_x      = 0.0;
+            double clearance_y      = 0.0;
+            bool   firmware_managed = false;
             double bed_min_x = 0.0, bed_min_y = 0.0, bed_max_x = 0.0, bed_max_y = 0.0;
 
-            auto tied() const { return std::tie(plate_index, bed_min_x, bed_min_y, bed_max_x, bed_max_y); }
-            bool operator==(const Plate& rhs) const { return tied() == rhs.tied(); }
+            auto tied() const {
+                return std::tie(plate_index, gantry_count, tools_per_gantry, tool_layout,
+                                clearance_x, clearance_y, firmware_managed,
+                                bed_min_x, bed_min_y, bed_max_x, bed_max_y);
+            }
+            bool operator==(const Scalars& rhs) const { return tied() == rhs.tied(); }
         };
-        Plate plate;
+        Scalars s;
+        // Resolved active mode (the plate's mode beats the process preset), plus the printer
+        // preset's whole mode table. The name alone is not identity: two presets can carry
+        // the same mode name over different tool rosters, and editing a roster in place
+        // moves neither the name nor any scalar above. Compared by value, never copied
+        // unless something actually changed.
+        std::string              mode;
+        std::vector<std::string> mode_names;
+        std::vector<std::string> mode_active_tools;
     };
     ImexMarkerKey  m_imex_marker_key;
     ImexMarkerPlan m_imex_marker_plan;
     static ImexMarkerPlan resolve_imex_marker_plan(const DynamicPrintConfig& printer_cfg,
                                                    const std::string&        mode,
                                                    const BoundingBoxf&       bed_extents);
+
+    GLModel     m_nonplanar_head_model;
+    std::string m_nonplanar_head_name;
+    std::string m_nonplanar_head_key;
+    std::string m_nonplanar_sliced_head_key;
 
     GLModel     m_imex_toolhead_box;    // shared box mesh for all carriage footprint overlays
     float       m_imex_box_mesh_wx{ 0.0f };  // clearance dimensions m_imex_toolhead_box was built for
@@ -520,6 +553,8 @@ private:
     void render_toolpaths();
     // The sequential markers and the IDEX/IQEX toolhead boxes.
     void render_markers(int canvas_width, int canvas_height);
+    void update_nonplanar_head();
+    void render_nonplanar_head();
     void render_shells(int canvas_width, int canvas_height);
     // ORCA: a filament color as the toolpaths show it, opaque unless translucent filaments are shown
     ColorRGBA shown_filament_color(ColorRGBA color) const;

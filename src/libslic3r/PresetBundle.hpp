@@ -303,6 +303,15 @@ public:
     // Load selections (current print, current filaments, current printer) from config.ini
     // This is done just once on application start up.
     //BBS: change it to public
+    bool resolve_preset_config(DynamicPrintConfig &config, Preset::Type type, const std::string &source_file,
+                               ForwardCompatibilitySubstitutionRule compatibility_rule, std::string &error,
+                               bool allow_source_manifest, std::string *filament_id);
+    bool resolve_preset_config_type(DynamicPrintConfig &config, Preset::Type &type, const std::string &source_file,
+                                    ForwardCompatibilitySubstitutionRule compatibility_rule, std::string &error,
+                                    bool allow_source_manifest, std::string *filament_id);
+    bool resolve_system_preset(DynamicPrintConfig &config, Preset::Type type, const std::string &name,
+                               ForwardCompatibilitySubstitutionRule compatibility_rule, std::string &error,
+                               std::string *filament_id);
     void     load_selections(AppConfig &config, const PresetPreferences& preferred_selection = PresetPreferences());
 
     // BBS Load user presets
@@ -540,6 +549,7 @@ public:
 
     // Orca: Bundle metadata and cached preset names
     // std::map<std::string, BundleMetadata>  m_bundles;
+    std::map<std::pair<Preset::Type, std::string>, DynamicPrintConfig> base_configs;
     boost::filesystem::path dir_user_presets_local;
     boost::filesystem::path dir_user_presets_subscribed;
     PresetBundleMetadata bundles;
@@ -615,6 +625,7 @@ public:
         LoadSystem,
         LoadVendorOnly,
         LoadFilamentOnly,
+        KeepBases,
     };
     using LoadConfigBundleAttributes = enum_bitmask<LoadConfigBundleAttribute>;
     // Load the config bundle based on the flags.

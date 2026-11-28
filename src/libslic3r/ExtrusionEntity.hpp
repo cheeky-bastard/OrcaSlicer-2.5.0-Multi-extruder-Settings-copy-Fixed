@@ -7,6 +7,8 @@
 #include "Polyline.hpp"
 
 #include <assert.h>
+#include <atomic>
+#include <cstdint>
 #include <cstdint>
 #include <string>
 #include <cstddef>
@@ -17,6 +19,11 @@
 
 namespace Slic3r {
 
+inline uint64_t next_nonplanar_path_id()
+{
+    static std::atomic<uint64_t> id{1};
+    return id.fetch_add(1, std::memory_order_relaxed);
+}
 class ExPolygon;
 using ExPolygons = std::vector<ExPolygon>;
 class ExtrusionEntityCollection;
@@ -186,6 +193,18 @@ public:
     double smooth_speed = 0;
     bool z_contoured = false;
 
+    float contour_base = 0.f;
+    float distance_to_top = -1.0;
+    bool nonplanar_source = false;
+    bool continuous_top = false;
+    size_t source_layer_id = size_t(-1);
+    int source_surface_id = -1;
+    uint64_t source_path_id = 0;
+    bool wave_overhang = false;
+    bool wave_overhang_floor = false;
+    bool wave_overhang_perimeter = false;
+    bool wave_overhang_floor_perimeter = false;
+    int8_t wave_overhang_floor_distance = 0;
     ExtrusionPath() : mm3_per_mm(-1), width(-1), height(-1), m_role(erNone), m_no_extrusion(false) {}
     ExtrusionPath(ExtrusionRole role) : mm3_per_mm(-1), width(-1), height(-1), m_role(role), m_no_extrusion(false) {}
     ExtrusionPath(ExtrusionRole role, double mm3_per_mm, float width, float height, bool no_extrusion = false) : mm3_per_mm(mm3_per_mm), width(width), height(height), m_role(role), m_no_extrusion(no_extrusion) {}
@@ -199,11 +218,23 @@ public:
         , height(rhs.height)
         , smooth_speed(rhs.smooth_speed)
         , z_contoured(rhs.z_contoured)
+        , contour_base(rhs.contour_base)
+        , distance_to_top(rhs.distance_to_top)
+        , nonplanar_source(rhs.nonplanar_source)
+        , continuous_top(rhs.continuous_top)
+        , source_layer_id(rhs.source_layer_id)
+        , source_surface_id(rhs.source_surface_id)
+        , source_path_id(rhs.source_path_id)
+        , wave_overhang(rhs.wave_overhang)
+        , wave_overhang_floor(rhs.wave_overhang_floor)
+        , wave_overhang_perimeter(rhs.wave_overhang_perimeter)
+        , wave_overhang_floor_perimeter(rhs.wave_overhang_floor_perimeter)
+        , wave_overhang_floor_distance(rhs.wave_overhang_floor_distance)
         , m_can_reverse(rhs.m_can_reverse)
         , m_role(rhs.m_role)
         , m_no_extrusion(rhs.m_no_extrusion)
     {}
-    ExtrusionPath(ExtrusionPath &&rhs)
+    ExtrusionPath(ExtrusionPath &&rhs) noexcept
         : polyline(std::move(rhs.polyline))
         , overhang_degree(rhs.overhang_degree)
         , curve_degree(rhs.curve_degree)
@@ -212,6 +243,18 @@ public:
         , height(rhs.height)
         , smooth_speed(rhs.smooth_speed)
         , z_contoured(rhs.z_contoured)
+        , contour_base(rhs.contour_base)
+        , distance_to_top(rhs.distance_to_top)
+        , nonplanar_source(rhs.nonplanar_source)
+        , continuous_top(rhs.continuous_top)
+        , source_layer_id(rhs.source_layer_id)
+        , source_surface_id(rhs.source_surface_id)
+        , source_path_id(rhs.source_path_id)
+        , wave_overhang(rhs.wave_overhang)
+        , wave_overhang_floor(rhs.wave_overhang_floor)
+        , wave_overhang_perimeter(rhs.wave_overhang_perimeter)
+        , wave_overhang_floor_perimeter(rhs.wave_overhang_floor_perimeter)
+        , wave_overhang_floor_distance(rhs.wave_overhang_floor_distance)
         , m_can_reverse(rhs.m_can_reverse)
         , m_role(rhs.m_role)
         , m_no_extrusion(rhs.m_no_extrusion)
@@ -225,6 +268,18 @@ public:
         , height(rhs.height)
         , smooth_speed(rhs.smooth_speed)
         , z_contoured(rhs.z_contoured)
+        , contour_base(rhs.contour_base)
+        , distance_to_top(rhs.distance_to_top)
+        , nonplanar_source(rhs.nonplanar_source)
+        , continuous_top(rhs.continuous_top)
+        , source_layer_id(rhs.source_layer_id)
+        , source_surface_id(rhs.source_surface_id)
+        , source_path_id(rhs.source_path_id)
+        , wave_overhang(rhs.wave_overhang)
+        , wave_overhang_floor(rhs.wave_overhang_floor)
+        , wave_overhang_perimeter(rhs.wave_overhang_perimeter)
+        , wave_overhang_floor_perimeter(rhs.wave_overhang_floor_perimeter)
+        , wave_overhang_floor_distance(rhs.wave_overhang_floor_distance)
         , m_can_reverse(rhs.m_can_reverse)
         , m_role(rhs.m_role)
         , m_no_extrusion(rhs.m_no_extrusion)
@@ -238,6 +293,18 @@ public:
         , height(rhs.height)
         , smooth_speed(rhs.smooth_speed)
         , z_contoured(rhs.z_contoured)
+        , contour_base(rhs.contour_base)
+        , distance_to_top(rhs.distance_to_top)
+        , nonplanar_source(rhs.nonplanar_source)
+        , continuous_top(rhs.continuous_top)
+        , source_layer_id(rhs.source_layer_id)
+        , source_surface_id(rhs.source_surface_id)
+        , source_path_id(rhs.source_path_id)
+        , wave_overhang(rhs.wave_overhang)
+        , wave_overhang_floor(rhs.wave_overhang_floor)
+        , wave_overhang_perimeter(rhs.wave_overhang_perimeter)
+        , wave_overhang_floor_perimeter(rhs.wave_overhang_floor_perimeter)
+        , wave_overhang_floor_distance(rhs.wave_overhang_floor_distance)
         , m_can_reverse(rhs.m_can_reverse)
         , m_role(rhs.m_role)
         , m_no_extrusion(rhs.m_no_extrusion)
@@ -252,12 +319,24 @@ public:
         this->height = rhs.height;
         this->smooth_speed = rhs.smooth_speed;
         this->z_contoured = rhs.z_contoured;
+        this->contour_base = rhs.contour_base;
+        this->distance_to_top = rhs.distance_to_top;
+        this->nonplanar_source = rhs.nonplanar_source;
+        this->continuous_top = rhs.continuous_top;
+        this->source_layer_id = rhs.source_layer_id;
+        this->source_surface_id = rhs.source_surface_id;
+        this->source_path_id = rhs.source_path_id;
         this->overhang_degree = rhs.overhang_degree;
         this->curve_degree = rhs.curve_degree;
+        this->wave_overhang = rhs.wave_overhang;
+        this->wave_overhang_floor = rhs.wave_overhang_floor;
+        this->wave_overhang_perimeter = rhs.wave_overhang_perimeter;
+        this->wave_overhang_floor_perimeter = rhs.wave_overhang_floor_perimeter;
+        this->wave_overhang_floor_distance = rhs.wave_overhang_floor_distance;
         this->polyline = rhs.polyline;
         return *this;
     }
-    ExtrusionPath& operator=(ExtrusionPath&& rhs) {
+    ExtrusionPath& operator=(ExtrusionPath&& rhs) noexcept {
         m_can_reverse = rhs.m_can_reverse;
         m_role = rhs.m_role;
         m_no_extrusion = rhs.m_no_extrusion;
@@ -266,8 +345,20 @@ public:
         this->height = rhs.height;
         this->smooth_speed = rhs.smooth_speed;
         this->z_contoured = rhs.z_contoured;
+        this->contour_base = rhs.contour_base;
+        this->distance_to_top = rhs.distance_to_top;
+        this->nonplanar_source = rhs.nonplanar_source;
+        this->continuous_top = rhs.continuous_top;
+        this->source_layer_id = rhs.source_layer_id;
+        this->source_surface_id = rhs.source_surface_id;
+        this->source_path_id = rhs.source_path_id;
         this->overhang_degree = rhs.overhang_degree;
         this->curve_degree = rhs.curve_degree;
+        this->wave_overhang = rhs.wave_overhang;
+        this->wave_overhang_floor = rhs.wave_overhang_floor;
+        this->wave_overhang_perimeter = rhs.wave_overhang_perimeter;
+        this->wave_overhang_floor_perimeter = rhs.wave_overhang_floor_perimeter;
+        this->wave_overhang_floor_distance = rhs.wave_overhang_floor_distance;
         this->polyline = std::move(rhs.polyline);
         return *this;
     }
@@ -382,6 +473,26 @@ public:
     bool is_flat() const { return is_approx(slope_begin.z_ratio, slope_end.z_ratio); }
 };
 
+class ExtrusionPathConformal : public ExtrusionPath
+{
+public:
+    std::vector<float> bead_height;
+    std::vector<Vec3f> tool_axis;
+    std::vector<float> bead_width;
+    uint32_t           native_road_id = UINT32_MAX;
+    int                patch_id = -1;
+    int                shell    = -1;
+    bool               preserve_points = false;
+    Polyline3          entry_travel;
+    std::vector<Vec3f> entry_tool_axis;
+
+    ExtrusionPathConformal(Polyline3 &&polyline, const ExtrusionPath &rhs,
+                           std::vector<float> &&bead_height, std::vector<Vec3f> &&tool_axis = {});
+    ExtrusionEntity *clone() const override { return new ExtrusionPathConformal(*this); }
+    ExtrusionEntity *clone_move() override { return new ExtrusionPathConformal(std::move(*this)); }
+    void reverse() override;
+    void simplify(double tolerance) override;
+};
 class ExtrusionPathOriented : public ExtrusionPath
 {
 public:
@@ -473,6 +584,7 @@ public:
     // infill is down. See defer_unsupported_loops() in PerimeterGenerator.cpp.
     bool print_after_infill = false;
 
+    ExtrusionPaths raised;
     ExtrusionLoop(ExtrusionLoopRole role = elrDefault) : m_loop_role(role) {}
     ExtrusionLoop(const ExtrusionPaths &paths, ExtrusionLoopRole role = elrDefault) : paths(paths), m_loop_role(role) {}
     ExtrusionLoop(ExtrusionPaths &&paths, ExtrusionLoopRole role = elrDefault) : paths(std::move(paths)), m_loop_role(role) {}

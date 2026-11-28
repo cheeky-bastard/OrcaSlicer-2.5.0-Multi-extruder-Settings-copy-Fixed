@@ -1,47 +1,15 @@
-# Security Policy
+# Security policy
 
-At OrcaSlicer, we are committed to maintaining the security of our ecosystem. Our policy is to ensure that we do not introduce vulnerabilities and that any security issues are addressed promptly and responsibly. We appreciate your help in improving the security of OrcaSlicer and thank you for your responsible disclosure.
-Reporting Security Bugs
+Report sensitive vulnerabilities through [GitHub private vulnerability reporting](https://github.com/cheeky-bastard/OrcaSlicer-Nonplanar/security/advisories/new) when available. Do not post access tokens, printer access codes, credentials or private project files in public issues. The maintainer should enable private vulnerability reporting in the repository settings.
 
-## To report a security bug, please follow these guidelines:
+Ordinary slicing/UI bugs belong in this fork's issue tracker. If a security issue also affects an upstream project, coordinate disclosure with the respective maintainers.
 
-  * Email Security Bugs:
-        Send an email to the lead maintainer at softfeverever@gmail.com.
-        Include the word "SECURITY" in the subject line of your email.
+## Automated checks
 
-  * Response Times:
-        The lead maintainer will acknowledge receipt of your email within one week (7 days).
-        A detailed response will follow within 48 hours, outlining the next steps for handling your report.
-        After the initial reply, the security team will keep you informed about the progress toward a fix and any announcements.
+The build workflow runs Gitleaks against committed history, checks source-publication boundaries, validates workflow syntax with actionlint and audits workflows with zizmor. Actions are pinned to full commit hashes, audit binaries are SHA-256 verified, checkout credentials are not persisted, and only the tagged-release job receives contents-write permission. Dependencies are rebuilt from source without shared dependency caches in this initial workflow.
 
-  * Information and Collaboration:
-        We may request additional information or guidance as we work on addressing the issue.
+Gitleaks exceptions are limited to verified upstream source symbols and the exact public TLS test-key fixture prefix. An expired signed publisher URL in an upstream comment is replaced with its canonical article link. Test credentials must never be used in production.
 
-  * Handling the Report:
-        OrcaSlicer will confirm the problem and determine the affected versions.
-        We will audit the code to find any similar issues and prepare fixes for all releases still under maintenance.
-        Fixes will be released as quickly as possible.
+Only reviewed source belongs in Git. Runtime profiles, logs, local build products, access codes, private network details and personal test projects must remain outside it. The checked-in guard and .gitignore enforce common boundaries; they supplement human review and secret scanning.
 
-  * Third-Party Modules:
-        Report security issues in third-party modules to the respective maintainer of those modules.
-
-## Security Disclosure Guidelines
-
-When disclosing a vulnerability, please follow these steps to ensure your report is clear and actionable:
-
-  * Provide Detailed Information:
-        Scope: Clearly define the scope of the vulnerability.
-        Potential Impact: Let us know who could be affected by this exploit.
-        Reproduction Steps: Document detailed steps to reproduce the vulnerability.
-
-    Reference OWASP Guidelines:
-        Follow the <a href="https://cheatsheetseries.owasp.org/cheatsheets/Vulnerability_Disclosure_Cheat_Sheet.html">OWASP Vulnerability Disclosure Cheat Sheet</a> for best practices in vulnerability disclosure.
-
-## Security Recommendations
-
-To enhance security when using OrcaSlicer, we recommend following these steps:
-
-  * SEE SOMETHING: If you notice anything suspicious or have concerns, please report it.
-  * SAY SOMETHING: If you have any doubts or need assistance, do not hesitate to contact us.
-
-### Thank you for your commitment to the security of OrcaSlicer. Your efforts help us maintain a safe and reliable ecosystem.
+These checks are not a full vulnerability audit, dependency certification or guarantee of printer safety. Signing and notarization require maintainer-owned credentials; none are included in this repository.

@@ -20,6 +20,14 @@ add_executable(${_TEST_NAME}_tests
 	test_gcodewriter.cpp
 	test_imex_mode_gcode.cpp
 	test_imex_slice_offset.cpp
+	test_nonplanar_emit.cpp
+	test_nonplanar_disabled.cpp
+	test_nonplanar_shells.cpp
+	test_nonplanar_bottom.cpp
+	test_nonplanar_ironing.cpp
+	test_nonplanar_zaa.cpp
+	test_nonplanar_defaults.cpp
+	test_nonplanar_clearance.cpp
 	test_model.cpp
 	test_multifilament.cpp
 	test_multimaterial_segmentation.cpp

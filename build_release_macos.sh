@@ -372,6 +372,12 @@ function build_slicer() {
             resources_path=$(readlink ./OrcaSlicer.app/Contents/Resources)
             rm ./OrcaSlicer.app/Contents/Resources
             cp -R "$resources_path" ./OrcaSlicer.app/Contents/Resources
+            # Keep fork and imported-component notices with the installed app.
+            notice_dir="./OrcaSlicer.app/Contents/Resources/licenses"
+            mkdir -p "$notice_dir/nonplanar/atom"
+            cp "$PROJECT_DIR/LICENSE.txt" "$PROJECT_DIR/CREDITS.md" "$PROJECT_DIR/NOTICE.md" "$notice_dir/"
+            cp "$PROJECT_DIR/src/libslic3r/Nonplanar/LICENSE-Atomizer.txt" "$notice_dir/nonplanar/"
+            cp "$PROJECT_DIR/src/libslic3r/Nonplanar/Atom/LICENSE.txt" "$notice_dir/nonplanar/atom/"
             relocate_python_runtime ./OrcaSlicer.app
             # delete .DS_Store file
             find ./OrcaSlicer.app/ -name '.DS_Store' -delete

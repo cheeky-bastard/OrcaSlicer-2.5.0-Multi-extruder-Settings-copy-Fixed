@@ -1,0 +1,8 @@
+orcaslicer
+non-planar-slicing
+pancakeslicer
+3d-printing
+toolchanger
+snapmaker-u1
+flashforge-creator-5
+agpl-3-0

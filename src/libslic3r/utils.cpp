@@ -1,4 +1,5 @@
 #include "Utils.hpp"
+#include "HeapTrim.hpp"
 #include "Exception.hpp"
 #include "I18N.hpp"
 
@@ -30,6 +31,7 @@
 #include <cstring>
 #include <cassert>
 #include <boost/locale/conversion.hpp>
+#include <boost/uuid/detail/md5.hpp>
 #include <iterator>
 #include <functional>
 #include <exception>
@@ -38,11 +40,11 @@
 #include <cstdarg>
 #include <iostream>
 #include <map>
-#include <openssl/md5.h>
 #include <set>
 #include <stdio.h>
 #include <cstdlib>
 #ifndef _WIN32
+#include <fcntl.h>
 #include <pwd.h>
 #include <unistd.h>
 #endif
@@ -71,6 +73,9 @@
 
 #ifdef __APPLE__
 #include "MacUtils.hpp"
+#include <malloc/malloc.h>
+#else
+#include <malloc.h>
 #endif
 
 #ifdef WIN32
@@ -111,6 +116,7 @@
 #include <boost/log/sources/record_ostream.hpp>
 #include <boost/log/support/date_time.hpp>
 
+#include <tbb/scalable_allocator.h>
 #include <boost/core/null_deleter.hpp>
 #include <boost/locale.hpp>
 #include <boost/make_shared.hpp>
@@ -397,6 +403,33 @@ std::string xdg_config_dir(const std::string &app_name)
         base = std::string(home != nullptr ? home : "") + "/.config";
     }
     return base + "/" + app_name;
+}
+
+bool is_running_in_flatpak()
+{
+    // Only the sandbox has this file, while a host process started from a Flatpak can inherit FLATPAK_ID.
+    return ::access("/.flatpak-info", F_OK) == 0;
+}
+
+bool wayland_socket_available()
+{
+    if (const char *socket_fd = ::getenv("WAYLAND_SOCKET")) {
+        char *end = nullptr;
+        errno = 0;
+        const long fd = std::strtol(socket_fd, &end, 10);
+        return errno == 0 && end != socket_fd && *end == '\0' && ::fcntl(static_cast<int>(fd), F_GETFD) != -1;
+    }
+    const char *name = ::getenv("WAYLAND_DISPLAY");
+    if (name == nullptr)
+        name = "wayland-0";
+    // libwayland uses an empty WAYLAND_DISPLAY as given, and connecting to it fails.
+    if (*name == '\0')
+        return false;
+    if (name[0] == '/')
+        return ::access(name, F_OK) == 0;
+    const char *runtime_dir = ::getenv("XDG_RUNTIME_DIR");
+    return runtime_dir != nullptr && runtime_dir[0] == '/' &&
+           ::access((std::string(runtime_dir) + "/" + name).c_str(), F_OK) == 0;
 }
 #endif
 
@@ -1791,6 +1824,17 @@ std::string format_diameter_to_str(double diameter, int precision)
 }
 
 // Returns platform-specific string to be used as log output.
+void trim_free_memory()
+{
+    scalable_allocation_command(TBBMALLOC_CLEAN_ALL_BUFFERS, nullptr);
+#if defined(__GLIBC__)
+    malloc_trim(0);
+#elif defined(__APPLE__)
+    malloc_zone_pressure_relief(nullptr, 0);
+#elif defined(_WIN32)
+    _heapmin();
+#endif
+}
 std::string log_memory_info(bool ignore_loglevel)
 {
     std::string out;
@@ -1861,6 +1905,21 @@ std::string log_memory_info(bool ignore_loglevel)
 
 // Returns the size of physical memory (RAM) in bytes.
 // http://nadeausoftware.com/articles/2012/09/c_c_tip_how_get_physical_memory_size_system
+double process_cpu_seconds()
+{
+#ifdef _WIN32
+    FILETIME creation, exit, kernel, user;
+    if (!GetProcessTimes(GetCurrentProcess(), &creation, &exit, &kernel, &user))
+        return -1.;
+    auto seconds = [](const FILETIME &t) { return double((uint64_t(t.dwHighDateTime) << 32) | t.dwLowDateTime) * 1e-7; };
+    return seconds(kernel) + seconds(user);
+#else
+    rusage usage;
+    if (getrusage(RUSAGE_SELF, &usage) != 0)
+        return -1.;
+    return double(usage.ru_utime.tv_sec + usage.ru_stime.tv_sec) + 1e-6 * double(usage.ru_utime.tv_usec + usage.ru_stime.tv_usec);
+#endif
+}
 size_t total_physical_memory()
 {
 #if defined(_WIN32) && (defined(__CYGWIN__) || defined(__CYGWIN32__))
@@ -1946,21 +2005,21 @@ bool makedir(const std::string path) {
 
 bool bbl_calc_md5(std::string &filename, std::string &md5_out)
 {
-    unsigned char digest[16];
-    MD5_CTX       ctx;
-    MD5_Init(&ctx);
-    boost::nowide::ifstream ifs(filename, std::ios::binary);
-    std::string                 buf(64 * 1024, 0);
-    const std::size_t &         size      = boost::filesystem::file_size(filename);
-    std::size_t                 left_size = size;
+    boost::uuids::detail::md5 md5;
+    boost::nowide::ifstream   ifs(filename, std::ios::binary);
+    std::string               buf(64 * 1024, 0);
+    boost::filesystem::file_size(filename);
     while (ifs) {
         ifs.read(buf.data(), buf.size());
-        int read_bytes = ifs.gcount();
-        MD5_Update(&ctx, (unsigned char *) buf.data(), read_bytes);
+        md5.process_bytes(buf.data(), size_t(ifs.gcount()));
     }
-    MD5_Final(digest, &ctx);
+    boost::uuids::detail::md5::digest_type digest;
+    md5.get_digest(digest);
+    static_assert(sizeof(digest) == 16, "an MD5 digest is 16 bytes");
+    constexpr int elements = int(sizeof(digest) / sizeof(digest[0]));
+    constexpr int width    = 32 / elements;
     char md5_str[33];
-    for (int j = 0; j < 16; j++) { sprintf(&md5_str[j * 2], "%02X", (unsigned int) digest[j]); }
+    for (int j = 0; j < elements; j++) { sprintf(&md5_str[j * width], "%0*X", width, (unsigned int) digest[j]); }
     md5_out = std::string(md5_str);
     return true;
 }

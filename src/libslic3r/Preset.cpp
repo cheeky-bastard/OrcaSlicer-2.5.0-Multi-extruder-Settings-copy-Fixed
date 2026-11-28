@@ -447,6 +447,7 @@ VendorProfile VendorProfile::from_ini(const ptree &tree, const boost::filesystem
             model.id = section.first.substr(printer_model_key.size());
             model.name = section.second.get<std::string>("name", model.id);
 
+            model.default_bed_type = section.second.get<std::string>("default_bed_type", "");
             const char *technology_fallback = boost::algorithm::starts_with(model.id, "SL") ? "SLA" : "FFF";
 
             auto technology_field = section.second.get<std::string>("technology", technology_fallback);
@@ -1139,9 +1140,22 @@ bool Preset::has_lidar(PresetBundle *preset_bundle)
 
 BedType Preset::get_default_bed_type(PresetBundle* preset_bundle)
 {
-    if (config.has("default_bed_type") && !config.opt_string("default_bed_type").empty()) {
+    std::string str_bed_type = config.has("default_bed_type") ? config.opt_string("default_bed_type") : std::string();
+    if (str_bed_type.empty()) {
+        const VendorProfile* model_vendor = vendor;
+        if (model_vendor == nullptr && preset_bundle != nullptr)
+            model_vendor = preset_bundle->printers.get_preset_with_vendor_profile(*this).vendor;
+        const auto* printer_model = config.opt<ConfigOptionString>("printer_model");
+        if (model_vendor != nullptr && printer_model != nullptr) {
+            for (const auto& model : model_vendor->models)
+                if (model.id == printer_model->value) {
+                    str_bed_type = model.default_bed_type;
+                    break;
+                }
+        }
+    }
+    if (!str_bed_type.empty()) {
         try {
-            std::string str_bed_type = config.opt_string("default_bed_type");
             BedType bed_type;
             if (ConfigOptionEnum<BedType>::from_string(str_bed_type, bed_type) &&
                 bed_type > btDefault && bed_type < btCount) {
@@ -1201,6 +1215,24 @@ static std::vector<std::string> s_Preset_print_options{
     "bottom_shell_thickness",
     "bottom_color_penetration_layers",
     "extra_perimeters_on_overhangs",
+    "wave_overhangs", "wave_overhangs_instead_of_bridges", "wave_overhang_outer_perimeters",
+    "wave_overhang_perimeter_overlap", "wave_overhang_minimum_width", "wave_overhang_pattern",
+    "support_remaining_areas_after_wave_overhangs",
+    "wave_overhang_line_spacing", "wave_overhang_flow_mm3_per_mm",
+    "wave_overhang_print_speed", "wave_overhang_perimeter_speed", 
+    
+    
+    "wave_overhang_floor_layers",
+    "wave_overhang_floor_use_hilbert", "wave_overhang_floor_hilbert_layers",
+    "wave_overhang_floor_hilbert_density",
+    "wave_overhang_floor_print_speed", "wave_overhang_floor_perimeter_speed", 
+    "wave_overhang_floor_speed_ramp",
+    "wave_overhang_min_angle",
+    "wave_overhang_spacing_mode", "wave_overhang_seam_mode",
+    "wave_overhang_min_length",
+    "wave_overhang_max_iterations", "wave_overhang_min_new_area", 
+    "wave_overhang_corner_taper_enable", "wave_overhang_line_spacing_corner",
+    "wave_overhang_corner_taper_distance", "wave_overhang_corner_angle_threshold",
     "ensure_vertical_shell_thickness",
     "reduce_crossing_wall",
     "detect_thin_wall",
@@ -1240,7 +1272,7 @@ static std::vector<std::string> s_Preset_print_options{
     "top_layer_direction",
     "bottom_layer_direction",
     "counterbore_hole_bridging",
-    "infill_shift_step",
+    "infill_shift_step", "z_rivets", "z_rivet_span",
     "sparse_infill_rotate_template",
     "solid_infill_rotate_template",
     "symmetric_infill_y_axis",
@@ -1275,12 +1307,13 @@ static std::vector<std::string> s_Preset_print_options{
     "inner_wall_speed", "outer_wall_speed", "sparse_infill_speed", "internal_solid_infill_speed",
     "top_surface_speed", "support_speed", "support_object_xy_distance", "support_object_first_layer_gap", "support_interface_speed",
     "bridge_speed", "internal_bridge_speed", "gap_infill_speed", "travel_speed", "travel_speed_z", "initial_layer_speed",
-    "outer_wall_acceleration", "initial_layer_acceleration", "top_surface_acceleration", "default_acceleration", "skirt_type", "skirt_loops", "skirt_speed","min_skirt_length", "skirt_distance", "skirt_start_angle", "skirt_height","single_loop_draft_shield", "draft_shield",
+    "outer_wall_acceleration", "initial_layer_acceleration", "top_surface_acceleration", "nonplanar_fallback_top_acceleration", "nonplanar_raised_top_acceleration", "default_acceleration", "skirt_type", "skirt_loops", "skirt_speed","min_skirt_length", "skirt_distance", "skirt_start_angle", "skirt_height","single_loop_draft_shield", "draft_shield",
     "brim_width", "leading_brim_length", "extra_brim_width", "brim_object_gap", "brim_flow_ratio", "brim_use_efc_outline", "combine_brims", "brim_type", "brim_ears_max_angle", "brim_ears_detection_length", "brim_ears_outer_only", "enable_support", "support_type", "support_threshold_angle", "support_threshold_overlap","enforce_support_layers",
     "raft_layers", "raft_first_layer_density", "raft_first_layer_expansion", "raft_contact_distance", "raft_expansion",
     "support_base_pattern", "support_base_pattern_spacing", "support_expansion", "support_style",
     // BBS
     "share_process_settings",
+"native_support_base_pad", "native_support_base_pad_min_ratio",
     "print_extruder_id",
     "print_extruder_variant",
     "independent_support_layer_height",
@@ -1372,6 +1405,8 @@ static std::vector<std::string> s_Preset_print_options{
     "gcode_add_line_number",
     "enable_arc_fitting",
     "precise_z_height",
+    "adaptive_layer_height_error",
+    "overhang_layer_contact",
     "infill_combination",
     "infill_combination_max_layer_height", /*"adaptive_layer_height",*/
     "support_bottom_interface_spacing",
@@ -1519,6 +1554,22 @@ static std::vector<std::string> s_Preset_print_options{
     "zaa_minimize_perimeter_height",
     "zaa_dont_alternate_fill_direction",
     "zaa_min_z",
+    "zaa_mid_layer_slice", "top_texture", "top_texture_depth", "top_texture_pitch",
+    "nonplanar_top_shells", "nonplanar_bottom_shells", "nonplanar_shell_layer_height", "nonplanar_max_slope",
+    "nonplanar_max_surface_error", "nonplanar_min_patch_area", "nonplanar_top_pattern", "nonplanar_top_order", "nonplanar_top_direction", "nonplanar_surface_spacing", "nonplanar_spiral_top", "nonplanar_infill_depth", "nonplanar_strength_roads", "nonplanar_flow_mod", "nonplanar_adaptive_bands", "nonplanar_ironing", "nonplanar_top_finish_flow", "nonplanar_tilt_flow", "nonplanar_top_speed_factor", "nonplanar_top_fan_boost",
+    "nonplanar_fallback", "nonplanar_full_conformal_max_thickness", "nonplanar_surface_resolution", "nonplanar_max_patch_height", "nonplanar_collision_check", "nonplanar_repair_iterations", "nonplanar_road_cooling", "nonplanar_steep_skin", "nonplanar_oneshot_routes", "nonplanar_oneshot_fan_step", "nonplanar_sublayer_walls", "nonplanar_auto_support", "nonplanar_support_interface",
+    "nonplanar_atom_toolpath", "nonplanar_field_file",
+    "nonplanar_overhangs", "nonplanar_bridges",
+    "nonplanar_continuous_top", "nonplanar_curved_max_angle", "nonplanar_ignore_duct", "nonplanar_collision_tolerance", "nonplanar_duct_graze_limit", "nonplanar_curved_top_layers", "nonplanar_curved_min_area", "nonplanar_curved_shell_speed", "nonplanar_curved_shell_flow", "nonplanar_morph_layers",
+    "nonplanar_conformal_rounding", "nonplanar_conformal_fallback_angle", "nonplanar_conformal_ramp_layers",
+    "nonplanar_wave", "nonplanar_wave_amplitude", "nonplanar_wave_wavelength",
+    "nonplanar_wave_pattern", "nonplanar_wave_direction",
+    "nonplanar_enabled", "nonplanar_head", "nonplanar_segment_rate", "nonplanar_kinematics",
+    "rotary_axis_limits", "rotary_axis_continuous", "rotary_max_speed", "rotary_pivot",
+    "rotary_tool_length", "rotary_firmware_rtcp", "rotary_inverse_time_feed", "nonplanar_max_tilt",
+    "rotary_axis_reversed", "rotary_axis_home", "rotary_linear_moves_table", "rotary_table_height", "rotary_tool_mount",
+    "nonplanar_mode", "nonplanar_region_source", "nonplanar_deform", "multiplanar_max_planes", "multiplanar_overhang_threshold",
+    "nonplanar_slant_angle", "nonplanar_slant_direction", "nonplanar_slant_start_height", "nonplanar_slant_morph_layers",
     "ironing_expansion",
 };
 
@@ -1608,6 +1659,8 @@ static std::vector<std::string> s_Preset_printer_options {
     "belt_slice_rotation", "belt_slice_rotation_angle",
     "gcode_remap_x", "gcode_remap_y", "gcode_remap_z",
     "belt_frame_tilt_decouple", "belt_frame_tilt_angle",
+    "nonplanar_head", "nonplanar_head_snapshot", "nonplanar_segment_rate", "nonplanar_kinematics", "rotary_axis_limits", "rotary_axis_continuous", "rotary_max_speed",
+    "rotary_pivot", "rotary_tool_length", "rotary_firmware_rtcp", "rotary_inverse_time_feed", "nonplanar_max_tilt", "rotary_axis_reversed", "rotary_axis_home", "rotary_linear_moves_table", "rotary_table_height", "rotary_tool_mount",
     "belt_support_floor_offset",
     "enable_belt_purge_tower",
     "bed_exclude_volumes", "bed_exclude_volume_mode", "extruder_bed_exclude_volumes",
@@ -3991,13 +4044,13 @@ size_t PresetCollection::first_visible_idx_by_type(const std::string& filament_t
             return idx;
     }
 
-    // 3. Any visible preset
-    return first_visible_idx();
+    return size_t(-1);
 }
 
 std::string PresetCollection::filament_id_by_type(const std::string& filament_type) const
 {
-    return preset(first_visible_idx_by_type(filament_type)).filament_id;
+    const size_t idx = first_visible_idx_by_type(filament_type);
+    return idx == size_t(-1) ? std::string() : preset(idx).filament_id;
 }
 
 std::vector<std::string> PresetCollection::diameters_of_selected_printer()
@@ -5265,4 +5318,3 @@ namespace PresetUtils {
 } // namespace PresetUtils
 
 } // namespace Slic3r
-

@@ -423,6 +423,8 @@ std::string VersionInfo::convert_short_version(std::string full_version)
 #ifdef _WIN32
 bool is_associate_files(std::wstring extend)
 {
+    if (std::string(SLIC3R_APP_KEY) == "OrcaSlicerNonplanar")
+        return false;
     wchar_t app_path[MAX_PATH];
     ::GetModuleFileNameW(nullptr, app_path, sizeof(app_path));
 
@@ -593,7 +595,7 @@ private:
 #ifdef __linux__
 static void migrate_flatpak_legacy_datadir(const boost::filesystem::path &data_dir_path)
 {
-    if(!boost::filesystem::exists("/.flatpak-info"))
+    if (!is_running_in_flatpak())
         return; // Not running as a Flatpak, nothing to migrate.
     
     namespace fs = boost::filesystem;
@@ -4501,8 +4503,10 @@ void GUI_App::select_machine(const std::string& agent_id)
         }
     }
 
-    // If machine doesn't exist, create it first
-    if (!existing) {
+    // If machine doesn't exist, create it first. The Orca agent never connects, so an entry saved
+    // under it holds no binding; re-insert it for the active agent, whose machine list can't see
+    // it otherwise. Entries bound by any other agent stay with that agent.
+    if (!existing || (existing->printer_agent_id == ORCA_PRINTER_AGENT_ID && agent_id != ORCA_PRINTER_AGENT_ID)) {
         BBLocalMachine machine;
         machine.dev_id = dev_id;
         // We use dev_id as dev_ip to store the address (host:port)
@@ -4517,7 +4521,7 @@ void GUI_App::select_machine(const std::string& agent_id)
             BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << ": failed to create machine dev_id=" << dev_id;
             return;
         }
-        BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << ": created new machine dev_id=" << dev_id;
+        BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << ": created or adopted machine dev_id=" << dev_id;
     } else if (agent_id == MOONRAKER_PRINTER_AGENT_ID && existing->printer_agent_id == agent_id &&
                (!existing->has_access_right() || existing->get_access_code() != access_code)) {
         existing->set_access_code(access_code);
@@ -8581,7 +8585,7 @@ bool GUI_App::load_language(wxString language, bool initial)
                     // There seems to be a support for that on Windows and OSX, while on Linuxes the code just returns wxLocale::GetSystemLanguage().
                     // The last parameter gets added to the list of detected dictionaries. This is a workaround
                     // for not having the English dictionary. Let's hope wxWidgets of various versions process this call the same way.
-                    wxString best_language = wxTranslations::Get()->GetBestTranslation(SLIC3R_APP_KEY, wxLANGUAGE_ENGLISH);
+                    wxString best_language = wxTranslations::Get()->GetBestTranslation("OrcaSlicer", wxLANGUAGE_ENGLISH);
                     if (!best_language.IsEmpty()) {
                         m_language_info_best = wxLocale::FindLanguageInfo(best_language);
                         BOOST_LOG_TRIVIAL(info) << boost::format("Best translation language detected (may be different from user locales): %1%") %
@@ -8750,7 +8754,8 @@ bool GUI_App::load_language(wxString language, bool initial)
     // Override language at the active wxTranslations class (which is stored in the active m_wxLocale)
     // to load possibly different dictionary, for example, load Czech dictionary for Slovak language.
     wxTranslations::Get()->SetLanguage(language_dict);
-    m_wxLocale->AddCatalog(SLIC3R_APP_KEY);
+    // The isolated app identity shares the standard Orca translation catalogs.
+    m_wxLocale->AddCatalog("OrcaSlicer");
     m_active_language_code = requested_language_code;
     m_imgui->set_language(into_u8(requested_language_code));
 
@@ -9024,6 +9029,17 @@ void GUI_App::open_plugins_dialog(size_t open_on_tab, const std::string& highlig
         }
         wxMessageBox(_L("Failed to open the Plugins dialog (unknown error)."), _L("Plugins"), wxOK | wxICON_ERROR, mainframe);
     }
+}
+
+void GUI_App::notify_plugin_permissions_changed(const std::string& plugin_key)
+{
+    // The dialog owns its webview and clears m_plugins_dlg from its destroy handler, so check the
+    // pointer here on the GUI thread rather than capturing it in an asynchronous callback.
+    if (is_closing() || m_plugins_dlg == nullptr)
+        return;
+
+    BOOST_LOG_TRIVIAL(debug) << "Plugins dialog refresh after a stored permission change for " << plugin_key;
+    m_plugins_dlg->refresh_permissions_if_visible();
 }
 
 void GUI_App::refresh_plugins()
@@ -9597,6 +9613,11 @@ void GUI_App::MacOpenURL(const wxString& url)
 {
     if (url.empty())
         return;
+    // A cold launch delivers the URL before post_init, so open it there like a command-line URL.
+    if (!m_post_initialized) {
+        init_params->input_files = { into_u8(url) };
+        return;
+    }
     start_download(into_u8(url));
 }
 
@@ -10297,6 +10318,9 @@ static bool del_win_registry(HKEY hkeyHive, const wchar_t *pszVar, const wchar_t
 
 void GUI_App::associate_files(std::wstring extend)
 {
+    // Keep the local fork from changing the installed Orca shell handlers.
+    if (std::string(SLIC3R_APP_KEY) == "OrcaSlicerNonplanar")
+        return;
 #ifdef WIN32
     // MSIX: shell integration is declared in the package manifest; registry
     // writes from a packaged process are virtualized and invisible to the shell.
@@ -10326,6 +10350,9 @@ void GUI_App::associate_files(std::wstring extend)
 
 void GUI_App::disassociate_files(std::wstring extend)
 {
+    // Keep the local fork from changing the installed Orca shell handlers.
+    if (std::string(SLIC3R_APP_KEY) == "OrcaSlicerNonplanar")
+        return;
 #ifdef WIN32
     if (is_running_in_msix())
         return;
@@ -10379,6 +10406,9 @@ bool GUI_App::check_url_association(std::wstring url_prefix, std::wstring& reg_b
 
 void GUI_App::associate_url(std::wstring url_prefix)
 {
+    // Keep the local fork from changing the installed Orca shell handlers.
+    if (std::string(SLIC3R_APP_KEY) == "OrcaSlicerNonplanar")
+        return;
 #ifdef WIN32
     if (is_running_in_msix())
         return;
@@ -10406,6 +10436,9 @@ void GUI_App::associate_url(std::wstring url_prefix)
 
 void GUI_App::disassociate_url(std::wstring url_prefix)
 {
+    // Keep the local fork from changing the installed Orca shell handlers.
+    if (std::string(SLIC3R_APP_KEY) == "OrcaSlicerNonplanar")
+        return;
 #ifdef WIN32
     if (is_running_in_msix())
         return;

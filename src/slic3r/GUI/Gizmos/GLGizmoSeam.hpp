@@ -14,7 +14,10 @@ namespace Slic3r::GUI {
 class GLGizmoSeam : public GLGizmoPainterBase
 {
 public:
-    GLGizmoSeam(GLCanvas3D& parent, const std::string& icon_filename, unsigned int sprite_id);
+    enum class FacetTarget { Seam, Nonplanar };
+
+    GLGizmoSeam(GLCanvas3D& parent, const std::string& icon_filename, unsigned int sprite_id,
+                FacetTarget target = FacetTarget::Seam);
 
     void render_painter_gizmo() override;
 
@@ -33,14 +36,16 @@ protected:
 
     wxString handle_snapshot_action_name(bool shift_down, Button button_down) const override;
 
-    std::string get_gizmo_entering_text() const override { return _u8L("Entering seam painting"); }
-    std::string get_gizmo_leaving_text() const override { return _u8L("Leaving Seam painting"); }
-    std::string get_action_snapshot_name() const override { return _u8L("Paint-on seam editing"); }
+    std::string get_gizmo_entering_text() const override { return m_target == FacetTarget::Nonplanar ? _u8L("Entering non-planar painting") : _u8L("Entering seam painting"); }
+    std::string get_gizmo_leaving_text() const override { return m_target == FacetTarget::Nonplanar ? _u8L("Leaving non-planar painting") : _u8L("Leaving Seam painting"); }
+    std::string get_action_snapshot_name() const override { return m_target == FacetTarget::Nonplanar ? _u8L("Paint-on non-planar editing") : _u8L("Paint-on seam editing"); }
     static const constexpr float      CursorRadiusMin = 0.05f; // cannot be zero
 
     const float get_cursor_radius_min() const override { return CursorRadiusMin; }
 
 private:
+    FacetTarget m_target;
+    bool has_painted_facets() const;
     bool on_init() override;
 
     //BBS:remove const

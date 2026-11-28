@@ -81,6 +81,7 @@
 #include "libslic3r/Support/SupportParameters.hpp"
 #include "libslic3r/SurfaceCollection.hpp"
 
+#include "libslic3r/WaveOverhangs/WaveOverhangs.hpp"
 namespace Slic3r {
 
 // how much we extend support around the actual contact area
@@ -2230,6 +2231,19 @@ SupportGeneratorLayersPtr PrintObjectSupportMaterial::top_contact_layers(
 #endif // SLIC3R_DEBUG
                 );
 
+                if (!overhangs_per_layers[layer_id].empty() && !layer.wave_overhang_covered_polygons.empty()) {
+                    bool wave_support_gate = false;
+                    for (size_t ri = 0; ri < object.num_printing_regions(); ++ri) {
+                        const PrintRegionConfig &rc = object.printing_region(ri).config();
+                        if (WaveOverhangs::enabled(rc, object) && rc.support_remaining_areas_after_wave_overhangs.value) {
+                            wave_support_gate = true;
+                            break;
+                        }
+                    }
+                    if (wave_support_gate) {
+                        overhangs_per_layers[layer_id] = diff_ex(overhangs_per_layers[layer_id], layer.wave_overhang_covered_polygons);
+                    }
+                }
                 if (object.print()->canceled())
                     break;
             }
@@ -3419,6 +3433,9 @@ void PrintObjectSupportMaterial::trim_support_layers_by_object(
                 // perimeter's width. $support contains the full shape of support
                 // material, thus including the width of its foremost extrusion.
                 // We leave a gap equal to a full extrusion width.
+                const double z_shift = object.belt_global_z_offset();
+                append(polygons_trimming, object.support_neighbor_footprint(
+                    support_layer.bottom_print_z() + z_shift, support_layer.print_z + z_shift, coord_t(gap_xy_scaled)));
                 support_layer.polygons = diff(support_layer.polygons, polygons_trimming);
             }
         });

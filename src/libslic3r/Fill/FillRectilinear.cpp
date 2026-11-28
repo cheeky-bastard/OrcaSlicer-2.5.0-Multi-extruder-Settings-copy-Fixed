@@ -2061,7 +2061,8 @@ static float montonous_region_path_length(const MonotonicRegion &region, bool di
         	break;
 
         int inext = it->right_horizontal();
-        assert(iright != -1);
+        if (iright == -1)
+            break;
         assert(inext == -1 || inext == iright);
 
         // Find the end of the next overlapping vertical segment.
@@ -2712,7 +2713,12 @@ static void polylines_from_paths(const std::vector<MonotonicRegionLink> &path, c
 	        	break;
 
             int inext = it->right_horizontal();
-            assert(iright != -1);
+            if (iright == -1) {
+                going_up ? ++ it : -- it;
+                polyline->points.back() = Point(vline.pos, it->pos());
+                finish_polyline();
+                break;
+            }
             assert(inext == -1 || inext == iright);
 
             // Find the end of the next overlapping vertical segment.
@@ -3039,6 +3045,9 @@ bool FillRectilinear::fill_surface_by_multilines(const Surface *surface, FillPar
 
     if ((params.pattern == ipLateralLattice || params.pattern == ipLateralHoneycomb) && params.multiline > 1)
         remove_overlapped(fill_lines, line_width);
+
+    // After remove_overlapped(), which would not recognize a line joined with its duplicate.
+    join_cut_outlines(fill_lines, params);
 
     if (!fill_lines.empty()) {
         if (params.dont_connect()) {
