@@ -466,9 +466,11 @@ TEST_CASE("Fixed-head non-planar modes preserve feature tool assignments", "[Non
         ConfigSubstitutionContext substitutions(ForwardCompatibilitySubstitutionRule::Enable);
         std::map<std::string, std::string> metadata;
         std::string reason;
-        const std::string file = (boost::filesystem::path(PROFILES_DIR) / (creator5 ? "FlashForge" : "Snapmaker") / "machine" / (std::string(profile) + ".json")).string();
+        const std::string file = (boost::filesystem::path(PROFILES_DIR) / (creator5 ? "Flashforge" : "Snapmaker") / "machine" / (std::string(profile) + ".json")).string();
+        const int result = config.load_from_json(file, substitutions, false, metadata, reason);
+        INFO(file);
         INFO(reason);
-        REQUIRE(config.load_from_json(file, substitutions, false, metadata, reason) == 0);
+        REQUIRE(result == 0);
     }
     config.set_deserialize_strict({
         {"nozzle_diameter", "0.4,0.4,0.4,0.4"},
