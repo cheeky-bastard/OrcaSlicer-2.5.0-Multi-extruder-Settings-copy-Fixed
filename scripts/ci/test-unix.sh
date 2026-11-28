@@ -2,8 +2,18 @@
 set -euo pipefail
 build_dir="$1"
 run_tests() {
-    local name="$1" filter="$2" result="$build_dir/test-results-$1.txt" exe="$build_dir/tests/$1/$1_tests"
-    if [ ! -x "$exe" ]; then exe="$build_dir/tests/$name/Release/$name"_tests; fi
+    local name="$1" filter="$2" result="$build_dir/test-results-$1.txt" exe='' candidate
+    for candidate in \
+        "$build_dir/tests/$name/${name}_tests" \
+        "$build_dir/tests/$name/Release/${name}_tests" \
+        "$build_dir/tests/$name/${name}_tests.app/Contents/MacOS/${name}_tests" \
+        "$build_dir/tests/$name/Release/${name}_tests.app/Contents/MacOS/${name}_tests"; do
+        if [ -x "$candidate" ]; then exe="$candidate"; break; fi
+    done
+    if [ -z "$exe" ]; then
+        printf 'Missing executable for %s tests under %s\n' "$name" "$build_dir/tests/$name" >&2
+        return 1
+    fi
     if ! "$exe" "$filter" --rng-seed 252 --reporter console --out "$result"; then
         cat "$result"
         return 1
