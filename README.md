@@ -1,0 +1,57 @@
+# OrcaSlicer Nonplanar
+
+Experimental **OrcaSlicer 2.5.2** fork that brings [PancakeSlicer](https://github.com/ZimengXiong/PancakeSlicer)'s non-planar slicing into Orca's standard interface. Maintained by [cheeky-bastard](https://github.com/cheeky-bastard).
+
+This is an independent community fork. OrcaSlicer, PancakeSlicer and their contributors retain credit for their work; see [CREDITS](CREDITS.md), [NOTICE](NOTICE.md) and the [original Orca README](README.upstream.md).
+
+## Features and included fixes
+
+| Change | Result |
+| --- | --- |
+| Optional non-planar slicing | Enable it in **Process → Others → Special mode**. A dedicated **Non-planar** tab appears with settings grouped by purpose. The feature defaults to off. |
+| Feature colors and tools | Assign separate filaments to outer/inner walls, sparse/internal solid infill and top/bottom surfaces on supported independent toolchangers. |
+| Mixed nozzle diameters | Percentage line widths resolve through the filament-to-nozzle map, including 0.2/0.4/0.6/0.8 mm combinations. Curved finishing widths use the assigned nozzle. |
+| Curved path optimization fix | Preserves curved walls and infill through Orca's native optimizer; corrects a distance-unit mismatch that removed walls and produced long straight chords. |
+| Prime tower scheduling fix | Prevents height-band fragmentation from producing thousands of logical passes and an oversized tower falsely reported outside the bed. Printable-area checks remain active. |
+| Clearance-repair hang fix | Prevents the background slicing worker waiting for itself during repair or planar fallback. External edits and user cancellation retain normal handling. |
+| Selected-head preview | Optional print-head clearance outline in Preview; changing the head profile refreshes its geometry and label. A reslice updates the actual clearance checks. |
+| Process/tool settings copy fixes | Copies saved/default process differences across compatible active tools, respecting mapped process columns and destination selection. |
+| Pancake extrusion fixes | Includes [PR104](https://github.com/ZimengXiong/PancakeSlicer/pull/104) for stationary Klipper conformal priming and [PR120](https://github.com/ZimengXiong/PancakeSlicer/pull/120) for volumetric limits on moving prime segments. |
+
+The imported methods include Auto, Manual, Curved tops, Smooth morph, Slant, Conformal layers and advanced rotary/field/routing options. Advanced route-search performance and rotary hardware operation remain unqualified.
+
+Feature-color non-planar slicing currently targets **independent fixed-XYZ toolchangers**, one unpainted print region and no support or raft. This path excludes single-nozzle multi-material, painted material regions, spiral vase, belt and rotary feature-color jobs. Validation rejects unsupported combinations. Software regression profiles include **Snapmaker U1** and **Flashforge Creator 5**.
+
+Use a layer height suitable for every active nozzle; the mixed-nozzle tests use 0.1 mm. Curved bead geometry and solid-fill fitting can adjust the generated width around its nominal value. Head clearance can legitimately trigger planar fallback.
+
+## Downloads and builds
+
+Download published packages from [Releases](https://github.com/cheeky-bastard/OrcaSlicer-Nonplanar/releases). Development packages are available under **Actions → Build installers → a successful run → Artifacts**.
+
+| Platform | Packages prepared by GitHub Actions |
+| --- | --- |
+| Windows x64 | NSIS installer and portable ZIP |
+| macOS Apple Silicon and Intel | Universal DMG |
+| Linux x86_64 and aarch64 | AppImage |
+
+Pushes to main, pull requests and manual runs build these packages. Tags such as **v2.5.2-nonplanar.1** also assemble a **draft prerelease**, matching source archive and SHA-256 checksums after all build/test jobs pass. Publishing the draft is a maintainer action.
+
+Packages are unsigned and macOS packages are not notarized. This fork does not use upstream signing credentials. Its Windows install directory/registry identity, macOS bundle identifier and application data key are separate from stock Orca. The Windows portable ZIP includes a data_dir folder.
+
+See [Build and release instructions](docs/BUILDING_NONPLANAR.md) for source builds, workflow details and supported targets.
+
+## Validation status
+
+The integration has been built and tested on **Windows x64**. The latest local feature/nozzle matrix passed **112 configurations and 3,382 assertions**, covering both printer profiles, uniform and mixed nozzles, remapped tools, percentage widths, preview colors, repeat slicing and prime towers. Native bead/curve tests passed **9,437 assertions across seven cases**. Configured-project export and cancellation regressions also passed.
+
+The configured feature-color geometry comparison matched single-color path lengths within 0.3%. That comparison used clearance overrides and does not qualify a physical printer's clearance. Stricter head settings can produce planar fallback. The test head in the broad matrix is synthetic. Physical printing, firmware operation and the first macOS/Linux cloud builds are pending verification.
+
+The workflows gate builds on secret scanning, source-boundary checks, workflow validation and workflow security auditing. Passing those tools is not a complete security assessment of this large upstream codebase. See [SECURITY](SECURITY.md) and [validation scope](docs/VALIDATION_NONPLANAR.md).
+
+## Reporting problems
+
+Report fork-specific issues in [this repository](https://github.com/cheeky-bastard/OrcaSlicer-Nonplanar/issues), with the build commit, OS, slicing method, nozzle sizes and a sanitized reproduction. Remove printer credentials, access codes, private network details and personal information before attaching files. Check whether the behavior reproduces in unmodified Orca before filing an upstream report.
+
+## License
+
+Distributed under **GNU Affero General Public License version 3**, with the existing component licenses and notices retained. See [LICENSE.txt](LICENSE.txt), [CREDITS.md](CREDITS.md) and [NOTICE.md](NOTICE.md). Source for released binaries is provided from the matching release tag.
