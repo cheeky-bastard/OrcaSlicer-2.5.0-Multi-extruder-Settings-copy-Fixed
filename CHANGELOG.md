@@ -20,6 +20,11 @@
 - Make read-only configuration recovery leave the original configuration and its backup unchanged.
 - Include the fork desktop launcher referenced by Linux installation and packaging.
 - Build Windows, Linux and macOS in independent runs, with per-architecture package publishing and checksum files; add native Mac DMGs alongside the optional universal DMG.
+- Match case-sensitive printer-profile paths and discover native macOS test executables inside app bundles.
+- Correct Mac architecture-verification arguments, validate native DMG packaging before compilation, and preserve app-bundle artifacts before DMG creation.
+- Correct the Linux AppStream identity and stop the build when AppImage creation fails; validate metadata before compilation.
+- Keep platform-only packaging fixes from restarting other platforms, and cache Mac dependencies by architecture, compiler, runner image and dependency inputs.
+- Measure the ZAA extrusion regression against rounded-bead volume at both endpoint heights. Retain its 1% tolerance in both G-code precision modes; a deliberate 3D-length extrusion mutation is rejected.
 
 ## 2.5.2 non-planar integration — experimental
 

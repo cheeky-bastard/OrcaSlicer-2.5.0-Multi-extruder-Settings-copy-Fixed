@@ -73,6 +73,8 @@ struct TopMove
     double offset;
     double e;
     Vec2d  end;
+    double width;
+    double height;
 };
 
 std::vector<TopMove> top_surface_moves(const std::string &gcode, const DynamicPrintConfig &config)
@@ -80,6 +82,8 @@ std::vector<TopMove> top_surface_moves(const std::string &gcode, const DynamicPr
     std::vector<TopMove> moves;
     bool   top_surface = false;
     double layer_z     = 0.;
+    double width       = 0.;
+    double height      = 0.;
     GCodeReader parser;
     parser.apply_config(config);
     parser.parse_buffer(gcode, [&](GCodeReader &self, const GCodeReader::GCodeLine &line) {
@@ -89,9 +93,15 @@ std::vector<TopMove> top_surface_moves(const std::string &gcode, const DynamicPr
         for (std::string_view tag : {std::string_view("Z:"), std::string_view(" Z_HEIGHT: ")})
             if (comment.substr(0, tag.size()) == tag)
                 layer_z = std::stod(std::string(comment.substr(tag.size())));
+        for (std::string_view tag : {std::string_view("WIDTH:"), std::string_view(" LINE_WIDTH: ")})
+            if (comment.substr(0, tag.size()) == tag)
+                width = std::stod(std::string(comment.substr(tag.size())));
+        for (std::string_view tag : {std::string_view("HEIGHT:"), std::string_view(" LAYER_HEIGHT: ")})
+            if (comment.substr(0, tag.size()) == tag)
+                height = std::stod(std::string(comment.substr(tag.size())));
         if (top_surface && line.extruding(self) && line.dist_XY(self) > 0.)
             moves.push_back({line.dist_XY(self), line.dist_Z(self), line.new_Z(self) - layer_z, line.dist_E(self),
-                             Vec2d(line.new_X(self), line.new_Y(self))});
+                             Vec2d(line.new_X(self), line.new_Y(self)), width, height});
     });
     return moves;
 }
@@ -100,33 +110,49 @@ std::vector<TopMove> top_surface_moves(const std::string &gcode, const DynamicPr
 
 TEST_CASE("Z anti-aliasing charges filament over the XY length of a sloped move", "[Nonplanar][ContourZ]")
 {
-    const DynamicPrintConfig config = zaa_config();
-    const std::string raw_gcode = Test::slice({sloped_wedge()}, config);
+    constexpr double slope_deg = wedge_slope_deg;
+    const bool high_precision = GENERATE(false, true);
+    CAPTURE(slope_deg, high_precision);
+    constexpr double filament_diameter = 1.75;
+    DynamicPrintConfig config = zaa_config();
+    config.set_deserialize_strict({
+        {"line_width", "0.45"}, {"top_surface_line_width", "0.45"},
+        {"filament_diameter", "1.75"}, {"filament_flow_ratio", "1"},
+        {"print_flow_ratio", "1"}, {"top_solid_infill_flow_ratio", "1"},
+        {"small_area_infill_flow_compensation", "0"},
+        {"high_precision_gcode", high_precision},
+    });
+    const std::string raw_gcode = Test::slice({sloped_wedge(slope_deg)}, config);
     const std::vector<TopMove> moves = top_surface_moves(raw_gcode, config);
 
-    std::vector<double> flat_ratios;
-    double sloped_e = 0., sloped_expected_xy = 0., sloped_expected_3d = 0.;
+    double sloped_e = 0., sloped_xy = 0., sloped_volume_xy = 0., sloped_volume_3d = 0.;
     for (const TopMove &m : moves) {
-        if (m.xy < 0.1 || std::abs(m.offset) < EPSILON)
+        if (m.xy < 0.1)
             continue;
-        const double scale = (zaa_layer_height + m.offset) / zaa_layer_height;
-        if (std::abs(m.dz) < 1e-4) {
-            flat_ratios.push_back(m.e / (m.xy * scale));
-        } else if (std::abs(std::abs(m.dz) / m.xy - std::tan(wedge_slope_deg * M_PI / 180.)) < 0.01) {
-            sloped_e += m.e;
-            sloped_expected_xy += m.xy * scale;
-            sloped_expected_3d += std::hypot(m.xy, m.dz) * scale;
-        }
+        if (std::abs(std::abs(m.dz) / m.xy - std::tan(slope_deg * M_PI / 180.)) >= 0.01)
+            continue;
+        REQUIRE(m.width > 0.);
+        REQUIRE(m.height > 0.);
+        // A deposited road is a rectangle plus two semicircular caps. Integrate
+        // that area over the move's start/end heights; endpoint height alone
+        // and a linear height multiplier both bias the expected volume.
+        const double h0 = m.height + m.offset - m.dz;
+        const double h1 = m.height + m.offset;
+        const double mean_area = m.width * 0.5 * (h0 + h1) -
+            (1. - 0.25 * M_PI) * (h0 * h0 + h0 * h1 + h1 * h1) / 3.;
+        REQUIRE(mean_area > 0.);
+        sloped_e += m.e;
+        sloped_xy += m.xy;
+        sloped_volume_xy += m.xy * mean_area;
+        sloped_volume_3d += std::hypot(m.xy, m.dz) * mean_area;
     }
-    REQUIRE(flat_ratios.size() > 20);
-    REQUIRE(sloped_expected_xy > 10.);
-    std::nth_element(flat_ratios.begin(), flat_ratios.begin() + flat_ratios.size() / 2, flat_ratios.end());
-    const double planar_e_per_mm = flat_ratios[flat_ratios.size() / 2];
+    REQUIRE(sloped_xy > 10.);
+    const double filament_area = 0.25 * M_PI * filament_diameter * filament_diameter;
 
-    CAPTURE(planar_e_per_mm, sloped_expected_3d / sloped_expected_xy);
-    CHECK_THAT(sloped_expected_3d / sloped_expected_xy,
-               WithinRel(1. / std::cos(wedge_slope_deg * M_PI / 180.), 0.005));
-    CHECK_THAT(sloped_e / sloped_expected_xy, WithinRel(planar_e_per_mm, 0.01));
+    CAPTURE(slope_deg, high_precision, sloped_e, sloped_volume_xy);
+    CHECK_THAT(sloped_volume_3d / sloped_volume_xy,
+               WithinRel(1. / std::cos(slope_deg * M_PI / 180.), 0.005));
+    CHECK_THAT(sloped_e * filament_area / sloped_volume_xy, WithinRel(1., 0.01));
 }
 
 namespace {
