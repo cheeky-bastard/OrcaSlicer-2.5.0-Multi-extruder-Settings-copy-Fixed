@@ -25,8 +25,27 @@ concurrency:
 jobs:
   audit:
     uses: ./.github/workflows/security.yml
-  arm64:
+  package-check:
     needs: audit
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Check native DMG packaging before compiling the application
+        run: |
+          set -euo pipefail
+          package_check=$(mktemp -d "$RUNNER_TEMP/nonplanar-package-check.XXXXXX")
+          cp version.inc CREDITS.md NOTICE.md LICENSE.txt "$package_check/"
+          printf 'int main(void) { return 0; }\n' > "$package_check/main.c"
+          for arch in arm64 x86_64; do
+            app="$package_check/build/$arch/OrcaSlicer/OrcaSlicer.app/Contents/MacOS"
+            mkdir -p "$app"
+            clang -arch "$arch" -mmacosx-version-min=12.0 "$package_check/main.c" -o "$app/OrcaSlicer"
+            (cd "$package_check" && "$GITHUB_WORKSPACE/scripts/ci/package-macos.sh" "$arch")
+          done
+  arm64:
+    needs: [audit, package-check]
     permissions:
       contents: write
     uses: ./.github/workflows/macos-package.yml
@@ -34,7 +53,7 @@ jobs:
       arch: arm64
       label: macos-arm64
   x86_64:
-    needs: audit
+    needs: [audit, package-check]
     permissions:
       contents: write
     uses: ./.github/workflows/macos-package.yml

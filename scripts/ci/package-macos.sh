@@ -14,9 +14,9 @@ case "$target" in
 esac
 app="build/$target/OrcaSlicer/OrcaSlicer.app"
 if [ "$target" = universal ]; then
-    lipo -verify_arch arm64 x86_64 "$app/Contents/MacOS/OrcaSlicer"
+    lipo "$app/Contents/MacOS/OrcaSlicer" -verify_arch arm64 x86_64
 else
-    lipo -verify_arch "$target" "$app/Contents/MacOS/OrcaSlicer"
+    lipo "$app/Contents/MacOS/OrcaSlicer" -verify_arch "$target"
 fi
 dmg_root="build/dmg-root-$target"
 mkdir -p "$dmg_root" dist

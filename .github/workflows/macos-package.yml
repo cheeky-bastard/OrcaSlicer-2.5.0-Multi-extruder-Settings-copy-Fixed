@@ -37,22 +37,22 @@ jobs:
           else
             echo 'Cross-compiled test executables are included; native tests run on the matching architecture.'
           fi
-      - name: Package native DMG
-        run: ./scripts/ci/package-macos.sh "$TARGET_ARCH"
       - name: Pack app bundle for universal packaging
         run: tar -czf "mac-bundle-$TARGET_ARCH.tar.gz" -C "build/$TARGET_ARCH" OrcaSlicer
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: nonplanar-${{ inputs.label }}
-          path: dist/*
-          if-no-files-found: error
-          retention-days: 14
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: mac-bundle-${{ inputs.arch }}
           path: mac-bundle-*.tar.gz
           if-no-files-found: error
           retention-days: 3
+      - name: Package native DMG
+        run: ./scripts/ci/package-macos.sh "$TARGET_ARCH"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: nonplanar-${{ inputs.label }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:
