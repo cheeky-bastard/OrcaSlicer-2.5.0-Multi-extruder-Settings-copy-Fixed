@@ -23,15 +23,29 @@ concurrency:
 jobs:
   audit:
     uses: ./.github/workflows/security.yml
-  x86_64:
+  metadata:
     needs: audit
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Validate AppStream metadata before compiling
+        run: |
+          if ! command -v appstreamcli >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install --yes --no-install-recommends appstream
+          fi
+          appstreamcli validate --no-net resources/io.github.cheeky_bastard.orcaslicer_nonplanar.metainfo.xml
+  x86_64:
+    needs: [audit, metadata]
     permissions:
       contents: write
     uses: ./.github/workflows/linux-package.yml
     with:
       arch: x86_64
   aarch64:
-    needs: audit
+    needs: [audit, metadata]
     permissions:
       contents: write
     uses: ./.github/workflows/linux-package.yml

@@ -1,14 +1,15 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <component type="desktop-application">
-  <id>io.github.cheeky-bastard.OrcaSlicerNonplanar</id>
+  <id>io.github.cheeky_bastard.orcaslicer_nonplanar</id>
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>AGPL-3.0-only</project_license>
   <name>OrcaSlicer Nonplanar</name>
   <summary>Experimental non-planar slicing with the standard OrcaSlicer interface</summary>
   <description><p>An independent OrcaSlicer 2.6.0-dev fork integrating PancakeSlicer non-planar slicing, feature tool assignments and mixed nozzle widths. Review the generated toolpaths and printer clearance before printing.</p></description>
-  <launchable type="desktop-id">io.github.cheeky-bastard.OrcaSlicerNonplanar.desktop</launchable>
+  <launchable type="desktop-id">io.github.cheeky_bastard.orcaslicer_nonplanar.desktop</launchable>
   <url type="homepage">https://github.com/cheeky-bastard/OrcaSlicer-2.5.0-Multi-extruder-Settings-copy-Fixed</url>
   <url type="bugtracker">https://github.com/cheeky-bastard/OrcaSlicer-2.5.0-Multi-extruder-Settings-copy-Fixed/issues</url>
-  <developer id="io.github.cheeky-bastard"><name>cheeky-bastard and upstream contributors</name></developer>
+  <developer id="io.github.cheeky_bastard"><name>cheeky-bastard and upstream contributors</name></developer>
+  <content_rating type="oars-1.1" />
   <provides><binary>orca-slicer</binary></provides>
 </component>

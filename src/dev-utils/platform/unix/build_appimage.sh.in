@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+set -euo pipefail
 # AppImage tool 1.9.1 is pinned to a versioned upstream asset and SHA-256.
 case "$(uname -m)" in
     x86_64) APPIMAGETOOL_SHA256=ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0 ;;
@@ -33,7 +34,7 @@ chmod +x AppRun
 cp resources/images/OrcaSlicer_192px.png @SLIC3R_APP_KEY@.png
 mkdir -p usr/share/icons/hicolor/192x192/apps
 cp resources/images/OrcaSlicer_192px.png usr/share/icons/hicolor/192x192/apps/@SLIC3R_APP_KEY@.png
-cat <<EOF > io.github.cheeky-bastard.OrcaSlicerNonplanar.desktop
+cat <<EOF > io.github.cheeky_bastard.orcaslicer_nonplanar.desktop
 [Desktop Entry]
 Name=@SLIC3R_APP_NAME@
 Exec=AppRun %F
@@ -44,13 +45,13 @@ MimeType=model/stl;application/vnd.ms-3mfdocument;application/prs.wavefront-obj;
 EOF
 
 mkdir -p usr/share/applications
-cp io.github.cheeky-bastard.OrcaSlicerNonplanar.desktop usr/share/applications/
+cp io.github.cheeky_bastard.orcaslicer_nonplanar.desktop usr/share/applications/
 
 mkdir -p usr/share/metainfo
-cp "${REPO_ROOT}/resources/io.github.cheeky-bastard.OrcaSlicerNonplanar.metainfo.xml" \
-  "usr/share/metainfo/io.github.cheeky-bastard.OrcaSlicerNonplanar.metainfo.xml"
-cp "${REPO_ROOT}/resources/io.github.cheeky-bastard.OrcaSlicerNonplanar.metainfo.xml" \
-  "usr/share/metainfo/io.github.cheeky-bastard.OrcaSlicerNonplanar.appdata.xml"
+cp "${REPO_ROOT}/resources/io.github.cheeky_bastard.orcaslicer_nonplanar.metainfo.xml" \
+  "usr/share/metainfo/io.github.cheeky_bastard.orcaslicer_nonplanar.metainfo.xml"
+cp "${REPO_ROOT}/resources/io.github.cheeky_bastard.orcaslicer_nonplanar.metainfo.xml" \
+  "usr/share/metainfo/io.github.cheeky_bastard.orcaslicer_nonplanar.appdata.xml"
 
 
 export ARCH=$(uname -m)
@@ -62,4 +63,4 @@ else
 fi
 
 test -s "$APP_IMAGE"
-chmod +x ${APP_IMAGE}
+chmod +x "$APP_IMAGE"
