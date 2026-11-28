@@ -1,0 +1,28 @@
+title = "OrcaSlicer Nonplanar secret scanning"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Upstream Windows exception constants are source code, not credentials"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''(^|/)src/slic3r/GUI/BackgroundSlicingProcess\.cpp$''']
+regexTarget = "match"
+regexes = ['''STATUS_ACCESS_VIOLATION \|\| win32_seh_catched''']
+
+[[allowlists]]
+description = "Vendored xterm FourKeyMap/TwoKeyMap JavaScript exports are source symbols"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''(^|/)resources/web/include/xterm/xterm\.js$''']
+regexTarget = "match"
+regexes = ['''^t\.FourKeyMap=(t\.TwoKeyMap=void|class\{constructor\(\))''']
+
+[[allowlists]]
+description = "Exact public upstream Moonraker TLS test-key prefix, never a production credential"
+targetRules = ["private-key"]
+condition = "AND"
+paths = ['''(^|/)tests/slic3rutils/test_moonraker_printer_agent\.cpp$''']
+regexTarget = "secret"
+regexes = ['''(?s)^-----BEGIN PRIVATE KEY-----\r?\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgvrE3Z\+AMBnG/JEQl''']

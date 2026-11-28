@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+# AppImage tool 1.9.1 is pinned to a versioned upstream asset and SHA-256.
+case "$(uname -m)" in
+    x86_64) APPIMAGETOOL_SHA256=ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0 ;;
+    aarch64) APPIMAGETOOL_SHA256=f0837e7448a0c1e4e650a93bb3e85802546e60654ef287576f46c71c126a9158 ;;
+    *) echo 'Unsupported AppImage build architecture' >&2; exit 1 ;;
+esac
+APPIMAGETOOLURL="https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-$(uname -m).AppImage"
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="@CMAKE_SOURCE_DIR@"
+
+
+APP_IMAGE="@SLIC3R_APP_KEY@_Linux_V@SoftFever_VERSION@.AppImage"
+
+# Retain source and imported component notices in the installed AppImage.
+cp "$REPO_ROOT/LICENSE.txt" "$REPO_ROOT/CREDITS.md" "$REPO_ROOT/NOTICE.md" .
+mkdir -p licenses/nonplanar/atom
+cp "$REPO_ROOT/src/libslic3r/Nonplanar/LICENSE-Atomizer.txt" licenses/nonplanar/
+cp "$REPO_ROOT/src/libslic3r/Nonplanar/Atom/LICENSE.txt" licenses/nonplanar/atom/
+
+wget "$APPIMAGETOOLURL" -O ../appimagetool.AppImage
+printf '%s  %s\n' "$APPIMAGETOOL_SHA256" ../appimagetool.AppImage | sha256sum --check --status || exit 1
+chmod +x ../appimagetool.AppImage
+
+if [ -f /.dockerenv ] ; then # Only run if inside of a Docker Container
+sed '0,/AI\x02/{s|AI\x02|\x00\x00\x00|}' -i  ../appimagetool.AppImage
+fi
+
+mv @SLIC3R_APP_CMD@ AppRun
+chmod +x AppRun
+
+cp resources/images/OrcaSlicer_192px.png @SLIC3R_APP_KEY@.png
+mkdir -p usr/share/icons/hicolor/192x192/apps
+cp resources/images/OrcaSlicer_192px.png usr/share/icons/hicolor/192x192/apps/@SLIC3R_APP_KEY@.png
+cat <<EOF > io.github.cheeky-bastard.OrcaSlicerNonplanar.desktop
+[Desktop Entry]
+Name=@SLIC3R_APP_NAME@
+Exec=AppRun %F
+Icon=@SLIC3R_APP_KEY@
+Type=Application
+Categories=Utility;
+MimeType=model/stl;application/vnd.ms-3mfdocument;application/prs.wavefront-obj;application/x-amf;
+EOF
+
+mkdir -p usr/share/applications
+cp io.github.cheeky-bastard.OrcaSlicerNonplanar.desktop usr/share/applications/
+
+mkdir -p usr/share/metainfo
+cp "${REPO_ROOT}/resources/io.github.cheeky-bastard.OrcaSlicerNonplanar.metainfo.xml" \
+  "usr/share/metainfo/io.github.cheeky-bastard.OrcaSlicerNonplanar.metainfo.xml"
+cp "${REPO_ROOT}/resources/io.github.cheeky-bastard.OrcaSlicerNonplanar.metainfo.xml" \
+  "usr/share/metainfo/io.github.cheeky-bastard.OrcaSlicerNonplanar.appdata.xml"
+
+
+export ARCH=$(uname -m)
+
+if [ -f /.dockerenv ] ; then # Only run if inside of a Docker Container
+  ../appimagetool.AppImage --appimage-extract-and-run . "$APP_IMAGE"
+else
+  ../appimagetool.AppImage . "$APP_IMAGE"
+fi
+
+test -s "$APP_IMAGE"
+chmod +x ${APP_IMAGE}
