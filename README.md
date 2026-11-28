@@ -4,6 +4,8 @@ Experimental **OrcaSlicer 2.5.2** fork that brings [PancakeSlicer](https://githu
 
 This is an independent community fork. OrcaSlicer, PancakeSlicer and their contributors retain credit for their work; see [CREDITS](CREDITS.md), [NOTICE](NOTICE.md) and the [original Orca README](README.upstream.md).
 
+This work lives on **feature/nonplanar-2.5.2**, descended from the multi-extruder process-copy fixes. The repository name reflects its earlier version; this branch contains OrcaSlicer 2.5.2.
+
 ## Features and included fixes
 
 | Change | Result |
@@ -26,7 +28,7 @@ Use a layer height suitable for every active nozzle; the mixed-nozzle tests use 
 
 ## Downloads and builds
 
-Download published packages from [Releases](https://github.com/cheeky-bastard/OrcaSlicer-Nonplanar/releases). Development packages are available under **Actions → Build installers → a successful run → Artifacts**.
+Download published packages from [Releases](https://github.com/cheeky-bastard/OrcaSlicer-2.5.0-Multi-extruder-Settings-copy-Fixed/releases). Development packages are available under **Actions → Build installers → a successful run → Artifacts**.
 
 | Platform | Packages prepared by GitHub Actions |
 | --- | --- |
@@ -34,7 +36,7 @@ Download published packages from [Releases](https://github.com/cheeky-bastard/Or
 | macOS Apple Silicon and Intel | Universal DMG |
 | Linux x86_64 and aarch64 | AppImage |
 
-Pushes to main, pull requests and manual runs build these packages. Tags such as **v2.5.2-nonplanar.1** also assemble a **draft prerelease**, matching source archive and SHA-256 checksums after all build/test jobs pass. Publishing the draft is a maintainer action.
+Pushes to feature/nonplanar-2.5.2 or main, pull requests and manual runs build these packages. Tags such as **v2.5.2-nonplanar.1** also assemble a **draft prerelease**, matching source archive and SHA-256 checksums after all build/test jobs pass. Publishing the draft is a maintainer action.
 
 Packages are unsigned and macOS packages are not notarized. This fork does not use upstream signing credentials. Its Windows install directory/registry identity, macOS bundle identifier and application data key are separate from stock Orca. The Windows portable ZIP includes a data_dir folder.
 
@@ -50,7 +52,7 @@ The workflows gate builds on secret scanning, source-boundary checks, workflow v
 
 ## Reporting problems
 
-Report fork-specific issues in [this repository](https://github.com/cheeky-bastard/OrcaSlicer-Nonplanar/issues), with the build commit, OS, slicing method, nozzle sizes and a sanitized reproduction. Remove printer credentials, access codes, private network details and personal information before attaching files. Check whether the behavior reproduces in unmodified Orca before filing an upstream report.
+Report fork-specific issues in [this repository](https://github.com/cheeky-bastard/OrcaSlicer-2.5.0-Multi-extruder-Settings-copy-Fixed/issues), with the build commit, OS, slicing method, nozzle sizes and a sanitized reproduction. Remove printer credentials, access codes, private network details and personal information before attaching files. Check whether the behavior reproduces in unmodified Orca before filing an upstream report.
 
 ## License
 

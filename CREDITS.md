@@ -16,3 +16,7 @@ OrcaSlicer Nonplanar is maintained by [cheeky-bastard](https://github.com/cheeky
 OrcaSlicer acknowledges its heritage in [Bambu Studio](https://github.com/bambulab/BambuStudio), [PrusaSlicer](https://github.com/prusa3d/PrusaSlicer), [Slic3r](https://github.com/Slic3r/Slic3r) by Alessandro Ranellucci and the RepRap community, and work/ideas from [SuperSlicer](https://github.com/supermerill/SuperSlicer) and [Cura](https://github.com/Ultimaker/Cura). The pressure-advance calibration heritage includes Andrew Ellis and Sineos. The OrcaSlicer logo is credited to [Justin Levine](https://github.com/jal-co).
 
 The original upstream overview and acknowledgments remain in [README.upstream.md](README.upstream.md). Existing source-file copyright headers, dependency licenses and bundled asset notices remain in place. A link or name here does not imply endorsement by an upstream project or printer manufacturer.
+
+## Branch history
+
+This branch preserves the original settings-copy lineage and merges the published [non-planar snapshot](https://github.com/cheeky-bastard/OrcaSlicer-Nonplanar/commit/9723f7aa10d66d256276766e54002b0ba04074c3) as a second parent. Existing branches retain their history.

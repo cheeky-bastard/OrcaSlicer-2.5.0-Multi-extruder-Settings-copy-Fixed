@@ -4,11 +4,11 @@ The repository root is the complete modified source checkout. It contains the sa
 
 ## GitHub Actions
 
-**Build installers** runs for pushes to main, pull requests and manual dispatch. It first runs the reusable **Source and workflow security** checks. Windows x64, Linux x86_64/aarch64 and macOS arm64/x86_64 build their dependencies and application from source. Non-planar and process-copy regression groups run on native test executables. The macOS builds are combined into a universal DMG.
+**Build installers** runs for pushes to feature/nonplanar-2.5.2 or main, pull requests and manual dispatch. It first runs the reusable **Source and workflow security** checks. Windows x64, Linux x86_64/aarch64 and macOS arm64/x86_64 build their dependencies and application from source. Non-planar and process-copy regression groups run on native test executables. The macOS builds are combined into a universal DMG.
 
 Each successful platform uploads a nonplanar-* artifact, retained for 14 days. Native test summaries are retained separately for seven days. Download artifacts from the completed Actions run. The initial setup uses fresh dependency builds rather than shared dependency caches; cold builds can take several hours.
 
-Push a tag such as v2.5.2-nonplanar.1 to build a release candidate. After all required jobs pass, the release job collects every platform package, adds the matching source archive and SHA256SUMS.txt, and creates a draft prerelease. Review its packages and notes, then publish the draft in GitHub Releases. The release job alone has repository contents-write permission.
+Create non-planar release tags from feature/nonplanar-2.5.2. Push a tag such as v2.5.2-nonplanar.1 to build a release candidate. After all required jobs pass, the release job collects every platform package, adds the matching source archive and SHA256SUMS.txt, and creates a draft prerelease. Review its packages and notes, then publish the draft in GitHub Releases. The release job alone has repository contents-write permission.
 
 The workflows need the repository's ordinary GITHUB_TOKEN; no signing or upstream deployment secrets are required. GitHub may require Actions to be enabled for a new repository. Protect main and require the security/build checks once the first run establishes their names. Enable secret scanning, push protection and private vulnerability reporting where available in repository settings.
 

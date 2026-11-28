@@ -1,8 +1,8 @@
 blank_issues_enabled: true
 contact_links:
   - name: Fork scope and known limitations
-    url: https://github.com/cheeky-bastard/OrcaSlicer-Nonplanar#validation-status
+    url: https://github.com/cheeky-bastard/OrcaSlicer-2.5.0-Multi-extruder-Settings-copy-Fixed#validation-status
     about: Read the validation scope before reporting a problem.
   - name: Security reporting
-    url: https://github.com/cheeky-bastard/OrcaSlicer-Nonplanar/security/policy
+    url: https://github.com/cheeky-bastard/OrcaSlicer-2.5.0-Multi-extruder-Settings-copy-Fixed/security/policy
     about: Keep credentials and sensitive vulnerability details out of public issues.
