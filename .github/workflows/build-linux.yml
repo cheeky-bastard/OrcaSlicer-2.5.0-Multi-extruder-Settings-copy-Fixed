@@ -3,6 +3,13 @@ on:
   push:
     branches: [main, feature/nonplanar-current]
     tags: ['v*-nonplanar.*']
+    paths-ignore:
+      - .github/workflows/build-windows.yml
+      - .github/workflows/build-macos.yml
+      - .github/workflows/macos-package.yml
+      - scripts/ci/package-windows.ps1
+      - scripts/ci/test-windows.ps1
+      - scripts/ci/package-macos.sh
   pull_request:
     branches: [main, feature/nonplanar-current]
   workflow_dispatch:
