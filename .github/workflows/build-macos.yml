@@ -10,6 +10,8 @@ on:
       - scripts/ci/package-windows.ps1
       - scripts/ci/test-windows.ps1
       - scripts/ci/package-linux.sh
+      - src/dev-utils/platform/unix/**
+      - resources/io.github.*.metainfo.xml
   pull_request:
     branches: [main, feature/nonplanar-current]
   workflow_dispatch:

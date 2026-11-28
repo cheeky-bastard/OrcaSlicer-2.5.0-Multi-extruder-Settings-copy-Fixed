@@ -11,6 +11,8 @@ on:
       - scripts/ci/package-linux.sh
       - scripts/ci/package-macos.sh
       - scripts/ci/test-unix.sh
+      - src/dev-utils/platform/unix/**
+      - resources/io.github.*.metainfo.xml
   pull_request:
     branches: [main, feature/nonplanar-current]
   workflow_dispatch:
