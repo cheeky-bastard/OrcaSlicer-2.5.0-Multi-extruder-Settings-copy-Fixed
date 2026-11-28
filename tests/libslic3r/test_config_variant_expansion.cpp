@@ -4,6 +4,10 @@
 #include <vector>
 #include <set>
 #include <cmath>
+#include <algorithm>
+#include <cstddef>
+#include <utility>
+#include <map>
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers.hpp>
@@ -11,7 +15,10 @@
 #include <catch2/generators/catch_generators.hpp>
 #include <catch2/catch_approx.hpp>
 #include "libslic3r/PrintConfig.hpp"
+#include "slic3r/GUI/ProcessSettingsSync.hpp"
 #include "libslic3r/Preset.hpp"
+#include "libslic3r/ParameterUtils.hpp"
+#include "libslic3r/ProcessSettings.hpp"
 
 using namespace Slic3r;
 
@@ -897,4 +904,472 @@ TEST_CASE("The mixed filament metadata is sized to the filament count", "[Config
     resize_mixed_filament_metadata(config, 2, 4);
     REQUIRE(config.option<ConfigOptionBools>("filament_is_mixed")->values == std::vector<unsigned char>({false, false, false, false}));
     REQUIRE(config.option<ConfigOptionStrings>("filament_mixed_components")->values == std::vector<std::string>({"", "", "", ""}));
+}
+
+TEST_CASE("Shared process settings change only process values in the slicing copy", "[Config][ProcessVariants][SharedProcess]")
+{
+    DynamicPrintConfig profile;
+    const std::vector<std::string> variants{"Direct Drive Standard", "Direct Drive High Flow", "Bowden Standard", "Bowden High Flow"};
+    profile.option<ConfigOptionInts>("print_extruder_id", true)->values = {1, 2, 3, 4};
+    profile.option<ConfigOptionStrings>("print_extruder_variant", true)->values = variants;
+    profile.option<ConfigOptionFloats>("outer_wall_speed", true)->values = {30., 60., 90., 120.};
+    profile.option<ConfigOptionFloats>("default_acceleration", true)->values = {500., 1000., 1500., 2000.};
+    profile.option<ConfigOptionFloats>("nozzle_diameter", true)->values = {0.4, 0.6, 0.8, 1.0};
+    profile.option<ConfigOptionFloats>("retraction_length", true)->values = {0.5, 1., 1.5, 2.};
+    profile.option<ConfigOptionInts>("nozzle_temperature", true)->values = {200, 210, 220, 230};
+    profile.option<ConfigOptionFloats>("filament_max_volumetric_speed", true)->values = {10., 20., 30., 40.};
+    profile.option<ConfigOptionInts>("filament_map", true)->values = {1, 2, 3, 4};
+    profile.option<ConfigOptionBool>("share_process_settings", true)->value = true;
+    DynamicPrintConfig slicing = profile;
+    slicing.apply_shared_process_settings();
+    for (size_t tool = 0; tool < 4; ++tool) {
+        DYNAMIC_SECTION("Only process values are shared for tool " << tool + 1) {
+            REQUIRE_THAT(slicing.option<ConfigOptionFloats>("outer_wall_speed")->get_at(tool), Catch::Matchers::WithinAbs(30., 0.0001));
+            REQUIRE_THAT(slicing.option<ConfigOptionFloats>("default_acceleration")->get_at(tool), Catch::Matchers::WithinAbs(500., 0.0001));
+            REQUIRE_THAT(profile.option<ConfigOptionFloats>("outer_wall_speed")->get_at(tool), Catch::Matchers::WithinAbs(30. * (tool + 1), 0.0001));
+        }
+    }
+    for (const char* key : {"print_extruder_id", "print_extruder_variant", "nozzle_diameter", "retraction_length",
+                            "nozzle_temperature", "filament_max_volumetric_speed", "filament_map"}) {
+        DYNAMIC_SECTION("Independent hardware, filament or mapping option " << key) {
+            REQUIRE(slicing.option(key)->serialize() == profile.option(key)->serialize());
+        }
+    }
+    profile.option<ConfigOptionBool>("share_process_settings")->value = false;
+    profile.apply_shared_process_settings();
+    REQUIRE_THAT(profile.option<ConfigOptionFloats>("outer_wall_speed")->get_at(3), Catch::Matchers::WithinAbs(120., 0.0001));
+}
+
+TEST_CASE("Shared process settings default off and belong to saved print profiles", "[Config][ProcessVariants][SharedProcess]")
+{
+    const auto* definition = print_config_def.get("share_process_settings");
+    REQUIRE(definition != nullptr);
+    REQUIRE_FALSE(static_cast<const ConfigOptionBool*>(definition->default_value.get())->value);
+    bool saved_with_process = false;
+    for (const auto& key : Preset::print_options())
+        saved_with_process |= key == "share_process_settings";
+    REQUIRE(saved_with_process);
+    PrintConfig config;
+    REQUIRE_FALSE(config.share_process_settings.value);
+}
+
+
+TEST_CASE("Process tool synchronization copies saved first-layer and outer-wall speeds", "[Config][ProcessSync]")
+{
+    DynamicPrintConfig profile = DynamicPrintConfig::full_print_config();
+    profile.option<ConfigOptionFloats>("initial_layer_speed")->values = {50., 61., 72., 83.};
+    profile.option<ConfigOptionFloats>("initial_layer_infill_speed")->values = {105., 116., 127., 138.};
+    profile.option<ConfigOptionFloats>("outer_wall_speed")->values = {200., 211., 222., 233.};
+    profile.option<ConfigOptionFloats>("inner_wall_speed")->values = {500., 400., 300., 200.};
+    const DynamicPrintConfig saved = profile;
+    const t_config_option_keys page{"initial_layer_speed", "initial_layer_infill_speed", "outer_wall_speed", "inner_wall_speed"};
+    for (int source = 0; source < 4; ++source) {
+        for (int target = 0; target < 4; ++target) {
+            if (source == target) continue;
+            DYNAMIC_SECTION("Saved source tool " << source << " to tool " << target) {
+                REQUIRE(profile.diff(saved).empty());
+                const auto changes = GUI::process_tool_sync_changes(profile, page, source, target);
+                REQUIRE(changes.keys().size() == page.size());
+                DynamicPrintConfig copied = profile;
+                copied.apply(changes);
+                for (const auto& key : page) {
+                    const auto* before = profile.option<ConfigOptionFloats>(key);
+                    const auto* after = copied.option<ConfigOptionFloats>(key);
+                    for (int tool = 0; tool < 4; ++tool)
+                        REQUIRE_THAT(after->get_at(tool), Catch::Matchers::WithinAbs(before->get_at(tool == target ? source : tool), 0.000001));
+                }
+                REQUIRE(copied.option("layer_height")->serialize() == profile.option("layer_height")->serialize());
+                REQUIRE(profile.diff(saved).empty());
+                REQUIRE(GUI::process_tool_sync_changes(copied, page, source, target).empty());
+            }
+        }
+    }
+}
+
+TEST_CASE("Process page synchronization excludes hardware, filament, mapping and invalid indices", "[Config][ProcessSync]")
+{
+    DynamicPrintConfig profile = DynamicPrintConfig::full_print_config();
+    profile.option<ConfigOptionFloats>("outer_wall_speed")->values = {200., 150., 100., 50.};
+    profile.option<ConfigOptionInts>("print_extruder_id")->values = {1, 2, 3, 4};
+    profile.option<ConfigOptionStrings>("print_extruder_variant")->values = std::vector<std::string>(4, "Direct Drive Standard");
+    profile.option<ConfigOptionFloats>("nozzle_diameter")->values = {0.4, 0.4, 0.8, 0.8};
+    profile.option<ConfigOptionInts>("nozzle_temperature")->values = {210, 220, 230, 240};
+    profile.option<ConfigOptionInts>("filament_map")->values = {4, 3, 2, 1};
+    const t_config_option_keys keys{"outer_wall_speed", "print_extruder_id", "print_extruder_variant",
+        "nozzle_diameter", "nozzle_temperature", "filament_map", "share_process_settings", "unknown_option"};
+    const auto changes = GUI::process_tool_sync_changes(profile, keys, 0, 3);
+    REQUIRE(changes.keys() == t_config_option_keys{"outer_wall_speed"});
+    DynamicPrintConfig copied = profile;
+    copied.apply(changes);
+    for (const auto& key : keys) {
+        if (key != "outer_wall_speed" && profile.option(key))
+            REQUIRE(copied.option(key)->serialize() == profile.option(key)->serialize());
+    }
+    REQUIRE(GUI::process_tool_sync_changes(profile, keys, -1, 0).empty());
+    REQUIRE(GUI::process_tool_sync_changes(profile, keys, 0, -1).empty());
+    REQUIRE(GUI::process_tool_sync_changes(profile, keys, 0, 0).empty());
+    REQUIRE(GUI::process_tool_sync_changes(profile, {}, 0, 3).empty());
+}
+
+TEST_CASE("Process synchronization retains nozzle and drive compatibility", "[Config][ProcessSync]")
+{
+    const std::vector<int> nozzles{nvtStandard, nvtHighFlow, nvtHybrid, nvtStandard, nvtHighFlow, nvtHybrid};
+    const std::vector<int> drives{etDirectDrive, etDirectDrive, etDirectDrive, etBowden, etBowden, etBowden};
+    REQUIRE(GUI::process_tool_sync_targets(6, 0, nozzles, drives, nvtStandard) == std::vector<int>{2});
+    REQUIRE(GUI::process_tool_sync_targets(6, 1, nozzles, drives, nvtHighFlow) == std::vector<int>{2});
+    REQUIRE(GUI::process_tool_sync_targets(6, 2, nozzles, drives, nvtStandard) == std::vector<int>{0});
+    REQUIRE(GUI::process_tool_sync_targets(6, 2, nozzles, drives, nvtHighFlow) == std::vector<int>{1});
+    REQUIRE(GUI::process_tool_sync_targets(6, 5, nozzles, drives, nvtStandard) == std::vector<int>{3});
+    REQUIRE(GUI::process_tool_sync_targets(6, 5, nozzles, drives, nvtHighFlow) == std::vector<int>{4});
+}
+
+TEST_CASE("Process synchronization rejects inactive and incomplete tool layouts", "[Config][ProcessSync]")
+{
+    const std::vector<int> nozzles(12, nvtStandard);
+    const std::vector<int> drives(12, etDirectDrive);
+    REQUIRE(GUI::process_tool_sync_targets(3, 0, nozzles, drives, nvtStandard) == std::vector<int>{1, 2});
+    REQUIRE(GUI::process_tool_sync_targets(3, 3, nozzles, drives, nvtStandard).empty());
+    REQUIRE(GUI::process_tool_sync_targets(12, -1, nozzles, drives, nvtStandard).empty());
+    REQUIRE(GUI::process_tool_sync_targets(12, 12, nozzles, drives, nvtStandard).empty());
+    REQUIRE(GUI::process_tool_sync_targets(0, 0, nozzles, drives, nvtStandard).empty());
+    REQUIRE(GUI::process_tool_sync_targets(12, 0, {}, drives, nvtStandard).empty());
+    REQUIRE(GUI::process_tool_sync_targets(12, 0, nozzles, {}, nvtStandard).empty());
+    REQUIRE(GUI::process_tool_sync_targets(12, 0, std::vector<int>(8, nvtStandard), drives, nvtStandard).empty());
+}
+
+TEST_CASE("Saved process copying supports every configured source and destination through twelve tools", "[Config][ProcessSync]")
+{
+    for (int count : {2, 3, 4, 5, 6, 8, 12}) {
+        for (int source = 0; source < count; ++source) {
+            for (int target = 0; target < count; ++target) {
+                if (source == target)
+                    continue;
+                DYNAMIC_SECTION(count << " tools, source " << source << ", destination " << target) {
+                    DynamicPrintConfig config;
+                    std::vector<double> speeds;
+                    for (int i = 0; i < count; ++i)
+                        speeds.push_back(20. + i * 10.);
+                    config.option<ConfigOptionFloats>("outer_wall_speed", true)->values = speeds;
+                    const auto changes = GUI::process_tool_sync_changes(config, {"outer_wall_speed"}, source, target);
+                    REQUIRE(changes.keys() == t_config_option_keys{"outer_wall_speed"});
+                    config.apply(changes);
+                    for (int i = 0; i < count; ++i)
+                        REQUIRE_THAT(config.option<ConfigOptionFloats>("outer_wall_speed")->get_at(i),
+                                     Catch::Matchers::WithinAbs(speeds[i == target ? source : i], 0.000001));
+                    std::vector<int> expected;
+                    for (int i = 0; i < count; ++i)
+                        if (i != source)
+                            expected.push_back(i);
+                    REQUIRE(GUI::process_tool_sync_targets(count, source, std::vector<int>(count, nvtStandard),
+                        std::vector<int>(count, etDirectDrive), nvtStandard) == expected);
+                }
+            }
+        }
+    }
+}
+
+TEST_CASE("Process copying uses mapped variant slots and pads missing destination columns", "[Config][ProcessSync]")
+{
+    DynamicPrintConfig config;
+    config.option<ConfigOptionInts>("print_extruder_id", true)->values = {1, 1, 2, 2};
+    config.option<ConfigOptionStrings>("print_extruder_variant", true)->values = {
+        "Direct Drive Standard", "Direct Drive High Flow", "Direct Drive Standard", "Direct Drive High Flow"};
+    config.option<ConfigOptionFloats>("outer_wall_speed", true)->values = {40., 80., 45., 90.};
+    const int source = config.get_index_for_extruder(1, "print_extruder_id", etDirectDrive, nvtHighFlow, "print_extruder_variant");
+    const int target = config.get_index_for_extruder(2, "print_extruder_id", etDirectDrive, nvtHighFlow, "print_extruder_variant");
+    REQUIRE(source == 1);
+    REQUIRE(target == 3);
+    config.apply(GUI::process_tool_sync_changes(config, {"outer_wall_speed"}, source, target));
+    const std::vector<double> mapped_expected{40., 80., 45., 80.};
+    for (size_t i = 0; i < mapped_expected.size(); ++i)
+        REQUIRE_THAT(config.option<ConfigOptionFloats>("outer_wall_speed")->get_at(i), Catch::Matchers::WithinAbs(mapped_expected[i], 0.000001));
+    config.option<ConfigOptionFloats>("outer_wall_speed")->values = {40., 80.};
+    config.apply(GUI::process_tool_sync_changes(config, {"outer_wall_speed"}, source, target));
+    const std::vector<double> padded_expected{40., 80., 40., 80.};
+    for (size_t i = 0; i < padded_expected.size(); ++i)
+        REQUIRE_THAT(config.option<ConfigOptionFloats>("outer_wall_speed")->get_at(i), Catch::Matchers::WithinAbs(padded_expected[i], 0.000001));
+    REQUIRE(config.option<ConfigOptionInts>("print_extruder_id")->values == std::vector<int>{1, 1, 2, 2});
+}
+
+TEST_CASE("One process copy operation retains all selected destination changes", "[Config][ProcessSync]")
+{
+    DynamicPrintConfig config;
+    config.option<ConfigOptionFloats>("outer_wall_speed", true)->values = {40., 50., 60., 70.};
+    config.option<ConfigOptionFloats>("initial_layer_speed", true)->values = {15., 20., 25., 30.};
+    DynamicConfig changes;
+    for (int target : {1, 2, 3})
+        changes = GUI::process_tool_sync_changes(config, {"outer_wall_speed", "initial_layer_speed"}, 0, target, std::move(changes));
+    config.apply(changes);
+    for (size_t target = 0; target < 4; ++target) {
+        REQUIRE_THAT(config.option<ConfigOptionFloats>("outer_wall_speed")->get_at(target), Catch::Matchers::WithinAbs(40., 0.000001));
+        REQUIRE_THAT(config.option<ConfigOptionFloats>("initial_layer_speed")->get_at(target), Catch::Matchers::WithinAbs(15., 0.000001));
+    }
+}
+
+TEST_CASE("A single-column process expands to four identical tools without losing existing speeds", "[Config][ProcessVariants][SharedProcess]")
+{
+    DynamicPrintConfig printer;
+    printer.option<ConfigOptionStrings>("extruder_variant_list", true)->values = std::vector<std::string>(4, "Direct Drive Standard");
+    DynamicPrintConfig process;
+    process.option<ConfigOptionInts>("print_extruder_id", true)->values = {1};
+    process.option<ConfigOptionStrings>("print_extruder_variant", true)->values = {"Direct Drive Standard"};
+    process.option<ConfigOptionFloats>("outer_wall_speed", true)->values = {45.};
+    ensure_process_variant_columns(process, printer);
+    REQUIRE(process.option<ConfigOptionInts>("print_extruder_id")->values == std::vector<int>{1, 2, 3, 4});
+    const auto* speeds = process.option<ConfigOptionFloats>("outer_wall_speed");
+    REQUIRE(speeds->size() == 4);
+    for (double speed : speeds->values)
+        REQUIRE_THAT(speed, Catch::Matchers::WithinAbs(45., 0.0001));
+    process.option<ConfigOptionFloats>("outer_wall_speed")->values[2] = 75.;
+    ensure_process_variant_columns(process, printer);
+    REQUIRE_THAT(speeds->get_at(2), Catch::Matchers::WithinAbs(75., 0.0001));
+}
+
+TEST_CASE("Process columns and synchronization follow the configured tool count beyond four", "[Config][ProcessSync]")
+{
+    for (int count : {2,3,4,5,6,8,12}) {
+        DYNAMIC_SECTION("Configured tool count " << count) {
+            DynamicPrintConfig printer, process;
+            printer.option<ConfigOptionStrings>("extruder_variant_list", true)->values = std::vector<std::string>(count, "Direct Drive Standard");
+            process.option<ConfigOptionInts>("print_extruder_id", true)->values = {1};
+            process.option<ConfigOptionStrings>("print_extruder_variant", true)->values = {"Direct Drive Standard"};
+            process.option<ConfigOptionFloats>("outer_wall_speed", true)->values = {200.};
+            process.option<ConfigOptionFloats>("initial_layer_speed", true)->values = {50.};
+            ensure_process_variant_columns(process, printer);
+            REQUIRE(process.option<ConfigOptionInts>("print_extruder_id")->size() == size_t(count));
+            process.option<ConfigOptionFloats>("outer_wall_speed")->values.back() = 99.;
+            process.option<ConfigOptionFloats>("initial_layer_speed")->values.back() = 25.;
+            const auto changes = GUI::process_tool_sync_changes(process, {"outer_wall_speed", "initial_layer_speed"}, 0, count-1);
+            REQUIRE(changes.keys().size() == 2);
+            process.apply(changes);
+            REQUIRE_THAT(process.option<ConfigOptionFloats>("outer_wall_speed")->get_at(count-1), Catch::Matchers::WithinAbs(200., 0.000001));
+            REQUIRE_THAT(process.option<ConfigOptionFloats>("initial_layer_speed")->get_at(count-1), Catch::Matchers::WithinAbs(50., 0.000001));
+            REQUIRE(process.option<ConfigOptionFloats>("outer_wall_speed")->size() == size_t(count));
+        }
+    }
+}
+
+TEST_CASE("Process speed copying reaches every configured destination through twelve tools", "[Config][ProcessSync][ThroughTwelve]")
+{
+    const int count = GENERATE(2, 6, 8, 12);
+    CAPTURE(count);
+    DynamicPrintConfig printer, profile;
+    printer.option<ConfigOptionStrings>("extruder_variant_list", true)->values.assign(count, "Direct Drive Standard");
+    profile.option<ConfigOptionInts>("print_extruder_id", true)->values = {1};
+    profile.option<ConfigOptionStrings>("print_extruder_variant", true)->values = {"Direct Drive Standard"};
+    const t_config_option_keys page{"initial_layer_speed", "initial_layer_infill_speed", "outer_wall_speed"};
+    for (const auto& key : page)
+        profile.option<ConfigOptionFloats>(key, true)->values = {30.};
+    ensure_process_variant_columns(profile, printer);
+    const auto mapping = profile.option<ConfigOptionInts>("print_extruder_id")->values;
+    const auto variants = profile.option<ConfigOptionStrings>("print_extruder_variant")->values;
+    REQUIRE(mapping.size() == size_t(count));
+    for (int tool = 0; tool < count; ++tool)
+        REQUIRE(profile.get_index_for_extruder(tool + 1, "print_extruder_id", etDirectDrive,
+                                               nvtStandard, "print_extruder_variant") == tool);
+    for (size_t k = 0; k < page.size(); ++k) {
+        auto& speeds = profile.option<ConfigOptionFloats>(page[k])->values;
+        REQUIRE(speeds.size() == size_t(count));
+        for (int tool = 0; tool < count; ++tool)
+            speeds[tool] = 30. + 50. * k + tool;
+    }
+    profile.option<ConfigOptionFloats>("nozzle_diameter", true)->values.assign(count, 0.4);
+    profile.option<ConfigOptionInts>("nozzle_temperature", true)->values.assign(count, 215);
+    profile.option<ConfigOptionFloats>("top_surface_speed", true)->values.assign(count, 24.);
+    for (int source = 0; source < count; ++source) {
+        for (int target = 0; target < count; ++target) {
+            if (source == target)
+                continue;
+            CAPTURE(source, target);
+            const auto changes = GUI::process_tool_sync_changes(profile, page, source, target);
+            REQUIRE(changes.keys().size() == page.size());
+            DynamicPrintConfig copied = profile;
+            copied.apply(changes);
+            for (const auto& key : page) {
+                for (int tool = 0; tool < count; ++tool) {
+                    const double expected = profile.option<ConfigOptionFloats>(key)->get_at(tool == target ? source : tool);
+                    REQUIRE_THAT(copied.option<ConfigOptionFloats>(key)->get_at(tool), Catch::Matchers::WithinAbs(expected, 0.000001));
+                }
+            }
+            REQUIRE(copied.option<ConfigOptionInts>("print_extruder_id")->values == mapping);
+            REQUIRE(copied.option<ConfigOptionStrings>("print_extruder_variant")->values == variants);
+            for (const char* key : {"nozzle_diameter", "nozzle_temperature", "top_surface_speed"})
+                REQUIRE(*copied.option(key) == *profile.option(key));
+            REQUIRE(GUI::process_tool_sync_changes(copied, page, source, target).empty());
+        }
+    }
+}
+
+TEST_CASE("Process synchronization offers every compatible active tool through twelve tools", "[Config][ProcessSync]")
+{
+    const int count = GENERATE(1, 2, 4, 6, 8, 12);
+    CAPTURE(count);
+    const std::vector<int> nozzles(count, nvtStandard);
+    const std::vector<int> drives(count, etDirectDrive);
+    for (int source = 0; source < count; ++source) {
+        CAPTURE(source);
+        const auto targets = GUI::process_tool_sync_targets(count, source, nozzles, drives, nvtStandard);
+        std::vector<int> expected;
+        for (int target = 0; target < count; ++target)
+            if (target != source)
+                expected.push_back(target);
+        REQUIRE(targets == expected);
+    }
+}
+
+
+TEST_CASE("Process comparison includes all saved differences in an eight-column four-tool project", "[Config][ProcessSync]")
+{
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    ConfigSubstitutionContext substitutions(ForwardCompatibilitySubstitutionRule::Disable);
+    std::map<std::string, std::string> metadata;
+    std::string reason;
+    REQUIRE(config.load_from_json(std::string(TEST_DATA_DIR) + "/process_sync_four_tools.json", substitutions, true, metadata, reason) == 0);
+    REQUIRE(reason.empty());
+    const DynamicPrintConfig saved = config;
+    std::vector<int> slots;
+    for (int tool = 1; tool <= 4; ++tool)
+        slots.push_back(config.get_index_for_extruder(tool, "print_extruder_id", etDirectDrive, nvtStandard, "print_extruder_variant"));
+    REQUIRE(slots == std::vector<int>{0, 2, 4, 6});
+    const auto candidates = GUI::process_tool_sync_candidates(config, slots, 0);
+    REQUIRE_FALSE(candidates.empty());
+    REQUIRE(config.diff(saved).empty());
+    for (const char* key : {"initial_layer_speed", "initial_layer_infill_speed", "outer_wall_speed", "default_acceleration"})
+        REQUIRE(candidates.has(key));
+    REQUIRE_FALSE(candidates.has("top_solid_infill_flow_ratio"));
+    REQUIRE_THAT(config.option<ConfigOptionFloats>("initial_layer_speed")->get_at(0), Catch::Matchers::WithinAbs(75., 0.000001));
+    REQUIRE_THAT(config.option<ConfigOptionFloats>("outer_wall_speed")->get_at(0), Catch::Matchers::WithinAbs(250., 0.000001));
+    DynamicConfig changes;
+    for (std::size_t column = 1; column < slots.size(); ++column)
+        for (const auto& key : candidates.keys())
+            changes = GUI::process_tool_sync_changes(config, {key}, slots[0], slots[column], std::move(changes));
+    config.apply(changes);
+    for (const auto& key : print_options_with_variant) {
+        if (key == "print_extruder_id" || key == "print_extruder_variant")
+            continue;
+        const auto* before = dynamic_cast<const ConfigOptionVectorBase*>(saved.option(key));
+        const auto* after = dynamic_cast<const ConfigOptionVectorBase*>(config.option(key));
+        REQUIRE(before != nullptr);
+        REQUIRE(after != nullptr);
+        const auto original = before->vserialize();
+        const auto copied = after->vserialize();
+        for (int slot : slots)
+            REQUIRE(copied.at(slot < int(copied.size()) ? slot : 0) == original.at(slots[0]));
+        for (int slot : {1, 3, 5, 7})
+            REQUIRE(copied.at(slot < int(copied.size()) ? slot : 0) == original.at(slot < int(original.size()) ? slot : 0));
+    }
+    for (const auto& key : saved.keys())
+        if (!candidates.has(key))
+            REQUIRE(*config.option(key) == *saved.option(key));
+    REQUIRE(GUI::process_tool_sync_candidates(config, slots, 0).empty());
+}
+
+TEST_CASE("Process comparisons handle missing columns and invalid sources without changing configuration", "[Config][ProcessSync]")
+{
+    DynamicPrintConfig config;
+    config.option<ConfigOptionFloats>("outer_wall_speed", true)->values = {40., 75.};
+    config.option<ConfigOptionFloats>("default_acceleration", true)->values = {1000., 2000.};
+    config.option<ConfigOptionInts>("print_extruder_id", true)->values = {1, 1, 2, 2};
+    const DynamicPrintConfig saved = config;
+    REQUIRE(GUI::process_tool_sync_candidates(config, {}, 0).empty());
+    REQUIRE(GUI::process_tool_sync_candidates(config, {0, 2}, 2).empty());
+    REQUIRE(GUI::process_tool_sync_candidates(config, {-1, 2}, 0).empty());
+    REQUIRE(GUI::process_tool_sync_candidates(config, {0, 0}, 0).empty());
+    const auto candidates = GUI::process_tool_sync_candidates(config, {1, 3}, 0);
+    REQUIRE(candidates.keys() == t_config_option_keys{"default_acceleration", "outer_wall_speed"});
+    const auto* values = dynamic_cast<const ConfigOptionVectorBase*>(candidates.option("outer_wall_speed"));
+    REQUIRE(values != nullptr);
+    REQUIRE(values->size() == 4);
+    REQUIRE(values->vserialize().at(3) == "40");
+    REQUIRE(config.diff(saved).empty());
+}
+
+TEST_CASE("Whole-process comparison copies speed jerk and flow settings from any source column", "[Config][ProcessSync]")
+{
+    const std::size_t source_column = GENERATE(0u, 1u, 2u, 3u);
+    const std::vector<int> slots{0, 2, 4, 6};
+    DynamicPrintConfig config;
+    for (const char* key : {"initial_layer_speed", "default_jerk", "top_solid_infill_flow_ratio"})
+        config.option<ConfigOptionFloats>(key, true)->values = {1., 2., 3., 4., 5., 6., 7., 8.};
+    const auto candidates = GUI::process_tool_sync_candidates(config, slots, source_column);
+    REQUIRE(candidates.keys().size() == 3);
+    DynamicConfig changes;
+    for (std::size_t column = 0; column < slots.size(); ++column)
+        if (column != source_column)
+            changes = GUI::process_tool_sync_changes(config, candidates.keys(), slots[source_column], slots[column], std::move(changes));
+    config.apply(changes);
+    for (const auto& key : candidates.keys()) {
+        const auto* value = config.option<ConfigOptionFloats>(key);
+        for (int slot : slots)
+            REQUIRE_THAT(value->get_at(slot), Catch::Matchers::WithinAbs(slots[source_column] + 1., 0.000001));
+        for (int slot : {1, 3, 5, 7})
+            REQUIRE_THAT(value->get_at(slot), Catch::Matchers::WithinAbs(slot + 1., 0.000001));
+    }
+    REQUIRE(GUI::process_tool_sync_candidates(config, slots, source_column).empty());
+}
+
+TEST_CASE("Four-tool project copies preserve unselected values in every direction and destination subset", "[Config][ProcessSync][CopyDirections]")
+{
+    const int source = GENERATE(0, 1, 2, 3);
+    const NozzleVolumeType variant = GENERATE(nvtStandard, nvtHighFlow);
+    for (unsigned mask = 1; mask < 16; ++mask) {
+        if ((mask & (1u << source)) != 0)
+            continue;
+        DYNAMIC_SECTION("Source " << source + 1 << ", variant " << int(variant) << ", destination mask " << mask) {
+            DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+            ConfigSubstitutionContext substitutions(ForwardCompatibilitySubstitutionRule::Disable);
+            std::map<std::string, std::string> metadata;
+            std::string reason;
+            REQUIRE(config.load_from_json(std::string(TEST_DATA_DIR) + "/process_sync_four_tools.json", substitutions, true, metadata, reason) == 0);
+            REQUIRE(reason.empty());
+            config.option<ConfigOptionEnumsGeneric>("nozzle_volume_type")->values.assign(4, int(variant));
+            const auto targets = GUI::process_tool_sync_targets(4, source,
+                config.option<ConfigOptionEnumsGeneric>("nozzle_volume_type")->values,
+                config.option<ConfigOptionEnumsGeneric>("extruder_type")->values, variant);
+            REQUIRE(targets.size() == 3);
+            REQUIRE(std::find(targets.begin(), targets.end(), source) == targets.end());
+            const DynamicPrintConfig saved = config;
+            std::vector<int> slots;
+            for (int tool = 1; tool <= 4; ++tool)
+                slots.push_back(config.get_index_for_extruder(tool, "print_extruder_id", etDirectDrive, variant, "print_extruder_variant"));
+            const int offset = variant == nvtHighFlow ? 1 : 0;
+            REQUIRE(slots == std::vector<int>{offset, offset + 2, offset + 4, offset + 6});
+            const auto candidates = GUI::process_tool_sync_candidates(config, slots, source);
+            DynamicConfig changes;
+            // The dialog returns selected cells by setting and then destination column.
+            for (const auto& key : candidates.keys())
+                for (int target = 0; target < 4; ++target)
+                    if ((mask & (1u << target)) != 0)
+                        changes = GUI::process_tool_sync_changes(config, {key}, slots[source], slots[target], std::move(changes));
+            config.apply(changes);
+            for (const auto& key : print_options_with_variant) {
+                if (key == "print_extruder_id" || key == "print_extruder_variant")
+                    continue;
+                const auto* before = dynamic_cast<const ConfigOptionVectorBase*>(saved.option(key));
+                const auto* after = dynamic_cast<const ConfigOptionVectorBase*>(config.option(key));
+                REQUIRE(before != nullptr);
+                REQUIRE(after != nullptr);
+                const auto original = before->vserialize();
+                const auto copied = after->vserialize();
+                if (original.empty()) {
+                    REQUIRE(copied.empty());
+                    continue;
+                }
+                for (int slot = 0; slot < 8; ++slot) {
+                    const auto target = std::find(slots.begin(), slots.end(), slot);
+                    const bool selected = target != slots.end() && (mask & (1u << (target - slots.begin()))) != 0;
+                    const int expected_slot = selected ? slots[source] : slot;
+                    REQUIRE(copied.at(slot < int(copied.size()) ? slot : 0) == original.at(expected_slot < int(original.size()) ? expected_slot : 0));
+                }
+            }
+            for (const auto& key : saved.keys())
+                if (!changes.has(key))
+                    REQUIRE(*config.option(key) == *saved.option(key));
+            std::vector<int> selected_slots{slots[source]};
+            for (int target = 0; target < 4; ++target)
+                if ((mask & (1u << target)) != 0)
+                    selected_slots.push_back(slots[target]);
+            REQUIRE(GUI::process_tool_sync_candidates(config, selected_slots, 0).empty());
+        }
+    }
 }

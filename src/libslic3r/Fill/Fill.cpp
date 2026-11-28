@@ -1,3 +1,4 @@
+#include <optional>
 #include <algorithm>
 #include <assert.h>
 #include <regex>
@@ -19,6 +20,8 @@
 #include "../Geometry.hpp"
 #include "../Layer.hpp"
 #include "../Print.hpp"
+#include "../Nonplanar/CurvedTopsSurface.hpp"
+#include "../Nonplanar/Repair.hpp"
 #include "../PrintConfig.hpp"
 #include "../Surface.hpp"
 
@@ -49,6 +52,7 @@
 #include "libslic3r/Slicing.hpp"
 #include "libslic3r/SurfaceCollection.hpp"
 
+#include "libslic3r/WaveOverhangs/WaveOverhangs.hpp"
 namespace Slic3r::FillAdaptive { struct Octree; }
 namespace Slic3r::FillLightning { class Generator; }
 
@@ -81,6 +85,41 @@ namespace Slic3r {
 // - *Z and ! control repetition and one-time execution of tokens across layers.
 // - If the template contains no metalanguage symbols, it is treated as a simple comma-separated list of angles repeated by modulo.
 // - Returns angle in radians for the requested layer_id. 0° aligns with +X; fillers may internally rotate as needed.
+static void mark_fill_provenance(ExtrusionEntity *entity, const Surface &surface, size_t layer_id)
+{
+    auto mark = [&surface, layer_id](ExtrusionPath &path) {
+        path.nonplanar_source = surface.is_nonplanar();
+        path.distance_to_top = surface.is_nonplanar() ? surface.distance_to_top : -1.f;
+        path.source_layer_id = surface.source_layer_id != size_t(-1) ? surface.source_layer_id : layer_id;
+        path.source_surface_id = surface.source_surface_id;
+        if (path.source_path_id == 0)
+            path.source_path_id = next_nonplanar_path_id();
+    };
+    if (auto *path = dynamic_cast<ExtrusionPath*>(entity))
+        mark(*path);
+    else if (auto *loop = dynamic_cast<ExtrusionLoop*>(entity))
+        for (ExtrusionPath &path : loop->paths) mark(path);
+    else if (auto *multi = dynamic_cast<ExtrusionMultiPath*>(entity))
+        for (ExtrusionPath &path : multi->paths) mark(path);
+    else if (auto *collection = dynamic_cast<ExtrusionEntityCollection*>(entity))
+        for (ExtrusionEntity *child : collection->entities) mark_fill_provenance(child, surface, layer_id);
+}
+
+static void tag_wave_overhang_floor_recursive(ExtrusionEntity *ent, int8_t distance)
+{
+    if (!ent) return;
+    auto stamp = [distance](ExtrusionPath &p) {
+        p.wave_overhang_floor = true;
+        p.wave_overhang_floor_distance = distance;
+    };
+    if (auto *path = dynamic_cast<ExtrusionPath*>(ent))         { stamp(*path); }
+    else if (auto *loop = dynamic_cast<ExtrusionLoop*>(ent))    { for (ExtrusionPath &p : loop->paths) stamp(p); }
+    else if (auto *mp = dynamic_cast<ExtrusionMultiPath*>(ent)) { for (ExtrusionPath &p : mp->paths) stamp(p); }
+    else if (auto *coll = dynamic_cast<ExtrusionEntityCollection*>(ent)) {
+        for (ExtrusionEntity *child : coll->entities)
+            tag_wave_overhang_floor_recursive(child, distance);
+    }
+}
 double calculate_infill_rotation_angle(const PrintObject* object,
                                        size_t             layer_id,
                                        const double&      fixed_infill_angle,
@@ -317,6 +356,8 @@ struct SurfaceFillParams
     bool gyroid_optimized = false;
 
     // For TPMS: grade the density from the surface to the interior of the object.
+	int 			nonplanar_surface_id = -1;
+	float 			nonplanar_shell_offset = -1.f;
     AdaptiveInfillMode     adaptive_infill_mode          = AdaptiveInfillMode::Disabled;
     float                adaptive_infill_interior_density  = 0.f;
     AdaptiveInfillGradient adaptive_infill_gradient = AdaptiveInfillGradient::Linear;
@@ -330,6 +371,8 @@ struct SurfaceFillParams
     // Orca: forced print order of surface fill loops/fragments for center-based patterns.
     SurfaceFillOrder fill_order = SurfaceFillOrder::Default;
 
+    bool wave_overhang_floor = false;
+    int8_t wave_overhang_floor_distance = 0;
 	bool operator<(const SurfaceFillParams &rhs) const {
 #define RETURN_COMPARE_NON_EQUAL(KEY) if (this->KEY < rhs.KEY) return true; if (this->KEY > rhs.KEY) return false;
 #define RETURN_COMPARE_NON_EQUAL_TYPED(TYPE, KEY) if (TYPE(this->KEY) < TYPE(rhs.KEY)) return true; if (TYPE(this->KEY) > TYPE(rhs.KEY)) return false;
@@ -374,6 +417,10 @@ struct SurfaceFillParams
         RETURN_COMPARE_NON_EQUAL(separated_infills);
 		RETURN_COMPARE_NON_EQUAL_TYPED(unsigned, fill_order);
 
+		RETURN_COMPARE_NON_EQUAL(nonplanar_surface_id);
+		RETURN_COMPARE_NON_EQUAL(nonplanar_shell_offset);
+		RETURN_COMPARE_NON_EQUAL_TYPED(unsigned, wave_overhang_floor);
+		RETURN_COMPARE_NON_EQUAL_TYPED(int, wave_overhang_floor_distance);
 		return false;
 	}
 
@@ -403,12 +450,16 @@ struct SurfaceFillParams
                 this->infill_overhang_angle   == rhs.infill_overhang_angle   &&
                 this->center_of_surface_pattern == rhs.center_of_surface_pattern &&
                 this->separated_infills       == rhs.separated_infills &&
-                this->gyroid_optimized        == rhs.gyroid_optimized        &&
+                this->gyroid_optimized        == rhs.gyroid_optimized &&
+                this->nonplanar_surface_id == rhs.nonplanar_surface_id &&
+                this->nonplanar_shell_offset == rhs.nonplanar_shell_offset        &&
                 this->adaptive_infill_mode           == rhs.adaptive_infill_mode           &&
                 this->adaptive_infill_interior_density   == rhs.adaptive_infill_interior_density   &&
                 this->adaptive_infill_gradient  == rhs.adaptive_infill_gradient  &&
                 this->smooth_factor           == rhs.smooth_factor           &&
-                this->fill_order              == rhs.fill_order;
+                this->fill_order              == rhs.fill_order &&
+                this->wave_overhang_floor     == rhs.wave_overhang_floor &&
+                this->wave_overhang_floor_distance == rhs.wave_overhang_floor_distance;
 	}
 };
 
@@ -914,6 +965,48 @@ void split_solid_surface(size_t layer_id, const SurfaceFill &fill, ExPolygons &n
 #endif
 }
 
+static std::optional<double> auto_top_angle(const LayerRegion &layerm, int surface_id, std::optional<double> level)
+{
+    const double       spacing = layerm.flow(frTopSolidInfill).spacing();
+    for (const NonplanarSurface &surface : layerm.nonplanar_surfaces()) {
+        if (surface.stable_id != surface_id)
+            continue;
+        const std::vector<double> angles = auto_top_angles(surface, level, spacing);
+        int rung = 0;
+        if (const Nonplanar::RepairHints *hints = layerm.layer()->object()->nonplanar_repair())
+            if (const auto it = hints->top_angle_rungs.find(surface_id); it != hints->top_angle_rungs.end())
+                rung = it->second;
+        if (rung < int(angles.size()))
+            return angles[size_t(rung)];
+        return std::nullopt;
+    }
+    return std::nullopt;
+}
+
+static std::optional<double> level_shell_angle(const LayerRegion &layerm, int surface_id)
+{
+    for (const NonplanarSurface &surface : layerm.nonplanar_surfaces()) {
+        if (surface.stable_id != surface_id)
+            continue;
+        double c = 0., s = 0., total = 0.;
+        for (const auto &[id, facet] : surface.mesh) {
+            const Vec3d a(facet.vertex[0].x, facet.vertex[0].y, facet.vertex[0].z), b(facet.vertex[1].x, facet.vertex[1].y, facet.vertex[1].z),
+                        d(facet.vertex[2].x, facet.vertex[2].y, facet.vertex[2].z);
+            const Vec3d n = (b - a).cross(d - a);
+            const double slope = n.head<2>().norm();
+            if (slope <= 0.)
+                continue;
+            const double phi = 2. * std::atan2(n.y(), n.x());
+            c += 0.5 * slope * std::cos(phi);
+            s += 0.5 * slope * std::sin(phi);
+            total += 0.5 * slope;
+        }
+        if (total <= 0. || std::hypot(c, s) < 0.5 * total)
+            return std::nullopt;
+        return 0.5 * std::atan2(s, c) + 0.5 * M_PI;
+    }
+    return std::nullopt;
+}
 std::vector<SurfaceFill> group_fills(const Layer &layer, LockRegionParam &lock_param)
 {
 	std::vector<SurfaceFill> surface_fills;
@@ -969,10 +1062,19 @@ std::vector<SurfaceFill> group_fills(const Layer &layer, LockRegionParam &lock_p
                     params.infill_complete_top = region_config.infill_complete_top;
                 }
 
-                if (surface.is_solid()) {
+                if (surface.is_nonplanar()) {
+                    if (surface.surface_type == stTopNonplanar)
+                        params.pattern = nonplanar_top_monotonic(region_config) ? ipMonotonic : ipRectilinear;
+                    else
+                        params.pattern = level_shell_angle(layerm, surface.source_surface_id) ? ipRectilinear : ipConcentric;
+                    params.density = 100.f;
+                } else if (surface.is_solid()) {
                     if (surface.is_external() && !is_bridge) {
                         if (surface.is_top()) {
-                            params.pattern = region_config.top_surface_pattern.value;
+                            const bool mid = (region_config.zaa_enabled && region_config.zaa_mid_layer_slice) || layer.object()->curved_fallback_zaa();
+                            const bool flat = mid && !layer.zaa_flat_tops.empty() &&
+                                area(intersection_ex(ExPolygons{ surface.expolygon }, layer.zaa_flat_tops)) >= 0.9 * surface.expolygon.area();
+                            params.pattern = mid && !flat ? ipConcentric : region_config.top_surface_pattern.value;
                             params.density = float(region_config.top_surface_density);
                             if (params.density <= 0.0f) continue;
                         } else { // Surface is bottom
@@ -982,6 +1084,36 @@ std::vector<SurfaceFill> group_fills(const Layer &layer, LockRegionParam &lock_p
                     } else if (surface.is_solid_infill()) {
                         params.pattern = region_config.internal_solid_infill_pattern.value;
                         params.density = 100.f;
+                        if (WaveOverhangs::enabled(region_config, *layer.object())
+                            && region_config.wave_overhang_floor_use_hilbert.value
+                            && !layer.wave_overhang_shadow_polygons.empty()) {
+                            const int floor_layers       = std::max(0, region_config.wave_overhang_floor_layers.value);
+                            const int hilbert_layers_cfg = std::max(0, region_config.wave_overhang_floor_hilbert_layers.value);
+                            const int hilbert_cap = (hilbert_layers_cfg > 0)
+                                ? std::min(hilbert_layers_cfg, floor_layers)
+                                : floor_layers;
+                            if (hilbert_cap > 0) {
+                                int k = -1;
+                                const Layer *cur = &layer;
+                                for (int d = 1; d <= hilbert_cap; ++d) {
+                                    cur = cur->lower_layer;
+                                    if (!cur) break;
+                                    if (!cur->wave_overhang_floor_polygons.empty()) {
+                                        k = d;
+                                        break;
+                                    }
+                                }
+                                if (k >= 1 && k <= hilbert_cap) {
+                                    Polygons surf_polys = to_polygons(surface);
+                                    if (!intersection(surf_polys, layer.wave_overhang_shadow_polygons).empty()) {
+                                        params.pattern = ipHilbertCurve;
+                                        params.density = float(std::clamp(region_config.wave_overhang_floor_hilbert_density.value, 1, 100));
+                                        params.wave_overhang_floor = true;
+                                        params.wave_overhang_floor_distance = static_cast<int8_t>(std::min(k, 127));
+                                    }
+                                }
+                            }
+                        }
                     } else {
                         if (region_config.top_surface_pattern == ipMonotonic || region_config.top_surface_pattern == ipMonotonicLine)
                             params.pattern = ipMonotonic;
@@ -1068,6 +1200,26 @@ std::vector<SurfaceFill> group_fills(const Layer &layer, LockRegionParam &lock_p
                 params.bridge_angle = float(surface.bridge_angle);
 
                 // ORCA: Align infill angle to model
+                if (surface.is_nonplanar()) {
+                    if (surface.source_surface_id < 0 || surface.distance_to_top < 0)
+                        throw_nonplanar_internal(nonplanar_location(layer.print_z, layer.id()),
+                            "fill surface without target surface or shell offset", layer.object()->id().id);
+                    params.nonplanar_surface_id   = surface.source_surface_id;
+                    params.nonplanar_shell_offset = surface.distance_to_top;
+                    const double             direction = region_config.nonplanar_top_direction.value;
+                    const std::optional<double> level  = level_shell_angle(layerm, surface.source_surface_id);
+                    const std::optional<double> top    = surface.surface_type != stTopNonplanar ? std::nullopt :
+                                                         direction >= 0.  ? std::optional<double>(Geometry::deg2rad(direction)) :
+                                                         direction <= -2. ? auto_top_angle(layerm, surface.source_surface_id, level) :
+                                                                            std::nullopt;
+                    if (const std::optional<double> angle = top ? top : level) {
+                        params.angle       = float(*angle);
+                        params.fixed_angle = true;
+                    }
+                } else {
+                    params.nonplanar_surface_id   = -1;
+                    params.nonplanar_shell_offset = -1.f;
+                }
                 float align_offset = 0.f;
                 if (region_config.align_infill_direction_to_model) {
                     auto m = layer.object()->trafo().matrix();
@@ -1254,6 +1406,8 @@ std::vector<SurfaceFill> group_fills(const Layer &layer, LockRegionParam &lock_p
 	        	}
 	        if (internal_solid_fill == nullptr) {
 	        	// Produce another solid fill.
+		        params.nonplanar_surface_id   = -1;
+		        params.nonplanar_shell_offset = -1.f;
 		        params.extruder 	 = layerm.region().extruder(frSolidInfill);
                 const auto top_pattern = layerm.region().config().top_surface_pattern;
                 if(top_pattern == ipMonotonic || top_pattern == ipMonotonicLine)
@@ -1396,7 +1550,7 @@ void Layer::make_fills(const FillAdaptive::RegionOctrees* fill_octrees, FillLigh
         f->layer_id = this->id();
         {
             const auto &rcfg = m_regions[surface_fill.region_id]->region().config();
-            f->dont_alternate_fill_direction = rcfg.zaa_enabled && rcfg.zaa_dont_alternate_fill_direction;
+            f->dont_alternate_fill_direction = (rcfg.zaa_enabled || this->object()->curved_fallback_zaa()) && rcfg.zaa_dont_alternate_fill_direction;
         }
         f->z 		= this->print_z;
         f->angle 	= surface_fill.params.angle;
@@ -1496,6 +1650,8 @@ void Layer::make_fills(const FillAdaptive::RegionOctrees* fill_octrees, FillLigh
         }
 		if (surface_fill.params.pattern == ipGrid)
 			params.can_reverse = false;
+		auto &dst_entities = m_regions[surface_fill.region_id]->fills.entities;
+		const size_t wo_floor_dst_size_before = dst_entities.size();
 		for (ExPolygon& expoly : surface_fill.expolygons) {
 
             // Orca: Reuse the body box and octree used for bridge anchoring, resetting them for each surface.
@@ -1537,9 +1693,18 @@ void Layer::make_fills(const FillAdaptive::RegionOctrees* fill_octrees, FillLigh
                     params.density = 1.0f - (1.0f - elefant_density) * (elefant_layers - (f->layer_id - 1)) / elefant_layers; // Reverse calculation - The higher layer number means the higher density. Counting starts from the second layer.
             }
             // make fill
+            ExtrusionEntitiesPtr &region_fills = m_regions[surface_fill.region_id]->fills.entities;
+            const size_t fills_begin = region_fills.size();
 			f->fill_surface_extrusion(&surface_fill.surface,
 				params,
-				m_regions[surface_fill.region_id]->fills.entities);
+				region_fills);
+            for (size_t i = fills_begin; i < region_fills.size(); ++ i)
+                mark_fill_provenance(region_fills[i], surface_fill.surface, this->id());
+		}
+		if (surface_fill.params.wave_overhang_floor) {
+			const int8_t dist = surface_fill.params.wave_overhang_floor_distance;
+			for (size_t i = wo_floor_dst_size_before; i < dst_entities.size(); ++i)
+				tag_wave_overhang_floor_recursive(dst_entities[i], dist);
 		}
     }
 
@@ -1630,7 +1795,7 @@ Polylines Layer::generate_sparse_infill_polylines_for_anchoring(const FillAdapti
         f->layer_id = this->id() - this->object()->get_layer(0)->id(); // We need to subtract raft layers.
         {
             const auto &rcfg = m_regions[surface_fill.region_id]->region().config();
-            f->dont_alternate_fill_direction = rcfg.zaa_enabled && rcfg.zaa_dont_alternate_fill_direction;
+            f->dont_alternate_fill_direction = (rcfg.zaa_enabled || this->object()->curved_fallback_zaa()) && rcfg.zaa_dont_alternate_fill_direction;
         }
         f->z        = this->print_z;
         f->angle    = surface_fill.params.angle;
@@ -1834,6 +1999,7 @@ void Layer::make_ironing()
     FillParams 			fill_params;
     fill_params.density 	 = 1.;
     fill_params.monotonic    = true;
+    fill_params.extrusion_role = erIroning;
     InfillPattern         f_pattern = ipRectilinear;
     std::unique_ptr<Fill> f         = std::unique_ptr<Fill>(Fill::new_from_type(f_pattern));
     f->set_bounding_box(this->object()->bounding_box());
@@ -1843,7 +2009,8 @@ void Layer::make_ironing()
 	for (size_t i = 0; i < by_extruder.size();) {
 		// Find span of regions equivalent to the ironing operation.
 		IroningParams &ironing_params = by_extruder[i];
-        f->dont_alternate_fill_direction = ironing_params.layerm->region().config().zaa_enabled && ironing_params.layerm->region().config().zaa_dont_alternate_fill_direction;
+        f->dont_alternate_fill_direction = (ironing_params.layerm->region().config().zaa_enabled || this->object()->curved_fallback_zaa()) &&
+                                          ironing_params.layerm->region().config().zaa_dont_alternate_fill_direction;
 		// Create the filler object.
 		if( f_pattern != ironing_params.pattern )
 		{
@@ -1853,6 +2020,7 @@ void Layer::make_ironing()
             f->layer_id = this->id();
             f->z        = this->print_z;
             f->overlap  = 0;
+            fill_params.fill_order = f_pattern == ipArchimedeanChords ? SurfaceFillOrder::Outward : SurfaceFillOrder::Default;
 		}
 
 		size_t j = i;

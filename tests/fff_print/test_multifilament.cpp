@@ -468,25 +468,6 @@ TEST_CASE("Brim waits for its assigned filament when another prints first", "[Mu
 }
 
 // 0-based tool indices extruding under the ";TYPE:" marker of `feature`.
-static std::set<int> tools_for_feature(const std::string& gcode, std::string_view feature)
-{
-    std::set<int> tools;
-    int  current_tool = 0;
-    bool in_feature   = false;
-    GCodeReader reader;
-    reader.parse_buffer(gcode, [&](GCodeReader& self, const GCodeReader::GCodeLine& line) {
-        const std::string cmd(line.cmd());
-        if (cmd.size() >= 2 && cmd[0] == 'T' && std::isdigit((unsigned char)cmd[1]))
-            current_tool = std::stoi(cmd.substr(1));
-        else if (cmd.empty() && line.comment().substr(0, 5) == "TYPE:")
-            in_feature = line.comment().substr(5) == feature;
-        // Toolchange purges extrude in place under the previous feature's marker.
-        else if (in_feature && line.extruding(self) && line.dist_XY(self) > 0)
-            tools.insert(current_tool);
-    });
-    return tools;
-}
-
 // Choosing the filament of one infill or surface must not move the others off "Default", the object's filament.
 TEST_CASE("Infill and surfaces left on Default print with the object filament", "[MultiFilament]")
 {
@@ -2634,6 +2615,47 @@ TEST_CASE("A physical_extruder_map entry outside the nozzle range still exports"
         CHECK(gcode.find("; CONFIG_BLOCK_END") != std::string::npos);
         CHECK(gcode.find("; EXECUTABLE_BLOCK_END") != std::string::npos);
     }
+}
+
+TEST_CASE("Sharing process settings changes process columns without changing four-tool filament routing", "[MultiFilament][SharedProcess]")
+{
+    DynamicPrintConfig config = multifilament_config(4);
+    config.set_deserialize_strict({
+        {"nozzle_diameter", "0.4,0.4,0.4,0.4"},
+        {"printer_extruder_id", "1,2,3,4"},
+        {"print_extruder_id", "1,2,3,4"},
+        {"filament_map", "1,2,3,4"},
+        {"outer_wall_speed", "20,35,50,65"},
+        {"extruder_printable_height", "0,0,0,0"},
+        {"share_process_settings", "0"},
+    });
+    config.option<ConfigOptionStrings>("printer_extruder_variant", true)->values = std::vector<std::string>(4, "Direct Drive Standard");
+    config.option<ConfigOptionStrings>("print_extruder_variant", true)->values = std::vector<std::string>(4, "Direct Drive Standard");
+    config.option<ConfigOptionEnumsGeneric>("extruder_type", true)->values = {etDirectDrive, etDirectDrive, etDirectDrive, etDirectDrive};
+    config.option<ConfigOptionEnumsGeneric>("nozzle_volume_type", true)->values = {nvtStandard, nvtStandard, nvtStandard, nvtStandard};
+    config.option<ConfigOptionStrings>("extruder_variant_list", true)->values = std::vector<std::string>(4, "Direct Drive Standard");
+    size_flush_to_nozzles(config);
+    Print print;
+    Model model;
+    init_print({cube(20)}, print, model, config);
+    const std::vector<double> independent_speeds{20., 35., 50., 65.};
+    for (size_t tool = 0; tool < independent_speeds.size(); ++tool)
+        REQUIRE_THAT(print.default_region_config().outer_wall_speed.get_at(tool), Catch::Matchers::WithinAbs(independent_speeds[tool], 0.0001));
+    REQUIRE(print.config().filament_map_2.values == std::vector<int>{0, 1, 2, 3});
+    REQUIRE(print.config().filament_map.values == std::vector<int>{1, 2, 3, 4});
+    config.set_deserialize_strict({{"share_process_settings", "1"}, {"gcode_comments", "1"}});
+    print.apply(model, config);
+    REQUIRE(print.config().filament_map_2.values == std::vector<int>{0, 1, 2, 3});
+    for (size_t tool = 0; tool < 4; ++tool)
+        REQUIRE_THAT(print.default_region_config().outer_wall_speed.get_at(tool), Catch::Matchers::WithinAbs(20., 0.0001));
+    REQUIRE(print.config().filament_map.values == std::vector<int>{1, 2, 3, 4});
+    REQUIRE(print.config().nozzle_diameter.size() == 4);
+    config.set_deserialize_strict({{"share_process_settings", "0"}});
+    print.apply(model, config);
+    REQUIRE(print.config().filament_map_2.values == std::vector<int>{0, 1, 2, 3});
+    REQUIRE(print.config().filament_map.values == std::vector<int>{1, 2, 3, 4});
+    for (size_t tool = 0; tool < independent_speeds.size(); ++tool)
+        REQUIRE_THAT(print.default_region_config().outer_wall_speed.get_at(tool), Catch::Matchers::WithinAbs(independent_speeds[tool], 0.0001));
 }
 
 // ---------------------------------------------------------------------------

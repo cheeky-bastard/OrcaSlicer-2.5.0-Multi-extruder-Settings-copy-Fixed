@@ -436,4 +436,17 @@ src/slic3r/GUI/PostProcessor.cpp
 src/slic3r/GUI/TaskManager.cpp
 src/slic3r/GUI/Widgets/ProgressDialog.hpp
 src/slic3r/GUI/Widgets/StepCtrl.cpp
+src/libslic3r/Nonplanar/AutoMode.cpp
+src/libslic3r/Nonplanar/Calibration.cpp
+src/libslic3r/Nonplanar/ConformalLayers.cpp
+src/libslic3r/Nonplanar/DeformSlice.cpp
+src/libslic3r/Nonplanar/HeadEnvelope.cpp
+src/libslic3r/Nonplanar/LayerFieldOpt.cpp
+src/libslic3r/Nonplanar/Multiplanar.cpp
+src/libslic3r/Nonplanar/NativePrint.cpp
+src/libslic3r/Nonplanar/OrientationField.cpp
+src/libslic3r/Nonplanar/Report.cpp
+src/libslic3r/Nonplanar/Rests.cpp
+src/libslic3r/Nonplanar/RotaryRouter.cpp
+src/libslic3r/Nonplanar/Validate.cpp
 src/slic3r/GUI/Widgets/WebViewHostDialog.cpp

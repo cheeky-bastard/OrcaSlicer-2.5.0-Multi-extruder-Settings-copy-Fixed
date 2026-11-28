@@ -1,0 +1,32 @@
+# Changelog
+
+## Current upstream integration — experimental
+
+- Update the actual source base to Orca main cefc5e474e0f (2.6.0-dev), preserving upstream and prior fork history.
+- Adapt non-planar project painting, cooling, G-code processing, collision checks and preview integration to the updated code.
+- Retain upstream painted modifiers, outer-wall retraction and newer prime-tower behavior alongside the non-planar fixes.
+- Use current upstream dependency recipes, including OpenSSL 3.5.9, curl 8.23.0 and the Python audit-hook correction.
+- Keep the automation client on the fork's configuration and session paths.
+- Fix the imported math helper's Clang conversion diagnostic and Windows CI path-length failures.
+- Include updated dependency notices in the platform packages.
+- Track custom-script Z moves from the current position, including relative tool-change lifts, units and coordinate resets.
+- Keep explicit post-toolchange position restores through cooling; track relative XYZ so a real descent is not removed as a zero-length move.
+- Record the actual build revision in non-planar G-code metadata.
+- Include upstream co-extruded color-picker support and the Bambu H3C connection-crash correction.
+- Extend slicing regressions to cover the updated upstream behavior; retain the 2.5.2 branch as a fallback.
+
+## 2.5.2 non-planar integration — experimental
+
+- Port PancakeSlicer non-planar slicing to the standard Orca interface, disabled by default.
+- Add a conditional Non-planar tab with grouped, mode-dependent parameters.
+- Support per-feature filament assignments on independent fixed-XYZ toolchangers.
+- Resolve percentage widths and curved finishing widths using the mapped nozzle.
+- Correct curved simplification units to preserve walls, infill and bead metadata.
+- Correct height-band/prime-tower scheduling and retain printable-area validation.
+- Correct worker-thread self-cancellation during clearance repair and fallback.
+- Add a selectable-head clearance outline and preview toggle with live profile refresh.
+- Carry over multi-extruder process comparison/copy fixes.
+- Include PancakeSlicer PR104 and PR120 extrusion corrections; use PR123 as a design reference.
+- Add fork-specific packaging identities, platform build/test workflows, draft releases and source/checksum assets.
+
+See README.md for scope, validation limits and links to original contributions.

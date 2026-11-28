@@ -9,6 +9,7 @@
 #include "GCodeWriter.hpp"
 #include "GCode/BeltKinematics.hpp"
 #include "Layer.hpp"
+#include "Nonplanar/CurvedTopsSchedule.hpp"
 #include "Point.hpp"
 #include "PlaceholderParser.hpp"
 #include "PrintConfig.hpp"
@@ -18,6 +19,14 @@
 #include "GCode/FanMover.hpp"
 #include "GCode/RetractWhenCrossingPerimeters.hpp"
 #include "GCode/SpiralVase.hpp"
+#include "GCode/ConformalCooling.hpp"
+#include "GCode/ConformalEmit.hpp"
+#include "GCode/ConformalTravel.hpp"
+#include "GCode/ClearanceVerifier.hpp"
+#include "Nonplanar/HeadEnvelope.hpp"
+#include "Nonplanar/HeightField.hpp"
+#include "Nonplanar/Wave.hpp"
+#include "Nonplanar/ShellSeams.hpp"
 #include "GCode/ToolOrdering.hpp"
 #include "GCode/WipeTower.hpp"
 #include "GCode/SeamPlacer.hpp"
@@ -34,13 +43,16 @@
 #include "GCode/TimelapsePosPicker.hpp"
 #include "libslic3r_version.h"
 
+#include <algorithm>
 #include <cstddef>
+#include <functional>
 #include <limits>
 #include <cstdio>
 #include <array>
 #include <cstdlib>
 #include <memory>
 #include <map>
+#include <unordered_map>
 #include <unordered_map>
 #include <optional>
 #include <set>
@@ -53,7 +65,8 @@
 #include "Polyline.hpp"
 #include "BeltBrim.hpp"
 
-namespace Slic3r { class ExtrusionEntityCollection; }
+namespace Slic3r { class ExtrusionEntityCollection; class ZRivetPlugPath; }
+namespace Slic3r::Nonplanar { struct ConformalPatch; }
 
 namespace Slic3r {
 
@@ -159,7 +172,10 @@ public:
 
 private:
     WipeTowerIntegration& operator=(const WipeTowerIntegration&);
+    std::string prepare_nonplanar_visit(GCode &gcodegen, const WipeTower::ToolChangeResult &tcr,
+                                       const Point &start, double &z) const;
     std::string append_tcr(GCode &gcodegen, const WipeTower::ToolChangeResult &tcr, int new_extruder_id, double z = -1.) const;
+    void record_nonplanar_material(GCode &gcodegen, const WipeTower::ToolChangeResult &tcr, double z) const;
     Polyline generate_path_to_wipe_tower(const Point &start_pos, const Point &end_pos, const BoundingBox &avoid_polygon, const Polygons &bed_polygons) const;
     std::string append_tcr2(GCode &gcodegen, const WipeTower::ToolChangeResult &tcr, int new_extruder_id, double z = -1.) const;
     std::string travel_to_tower_gap(GCode &gcodegen, const Point &route_start, const Point &start_wipe_pos) const;
@@ -254,12 +270,13 @@ public:
         m_toolchange_count(0),
         m_nominal_z(0.)
         {}
-    virtual ~GCode() = default;
+    virtual ~GCode();
 
 public:
     // throws std::runtime_exception on error,
     // throws CanceledException through print->throw_if_canceled().
-    void            do_export(Print* print, const char* path, GCodeProcessorResult* result = nullptr, ThumbnailsGeneratorCallback thumbnail_cb = nullptr);
+    void            do_export(Print* print, const char* path, GCodeProcessorResult* result = nullptr, ThumbnailsGeneratorCallback thumbnail_cb = nullptr,
+                              bool retain_raw_positions = false);
     void            export_layer_filaments(GCodeProcessorResult* result);
     //BBS: set offset for gcode writer
     void set_gcode_offset(double x, double y) { m_writer.set_xy_offset(x, y); m_processor.set_xy_offset(x, y);}
@@ -305,7 +322,8 @@ public:
     void            set_layer_count(unsigned int value) { m_layer_count = value; }
     void            apply_print_config(const PrintConfig &print_config);
 
-    std::string     travel_to(const Point& point, ExtrusionRole role, std::string comment, double z = DBL_MAX);
+    std::string     travel_to(const Point& point, ExtrusionRole role, std::string comment, double z = DBL_MAX, const ExtrusionPath *native_target = nullptr);
+    bool            needs_zmove(const Polyline &travel, double target_z);
     bool            needs_retraction(const Polyline& travel, ExtrusionRole role, LiftType& lift_type);
     std::string     retract(bool toolchange = false, bool is_last_retraction = false, LiftType lift_type = LiftType::NormalLift, bool apply_instantly = false, ExtrusionRole role = erNone);
     // extra_retract forwards a PETG pre-extrusion over-extrusion; default 0 -> identical to the plain deretract.
@@ -577,6 +595,9 @@ protected:
                              const std::vector<const ExtrusionEntity*>& region_perimeters = {},
                              const Point*                               start_point       = nullptr,
                              const WipeInwardSupport*                   wipe_support      = nullptr);
+    void        start_at_upper_seam(const Layer &layer, ExtrusionPath &run) const;
+    std::string extrude_raised_walls(const Print &print, const std::vector<LayerToPrint> &layers, unsigned int extruder_id,
+                                     size_t single_object_instance_idx);
     std::string extrude_multi_path(const ExtrusionMultiPath& multipath, const std::string& description = "", double speed = -1.);
     std::string extrude_path(const ExtrusionPath& path, const std::string& description = "", double speed = -1.);
 
@@ -657,11 +678,56 @@ protected:
 		// For sequential print, the instance of the object to be printing has to be defined.
 		const size_t                     				 single_object_instance_idx);
 
+    std::string     extrude_curved_tops(const Print &print, const std::vector<ObjectByExtruder::Island::Region> &by_region);
     std::string     extrude_perimeters(const Print& print, const std::vector<ObjectByExtruder::Island::Region>& by_region, bool is_first_layer, bool is_infill_first, bool unsupported_loops_only = false);
     std::string     extrude_infill(const Print& print, const std::vector<ObjectByExtruder::Island::Region>& by_region, bool ironing);
+    std::string     extrude_z_rivet_plug(const ZRivetPlugPath &plug);
     std::string     extrude_support(const ExtrusionEntityCollection& support_fills, const ExtrusionRole support_extrusion_role);
 
     // Farthest-point timelapse: find the extrusion point farthest from camera (0,0)
+    std::string     extrude_conformal_patches(const Print &print, const std::vector<LayerToPrint> &layers, unsigned int extruder_id,
+                                              size_t single_object_instance_idx, bool before = false);
+    double          tower_layer_z() const;
+    std::string     extrude_conformal_path(const ExtrusionPathConformal &path, const std::string &description,
+                                           const std::function<Vec2d(const Vec2d &)> &surface_gradient = {},
+                                           const ExtrusionPathConformal *next = nullptr,
+                                           const std::function<Vec2d(const Vec2d &)> &slope_gradient = {});
+    bool            conformal_in_band(const ExtrusionPathConformal *prev, const ExtrusionPathConformal *path) const;
+    bool            conformal_short_hop(const ExtrusionPathConformal &path, const ExtrusionPathConformal *next, Vec3d &to);
+    bool            conformal_keep_primed(ExtrusionRole from, const ExtrusionPathConformal *next,
+                                         const ExtrusionPathConformal *prev = nullptr);
+    std::string     extrude_multiplanar_chunk(const Nonplanar::ConformalPatch &patch);
+    std::string     extrude_field_patch(const Nonplanar::ConformalPatch &patch);
+    std::string     travel_above_nonplanar(const Polyline &travel, const std::string &comment, double z);
+    void            emit_conformal_moves(std::string &gcode, const ExtrusionPathConformal &path, double e_per_mm,
+                                         double speed, const std::string &speed_marker, const std::string &description);
+    std::string     wipe_conformal_path();
+    Nonplanar::PressureAdvance conformal_pressure_advance() const;
+    std::string     surface_travel(const Vec3d &to, bool from_on_bead, bool to_on_bead, bool in_band, const std::string &comment,
+                                   double clearance = -1., const Vec2d &via = Vec2d::Constant(std::numeric_limits<double>::quiet_NaN()));
+    std::string     conformal_retract();
+    std::function<double(const Vec3d &, const Vec3d &)> nozzle_clearance();
+    double          conformal_clearance(bool lift = true);
+    bool            conformal_lift_enforced(ExtrusionRole role) const;
+    double          nonplanar_repair_lift() const;
+    void            ensure_material_columns(const ExtrusionPath &path);
+    std::string     rotary_move_safely(const ToolPose *target, const JointPose *seed = nullptr);
+    bool            rotary_at_home() const;
+    std::string     rotary_hop(const ToolPose *target, const JointPose *seed = nullptr);
+    std::string     rotary_local_hop(const ToolPose &target, bool straighten = false);
+    void            clamp_table_tilt(std::vector<Nonplanar::ConformalPoint> &points);
+    std::string     rotary_turn_on_spot(const ToolPose &target);
+    const Nonplanar::HeadEnvelope &nonplanar_head();
+    double          nonplanar_hop();
+    double          conformal_max_speed_z() const;
+    double          conformal_segment_rate() const;
+    void            nonplanar_pass_start(const ExPolygons &footprint, bool ironing);
+    std::string     nonplanar_pass_hold(const ExtrusionPathConformal *next);
+    std::string     nonplanar_patch_end();
+    double          nonplanar_travel_z(const Vec2d *from = nullptr, const Vec2d *to = nullptr, bool nozzle_only = false);
+    bool            nonplanar_travel_clear(const Polyline &travel, double z, bool short_travel);
+    bool            below_conformal_material() const
+    { return m_material_columns && m_nonplanar_ceiling > std::min(m_nominal_z, m_writer.get_position().z()) + EPSILON; }
     void compute_farthest_point(const std::vector<LayerToPrint> &layers, int most_used_extruder,
                                 const std::map<std::pair<const SupportLayer *, ExtrusionRole>, unsigned int> &support_filaments);
     // Requires an active filament.
@@ -822,6 +888,8 @@ protected:
     const std::string& instance_name(const PrintInstance &instance);
     std::string _encode_label_ids_to_base64(std::vector<size_t> ids);
     // ORCA: Add support for role based fan speed control
+    std::string object_exclude_start(const PrintInstance &inst);
+    std::string object_exclude_end(const PrintInstance &inst);
     std::array<bool, ExtrusionRole::erCount> m_is_role_based_fan_on;
     std::array<int, ExtrusionRole::erCount>  m_role_based_fan_marker_layer;
     // Markers for the Pressure Equalizer to recognize the extrusion type.
@@ -853,6 +921,38 @@ protected:
     float                               m_last_height{ 0.0f };
     float                               m_last_layer_z{ 0.0f };
     float                               m_max_layer_z{ 0.0f };
+    double                              m_nonplanar_ceiling{ 0. };
+    std::unique_ptr<MaterialColumns>      m_material_columns;
+    std::unique_ptr<TableGuard>           m_table_guard;
+    size_t                                m_table_clamped = 0;
+    bool                                m_track_nonplanar_material{ false };
+    std::map<const PrintObject *, Nonplanar::WaveField> m_wave_fields;
+    bool m_conformal_lift { false };
+    std::vector<Nonplanar::ConformalPoint> m_conformal_points;
+    const Nonplanar::HeightField          *m_conformal_surface{ nullptr };
+    double                                 m_conformal_tolerance{ 0. };
+    std::function<Vec2d(const Vec2d &)>    m_conformal_gradient;
+    int                                    m_conformal_band_patch{ -1 };
+    bool                                   m_conformal_may_hang{ false };
+    const ExtrusionPathConformal          *m_conformal_prev{ nullptr };
+    bool                                   m_conformal_ramp{ false };
+    bool                                   m_conformal_open_end{ false };
+    bool                                   m_conformal_scored{ false };
+    bool                                   m_conformal_next_hold{ false };
+    bool                                   m_ordered_plan_layer{ false };
+    bool                                   m_conformal_scarf{ false };
+    std::map<unsigned int, Nonplanar::PressureAdvance> m_start_gcode_pa;
+    Nonplanar::PressureAdvance                         m_machine_start_pa;
+    std::unique_ptr<Nonplanar::PressureAdvanceTracker> m_conformal_pa_tracker;
+    Nonplanar::SupportSnapshot             m_np_support;
+    float                                  m_np_fan_level{ 0.f };
+    bool                                   m_conformal_on_bead{ false };
+    bool                                   m_conformal_primed{ false };
+    double                                 m_conformal_retract{ 0. };
+    double                                 m_conformal_prime{ 0. };
+    double                                 m_print_clock{ 0. };
+    Nonplanar::FreshBeads                  m_fresh_beads;
+    Nonplanar::HeadEnvelope                m_nonplanar_head;
     float                               m_last_width{ 0.0f };
     // Bedslinger mass model: cumulative printed mass at the previous layer change, used to derive
     // previous_layer_mass, the mass of the layer printed since then.
@@ -883,6 +983,41 @@ protected:
     void synchronize_toolchange_position(const ToolchangePositionState &before,
                                          const std::string             &emitted_gcode);
 
+    NonplanarHeightMap                  m_nonplanar_heights;
+    bool                                m_emitting_deferred{ false };
+    NonplanarClearanceModel             m_nonplanar_clearance;
+    bool                                m_nonplanar_printed_this_layer{ false };
+    bool                                m_last_native_curved{ false };
+    std::unordered_map<size_t, size_t>  m_path_task_ids;
+    struct DeferredExtrusion {
+        int                                     slot;
+        int                                     base;
+        double                                  z;
+        size_t                                  source_layer;
+        double                                  source_layer_z;
+        std::shared_ptr<ExtrusionEntity>        entity;
+        std::string                             description;
+        double                                  speed;
+        const PrintRegion                      *region;
+        unsigned int                            extruder;
+    };
+    std::map<const PrintObject*, NonplanarDeferral>                              m_nonplanar_deferral;
+    std::map<std::pair<const PrintObject*, size_t>, std::vector<DeferredExtrusion>> m_deferred_extrusions;
+    const NonplanarDeferral            *m_deferral_plan { nullptr };
+    std::pair<const PrintObject*, size_t> m_deferral_key { nullptr, 0 };
+    size_t                              m_deferral_layer_id { 0 };
+    const PrintRegion                  *m_current_region { nullptr };
+    bool                                m_force_safe_travel { false };
+    bool                                m_force_safe_travel_once { false };
+    bool                                m_loop_seam_placed { false };
+    bool                                m_slope_compensating { false };
+    bool                                defer_planar_material(const ExtrusionEntity &entity, const std::string &description,
+                                                              double speed, std::string &gcode, std::vector<ExtrusionPath> *curved_current = nullptr);
+    void                                queue_advanced_conformal(const Print &print);
+    std::string                         curved_level_marker(const Print &print, double z);
+    std::string                         emit_deferred_material(int slot, unsigned int extruder_id);
+    std::string                         emit_deferred_before_layer(unsigned int extruder_id);
+    std::string                         emit_deferred_after_layer(const PrintObject &print_object, unsigned int extruder_id);
     std::unique_ptr<CoolingBuffer>      m_cooling_buffer;
     std::unique_ptr<SpiralVase>         m_spiral_vase;
     std::unique_ptr<PressureEqualizer>  m_pressure_equalizer;
@@ -954,6 +1089,7 @@ protected:
     double   m_sub_layer_flow_ratio = 0.0;
     double   m_sub_layer_height     = 0.0;
     bool m_need_change_layer_lift_z = false;
+    double m_np_hold_z = 0.;
     int m_start_gcode_filament = -1;
     std::string m_filament_instances_code;
 
@@ -1001,6 +1137,7 @@ protected:
     ExtrusionPaths belt_cut_at_band_edges(const ExtrusionPath &path, std::vector<std::vector<double>> &uncut_line_lengths) const;
     // _extrude() of a path that stays in one band above the belt (see belt_cut_at_band_edges()).
     std::string _extrude_piece(const ExtrusionPath &path, const std::string &path_description, double speed);
+    ConfigOptionFloatsOrPercents overhang_speed_table(double ref_speed) const;
     // First point of the path in the slicing frame, for the per-point first-layer test.
     Vec3d path_slicing_point(const ExtrusionPath &path) const;
     // Flow in mm³ per mm the path is extruded with, after the flow ratios (the first layer's when `on_first_layer`).

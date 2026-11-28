@@ -93,6 +93,11 @@ struct ArrangePolygon {
     // Zero-based nozzle owning an exclusion obstacle; -1 means shared.
     int       bed_exclusion_extruder_id{ -1 };
     double    brim_width{ 0 };     // brim width
+    double    nonplanar_relief{ 0 };
+    double    nonplanar_start_z{ 0 };
+    double    occupied_top_z{ 0 };
+    coord_t   nonplanar_inflation{ 0 };
+    bool      nonplanar_inflation_capped{ false };
     std::string name;
 
     // If empty, any rotation is allowed (currently unsupported)

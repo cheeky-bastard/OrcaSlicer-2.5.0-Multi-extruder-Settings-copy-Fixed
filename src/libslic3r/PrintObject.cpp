@@ -1,13 +1,19 @@
+#include "Nonplanar/CurvedTopsSurface.hpp"
+#include "libslic3r/Nonplanar/Research.hpp"
+#include "Nonplanar/CurvedTopsContinuous.hpp"
+#include <cfloat>
 #include "ExPolygon.hpp"
 #include "Config.hpp"
 #include "Exception.hpp"
 #include "Line.hpp"
 #include "Flow.hpp"
 #include "Model.hpp"
+#include "ObjectID.hpp"
 #include "Point.hpp"
 #include "Polygon.hpp"
 #include "Polyline.hpp"
 #include "Print.hpp"
+#include "Nonplanar/Wave.hpp"
 #include "BeltTransform.hpp"
 
 #include "BoundingBox.hpp"
@@ -16,6 +22,41 @@
 #include "Geometry.hpp"
 #include "I18N.hpp"
 #include "Layer.hpp"
+#include "MeshBoolean.hpp"
+#include "Nonplanar/HeadEnvelope.hpp"
+#include "Nonplanar/RegionMask.hpp"
+#include "Nonplanar/RegionDetect.hpp"
+#include "Nonplanar/NativePrint.hpp"
+#include "Nonplanar/AutoMode.hpp"
+#include "GCode/ClearanceRepair.hpp"
+#include "Nonplanar/CurvedTopsAccess.hpp"
+#include "Nonplanar/CurvedTopsSchedule.hpp"
+#include "Nonplanar/OneShotField.hpp"
+#include "Nonplanar/NpField.hpp"
+#include "Nonplanar/ConformalBottom.hpp"
+#include "Nonplanar/ConformalIroning.hpp"
+#include "Nonplanar/AtomToolpath.hpp"
+#include "Nonplanar/ConformalShells.hpp"
+#include "Nonplanar/PatchTools.hpp"
+#include "Nonplanar/PlanarClip.hpp"
+#include "Nonplanar/Repair.hpp"
+#include "Nonplanar/CurvedTopsScaffold.hpp"
+#include "Nonplanar/CurvedTopsBoundary.hpp"
+#include "Nonplanar/Multiplanar.hpp"
+#include "Nonplanar/OrientationField.hpp"
+#include "Nonplanar/RotaryRouter.hpp"
+#include "Nonplanar/ConformalSupport.hpp"
+#include "Nonplanar/MultiplanarConfirm.hpp"
+#include "Nonplanar/Rests.hpp"
+#include "Nonplanar/ConformalVolume.hpp"
+#include "Nonplanar/SubLayerWalls.hpp"
+#include "Nonplanar/TopTexture.hpp"
+#include "Nonplanar/CurvedBridge.hpp"
+#include "Nonplanar/CurvedOverhang.hpp"
+#include "Nonplanar/DeformSlice.hpp"
+#include "Nonplanar/PatchTools.hpp"
+#include "Nonplanar/ShellBase.hpp"
+#include "Nonplanar/SpiralTop.hpp"
 #include "MutablePolygon.hpp"
 #include "PerimeterGenerator.hpp"
 #include "PrintBase.hpp"
@@ -84,6 +125,7 @@
 #include <Shiny/Shiny.h>
 #include <vector>
 #include <tbb/concurrent_unordered_map.h>
+#include "ExtrusionEntity.hpp"
 #include "ExtrusionEntityCollection.hpp"
 #include "Fill/FillBase.hpp"
 #include "Fill/Lightning/Generator.hpp"
@@ -91,6 +133,8 @@
 #include "TriangleMesh.hpp"
 #include "BeltBrim.hpp"
 
+#include "libslic3r/WaveOverhangs/WaveOverhangs.hpp"
+#include "ZRivets.hpp"
 namespace Slic3r { enum class EnforcerBlockerType : int8_t; }
 
 using namespace std::literals;
@@ -135,7 +179,8 @@ PrintObject::PrintObject(Print* print, ModelObject* model_object, const Transfor
     PrintObjectBaseWithState(print, model_object),
     m_trafo(trafo),
     // BBS
-    m_tree_support_preview_cache(nullptr)
+    m_tree_support_preview_cache(nullptr),
+    m_id(model_object->id().id)
 {
     // Compute centering offet to be applied to our meshes so that we work with smaller coordinates
     // requiring less bits to represent Clipper coordinates.
@@ -144,6 +189,7 @@ PrintObject::PrintObject(Print* print, ModelObject* model_object, const Transfor
 	// All the instances share the transformation matrix with the exception of translation in XY and rotation by Z,
 	// therefore a bounding box from 1st instance of a ModelObject is good enough for calculating the object center,
 	// snug height and an approximate bounding box in XY.
+    m_nonplanar_region_cache = std::make_shared<Nonplanar::RegionMaskCache>();
     BoundingBoxf3  bbox        = model_object->raw_bounding_box();
     Vec3d 		   bbox_center = bbox.center();
 
@@ -170,6 +216,7 @@ PrintObject::~PrintObject()
     if (m_shared_regions && -- m_shared_regions->m_ref_cnt == 0) delete m_shared_regions;
     clear_layers();
     clear_support_layers();
+    Nonplanar::forget_grounded_route(*this);
 }
 
 PrintBase::ApplyStatus PrintObject::set_instances(PrintInstances &&instances)
@@ -559,6 +606,10 @@ void PrintObject::make_perimeters()
     // but we don't generate any extra perimeter if fill density is zero, as they would be floating
     // inside the object - infill_only_where_needed should be the method of choice for printing
     // hollow objects
+    for (Layer *layer : m_layers) {
+        layer->wave_overhang_floor_polygons.clear();
+        layer->wave_overhang_covered_polygons.clear();
+    }
     for (size_t region_id = 0; region_id < this->num_printing_regions(); ++ region_id) {
         const PrintRegion &region = this->printing_region(region_id);
         //BBS: remove extra_perimeters, always false
@@ -644,7 +695,7 @@ void PrintObject::prepare_infill()
     if (! this->set_started(posPrepareInfill))
         return;
     m_print->set_status(25, L("Generating infill regions"));
-    if (m_typed_slices) {
+    if (m_typed_slices && !curved_tops_mode(m_config.nonplanar_mode.value)) {
         // To improve robustness of detect_surfaces_type() when reslicing (working with typed slices), see GH issue #7442.
         // The preceding step (perimeter generator) only modifies extra_perimeters and the extra perimeters are only used by discover_vertical_shells()
         // with more than a single region. If this step does not use Surface::extra_perimeters or Surface::extra_perimeters is always zero, it is safe
@@ -807,6 +858,14 @@ void PrintObject::prepare_infill()
     m_print->throw_if_canceled();
 
     // combine fill surfaces to honor the "infill every N layers" option
+    this->apply_wave_overhang_floor_layer_authority();
+    m_print->throw_if_canceled();
+
+    this->apply_wave_overhang_bridge_suppression();
+    m_print->throw_if_canceled();
+
+    this->tag_wave_overhang_perimeters();
+    m_print->throw_if_canceled();
     this->combine_infill();
     m_print->throw_if_canceled();
 
@@ -827,12 +886,47 @@ void PrintObject::prepare_infill()
     this->set_done(posPrepareInfill);
 }
 
+static void find_zaa_flat_tops(const PrintObject &object, const LayerPtrs &layers)
+{
+    bool mid = object.curved_fallback_zaa();
+    for (size_t region_id = 0; region_id < object.num_printing_regions(); ++region_id) {
+        const PrintRegionConfig &config = object.printing_region(region_id).config();
+        mid |= config.zaa_enabled && config.zaa_mid_layer_slice;
+    }
+    for (Layer *layer : layers)
+        layer->zaa_flat_tops.clear();
+    if (!mid || layers.empty())
+        return;
+    double             ground = 0.;
+    const TriangleMesh mesh   = object.object_frame_mesh(ground);
+    const float        z0     = mesh.bounding_box().min.z();
+    std::vector<Polygons> faces(layers.size());
+    for (const stl_triangle_vertex_indices &f : mesh.its.indices) {
+        const Vec3f &a = mesh.its.vertices[f[0]], &b = mesh.its.vertices[f[1]], &c = mesh.its.vertices[f[2]];
+        const Vec3f  n = (b - a).cross(c - a);
+        if (!(n.norm() > 0.f) || n.z() < 0.9999f * n.norm())
+            continue;
+        const double z  = (a.z() + b.z() + c.z()) / 3. - z0;
+        const auto   it = std::upper_bound(layers.begin(), layers.end(), z, [](double z, const Layer *l) { return z < l->slice_z; });
+        if (it == layers.begin())
+            continue;
+        faces[size_t(it - layers.begin()) - 1].emplace_back(Points{ Point::new_scale(a.x(), a.y()), Point::new_scale(b.x(), b.y()),
+                                                                    Point::new_scale(c.x(), c.y()) });
+    }
+    tbb::parallel_for(tbb::blocked_range<size_t>(0, layers.size()), [&](const tbb::blocked_range<size_t> &range) {
+        for (size_t k = range.begin(); k < range.end(); ++k)
+            if (!faces[k].empty())
+                layers[k]->zaa_flat_tops = offset_ex(union_(faces[k]), float(scale_(0.05)));
+    });
+}
 void PrintObject::infill()
 {
     // prerequisites
     this->prepare_infill();
 
     if (this->set_started(posInfill)) {
+        Nonplanar::prepare_vase_closure(*this);
+        find_zaa_flat_tops(*this, m_layers);
         m_print->set_status(35, L("Generating infill toolpath"));
 
         BOOST_LOG_TRIVIAL(debug) << "Filling layers in parallel - start";
@@ -845,6 +939,8 @@ void PrintObject::infill()
                 }
             }
         );
+        m_print->throw_if_canceled();
+        plan_z_rivets(*this);
         m_print->throw_if_canceled();
         BOOST_LOG_TRIVIAL(debug) << "Filling layers in parallel - end";
         /*  we could free memory now, but this would make this step not idempotent
@@ -879,17 +975,278 @@ bool PrintObject::precise_z_height() const
     return m_config.precise_z_height.value && !m_print->precise_z_height_overridden();
 }
 
-bool PrintObject::need_z_contouring() const
+void PrintObject::nonplanar_shells()
 {
-    size_t num_regions = this->num_printing_regions();
-    for (size_t region_id = 0; region_id < num_regions; region_id++) {
-        if (this->printing_region(region_id).config().zaa_enabled)
+    if (!this->set_started(posNonplanar))
+        return;
+    if (curved_tops_mode(m_config.nonplanar_mode.value))
+        this->project_nonplanar_surfaces();
+    const bool imported = !m_config.nonplanar_atom_toolpath.value.empty();
+    bool       enabled  = false;
+    for (size_t region_id = 0; region_id < this->num_printing_regions(); ++region_id)
+        enabled |= Nonplanar::top_shells_enabled(this->printing_region(region_id).config(), this->config()) ||
+                   Nonplanar::bottom_shells_enabled(this->printing_region(region_id).config(), this->config()) ||
+                   Nonplanar::full_conformal_thickness(this->printing_region(region_id).config(), *this) > 0. ||
+                   Nonplanar::overhangs_enabled(this->printing_region(region_id).config(), this->config()) ||
+                   Nonplanar::bridges_enabled(this->printing_region(region_id).config(), this->config());
+    enabled &= !imported && !m_auto_z_contouring;
+    auto record_apply_inputs = [this]() {
+        this->schedule_nonplanar_feature_tools();
+        m_conformal->layer_changes_filament = Nonplanar::layer_changes_filament(*this);
+        m_conformal->event_cuts             = Nonplanar::event_cuts(*this);
+        m_conformal->tool_changes           = Nonplanar::multi_as_single_tool_changes(*this);
+    };
+    if (!imported) {
+        auto routed = std::make_unique<Nonplanar::ConformalResult>();
+        if (Nonplanar::build_rotary_routes(*this, *routed, Nonplanar::RotaryRoute::Stage::Replace)) {
+            m_conformal = std::move(routed);
+            record_apply_inputs();
+            m_print->throw_if_canceled();
+            this->set_done(posNonplanar);
+            return;
+        }
+    }
+    if (m_native_field && m_config.nonplanar_atom_toolpath.value.empty()) {
+        m_print->set_status(40, L("Slicing native curved layers"));
+        for (Layer *layer : m_layers) {
+            layer->conformal_patches_before.clear();
+            layer->conformal_patches_after.clear();
+        }
+        m_conformal = std::make_unique<Nonplanar::ConformalResult>();
+        Nonplanar::build_native_patch(*this, m_native_field, *m_conformal);
+        record_apply_inputs();
+        m_print->throw_if_canceled();
+        this->set_done(posNonplanar);
+        return;
+    }
+    if (m_field && m_config.nonplanar_atom_toolpath.value.empty()) {
+        m_print->set_status(40, L("Slicing rotary curved layers"));
+        for (Layer *layer : m_layers) {
+            layer->conformal_patches_before.clear();
+            layer->conformal_patches_after.clear();
+        }
+        m_conformal = std::make_unique<Nonplanar::ConformalResult>();
+        Nonplanar::build_field_patch(*this, m_field, *m_conformal);
+        record_apply_inputs();
+        m_print->throw_if_canceled();
+        this->set_done(posNonplanar);
+        return;
+    }
+    if (m_multiplanar && m_config.nonplanar_atom_toolpath.value.empty()) {
+        m_print->set_status(40, L("Slicing multiplanar chunks"));
+        for (Layer *layer : m_layers) {
+            layer->conformal_patches_before.clear();
+            layer->conformal_patches_after.clear();
+        }
+        m_conformal = std::make_unique<Nonplanar::ConformalResult>();
+        Nonplanar::build_multiplanar_chunks(*this, *m_multiplanar, *m_conformal);
+        record_apply_inputs();
+        m_print->throw_if_canceled();
+        this->set_done(posNonplanar);
+        return;
+    }
+    std::string deform_refused;
+    if (Nonplanar::deform_slice_requested(*this)) {
+        m_print->set_status(40, L("Slicing curved layers"));
+        auto        conformal = std::make_unique<Nonplanar::ConformalResult>();
+        std::string why;
+        if (Nonplanar::build_deform_slice(*this, *conformal, &why)) {
+            if (!why.empty())
+                this->active_step_add_warning(PrintStateBase::WarningLevel::NON_CRITICAL, WarningCode{ "smooth_morph_limited", warning_object(this->model_object()->name) }, this->model_object()->name + ": " + why + ".");
+            m_conformal = std::move(conformal);
+            record_apply_inputs();
+            m_print->throw_if_canceled();
+            this->set_done(posNonplanar);
+            return;
+        }
+        if (m_config.nonplanar_mode.value == NonplanarMode::SmoothMorph)
+            throw Slic3r::SlicingError(Slic3r::format(L("%1%: Smooth morph could not slice this part (%2%)."),
+                                                    this->model_object()->name, why));
+        this->active_step_add_warning(PrintStateBase::WarningLevel::NON_CRITICAL, WarningCode{ "curved_shells_only", warning_object(this->model_object()->name) },
+                                      Slic3r::format(L("%1%: could not curve the whole part (%2%); curving the top shells only."),
+                                             this->model_object()->name, why));
+        deform_refused = this->config().nonplanar_deform.serialize() + ": " + why;
+    }
+    const bool open_vase = m_print->config().spiral_mode.value && !Nonplanar::vase_with_conformal_roof(*this);
+    std::unique_ptr<Nonplanar::ConformalResult> lid;
+    if (enabled && m_print->config().spiral_mode.value && !open_vase) {
+        lid = std::make_unique<Nonplanar::ConformalResult>();
+        Nonplanar::build_vase_lid(*this, *lid);
+    }
+    if (lid && !lid->patches.empty()) {
+        m_conformal = std::move(lid);
+    } else if (enabled && !open_vase) {
+        m_print->set_status(40, L("Generating curved top shells"));
+        m_conformal = std::make_unique<Nonplanar::ConformalResult>(Nonplanar::build_conformal_shells(*this));
+        Nonplanar::trim_walls_above_shells(*this, *m_conformal);
+        for (Layer *layer : m_layers)
+            layer->conformal_patches_before.clear();
+        if (Nonplanar::support_free(m_config)) {
+            Nonplanar::build_curved_bridges(*this, *m_conformal);
+            Nonplanar::build_curved_overhangs(*this, *m_conformal);
+            Nonplanar::build_conformal_bottom(*this, *m_conformal);
+        } else {
+            Nonplanar::build_conformal_bottom(*this, *m_conformal);
+            Nonplanar::build_curved_bridges(*this, *m_conformal);
+            if (!(m_config.enable_support.value && Nonplanar::conformal_support_configured(*this)))
+                Nonplanar::build_curved_overhangs(*this, *m_conformal);
+        }
+        Nonplanar::build_conformal_ironing(*this, *m_conformal);
+        Nonplanar::build_conformal_volume(*this, *m_conformal);
+        Nonplanar::measure_shell_bases(*this, *m_conformal);
+        Nonplanar::group_hosts_by_filament(*this, *m_conformal);
+        Nonplanar::host_before_events(*this, *m_conformal);
+        if (Nonplanar::deform_slice_considered(*this)) {
+            m_print->set_status(40, L("Slicing curved layers"));
+            Nonplanar::choose_deform_slice(*this, *m_conformal);
+        }
+        m_conformal->mesh.reset();
+    } else if (m_conformal) {
+        for (Layer *layer : m_layers) {
+            layer->conformal_patches_before.clear();
+            layer->conformal_patches_after.clear();
+            layer->conformal_covered = false;
+        }
+        m_conformal.reset();
+    }
+    if (imported) {
+        m_conformal = std::make_unique<Nonplanar::ConformalResult>();
+        m_print->set_status(40, L("Importing the Atomizer toolpath"));
+        for (const std::string &warning : Nonplanar::apply_atom_toolpath(*this, *m_conformal))
+            this->active_step_add_warning(PrintStateBase::WarningLevel::NON_CRITICAL, WarningCode{ "atom_toolpath_note", warning_object(this->model_object()->name) }, warning);
+    }
+    if (!imported && Nonplanar::rotary_route_appends(*this)) {
+        const bool fresh = !m_conformal;
+        if (fresh)
+            m_conformal = std::make_unique<Nonplanar::ConformalResult>();
+        Nonplanar::build_rotary_routes(*this, *m_conformal, Nonplanar::RotaryRoute::Stage::Append);
+        if (fresh && m_conformal->patches.empty())
+            m_conformal.reset();
+    }
+    if (m_conformal) {
+        m_conformal->layer_source_refused = deform_refused;
+        record_apply_inputs();
+    }
+    m_print->throw_if_canceled();
+    m_auto_planar_pass = m_config.nonplanar_mode.value == NonplanarMode::Auto && !imported && !m_auto_z_contouring &&
+                         !m_print->config().spiral_mode.value && (!m_conformal || m_conformal->patches.empty());
+    if (m_auto_planar_pass) {
+        m_auto_planar_exact    = true;
+        m_auto_floating_planar = true;
+        m_nonplanar_repair.reset();
+        this->note_auto_fallback(_u8L("no curved surface to print"));
+    }
+    this->set_done(posNonplanar);
+}
+
+TriangleMesh PrintObject::object_frame_mesh(double &ground_offset) const
+{
+    TriangleMesh mesh = m_model_object->raw_mesh();
+    for (const ModelVolume *volume : m_model_object->volumes)
+        if (volume->is_negative_volume()) {
+            TriangleMesh vm = volume->mesh();
+            vm.transform(volume->get_matrix());
+            try {
+                MeshBoolean::cgal::minus(mesh, vm);
+            } catch (const std::exception &e) {
+                std::vector<TriangleMesh> parts;
+                MeshBoolean::mcut::make_boolean(mesh, vm, parts, "A_NOT_B");
+                TriangleMesh cut;
+                for (const TriangleMesh &part : parts)
+                    cut.merge(part);
+                BOOST_LOG_TRIVIAL(warning) << "Non-planar: negative volumes of " << m_model_object->name << " cut with mcut (" << e.what() << ")";
+                if (! cut.empty())
+                    mesh = std::move(cut);
+            }
+        }
+    const ModelInstance *inst = m_instances.front().model_instance;
+    Geometry::Transformation trans = inst->get_transformation();
+    trans.set_offset(Vec3d(-unscale<double>(m_center_offset.x()), -unscale<double>(m_center_offset.y()), 0));
+    mesh.transform(trans.get_matrix());
+    ground_offset = -m_model_object->min_z();
+    return mesh;
+}
+
+bool PrintObject::has_conformal_support() const
+{
+    const Nonplanar::ConformalResult &conformal = this->conformal();
+    return std::any_of(conformal.patches.begin(), conformal.patches.end(), [](const Nonplanar::ConformalPatch &patch) {
+               return patch.from_support;
+           });
+}
+
+void PrintObject::note_auto_fallback(const std::string &why)
+{
+    m_auto_plain_reason = why;
+    constexpr const char *Note = " (fell back to planar control)";
+    if (m_oneshot && m_oneshot->offer == Nonplanar::OneShotState::Offer::Auto && m_oneshot->decision.find(Note) == std::string::npos)
+        m_oneshot->decision += Note;
+}
+
+double PrintObject::wall_band(double over) const
+{
+    const double top_edge = over > 0. && !m_layers.empty() ? m_layers.back()->print_z - 3. * m_config.layer_height.value
+                                                             : std::numeric_limits<double>::max();
+    double weighted = 0., wall = 0., below = 0.;
+    for (const Layer *layer : m_layers) {
+        double length = 0.;
+        for (const LayerRegion *layerm : layer->regions()) {
+            std::vector<const ExtrusionPath *> paths;
+            Nonplanar::collect_paths(&layerm->perimeters, paths);
+            for (const ExtrusionPath *path : paths)
+                if (path->role() == erExternalPerimeter)
+                    length += unscale<double>(path->polyline.length());
+        }
+        if (length <= 0.)
+            continue;
+        if (below > 0. && layer->height > 0. && layer->print_z <= top_edge) {
+            weighted += std::max(0., std::abs(layer->height - below) / layer->height - over) * length;
+            wall += length;
+        }
+        below = layer->height;
+    }
+    return wall > 0. ? weighted / wall : 0.;
+}
+
+Nonplanar::OneShotState& PrintObject::oneshot_state()
+{
+    if (!m_oneshot)
+        m_oneshot = std::make_shared<Nonplanar::OneShotState>();
+    return *m_oneshot;
+}
+
+const Nonplanar::ConformalResult& PrintObject::conformal() const
+{
+    static const Nonplanar::ConformalResult empty;
+    if (!m_conformal && m_shared_object != nullptr)
+        return m_shared_object->conformal();
+    return m_conformal ? *m_conformal : empty;
+}
+
+static bool contours_paths(const PrintObject &object, const Print &print)
+{
+    const bool open_vase = print.config().spiral_mode.value && !Nonplanar::vase_with_conformal_roof(object);
+    for (size_t region_id = 0; region_id < object.num_printing_regions(); region_id++) {
+        const auto &config = object.printing_region(region_id).config();
+        if (config.zaa_enabled || object.curved_fallback_zaa() || (!open_vase && Nonplanar::top_shells_enabled(config, object.config()) &&
+                                   Nonplanar::effective_fallback(config, object.config()) != NonplanarFallback::Planar))
             return true;
     }
 
     return false;
 }
 
+bool PrintObject::need_z_contouring() const
+{
+    if (contours_paths(*this, *m_print) || Nonplanar::has_top_texture(*this))
+        return true;
+    const NonplanarMode mode = m_config.nonplanar_mode.value;
+    if (mode == NonplanarMode::Off || curved_tops_mode(mode))
+        for (size_t region_id = 0; region_id < this->num_printing_regions(); region_id++)
+            if (this->printing_region(region_id).config().nonplanar_sublayer_walls.value)
+                return true;
+    return false;
+}
 void PrintObject::contour_z()
 {
     if (!this->set_started(posContouring)) {
@@ -899,20 +1256,13 @@ void PrintObject::contour_z()
     m_print->set_status(40, L("Z contouring"));
     BOOST_LOG_TRIVIAL(debug) << "Contouring in parallel - start";
 
-    TriangleMesh mesh = this->m_model_object->raw_mesh();
-    // A PrintObject groups the instances that share their whole transformation but the XY shift: an
-    // instance rotated, scaled or mirrored differently is a PrintObject of its own. So the first
-    // instance stands for all of them.
-    const ModelInstance *inst = m_instances.front().model_instance;
-    Point                    center_offset = this->center_offset();
-    Geometry::Transformation trans = inst->get_transformation();
-
-    double z = this->m_model_object->min_z();
-    trans.set_offset(Vec3d(-unscale<double>(center_offset.x()), -unscale<double>(center_offset.y()), 0));
-    mesh.transform(trans.get_matrix());
+    if (contours_paths(*this, *m_print)) {
+    double           ground_offset = 0.;
+    TriangleMesh     mesh          = this->object_frame_mesh(ground_offset);
 
     sla::IndexedMesh imesh(mesh);
-    imesh.ground_level_offset(-z);
+    imesh.ground_level_offset(ground_offset);
+    imesh.enable_column_cache();
 
     std::mutex mtx;
     size_t completed = 0;
@@ -932,7 +1282,11 @@ void PrintObject::contour_z()
             }
         }
     );
+}
     m_print->throw_if_canceled();
+    Nonplanar::texture_tops(*this);
+    if (const std::string why = Nonplanar::split_sublayer_walls(*this); !why.empty())
+        this->active_step_add_warning(PrintStateBase::WarningLevel::NON_CRITICAL, WarningCode{ "sublayer_walls_skipped", warning_object(this->model_object()->name) }, this->model_object()->name + ": " + why + ".");
     BOOST_LOG_TRIVIAL(debug) << "Contouring in parallel - end";
 
     this->set_done(posContouring);
@@ -981,11 +1335,145 @@ void PrintObject::detect_overhangs_for_lift()
     }
 }
 
-void PrintObject::generate_support_material(bool with_belt_brim)
+class NonplanarSupportView
+{
+public:
+    explicit NonplanarSupportView(const LayerPtrs &layers)
+    {
+        for (Layer *layer : layers) {
+            if (layer->lslices_before_nonplanar.empty() && layer->region_slices_before_nonplanar.empty())
+                continue;
+            Saved saved { layer, layer->lslices, layer->lslices_bboxes, {} };
+            for (size_t region_id = 0; region_id < layer->regions().size(); ++ region_id) {
+                LayerRegion *layerm = layer->get_region(int(region_id));
+                saved.region_slices.push_back(layerm->slices);
+                if (region_id >= layer->region_slices_before_nonplanar.size())
+                    continue;
+                Surfaces planar;
+                for (const Surface &surface : layerm->slices.surfaces)
+                    if (! surface.is_nonplanar())
+                        planar.push_back(surface);
+                ExPolygons moved_away = diff_ex(layer->region_slices_before_nonplanar[region_id], to_polygons(planar));
+                layerm->slices.clear();
+                layerm->slices.append(std::move(planar));
+                layerm->slices.append(std::move(moved_away), stInternal);
+            }
+            layer->lslices = layer->lslices_before_nonplanar;
+            layer->lslices_bboxes.clear();
+            for (const ExPolygon &expoly : layer->lslices)
+                layer->lslices_bboxes.emplace_back(get_extents(expoly));
+            m_saved.push_back(std::move(saved));
+        }
+    }
+    ~NonplanarSupportView()
+    {
+        for (Saved &saved : m_saved) {
+            saved.layer->lslices        = std::move(saved.lslices);
+            saved.layer->lslices_bboxes = std::move(saved.lslices_bboxes);
+            for (size_t region_id = 0; region_id < saved.region_slices.size(); ++ region_id)
+                saved.layer->get_region(int(region_id))->slices = std::move(saved.region_slices[region_id]);
+        }
+    }
+
+private:
+    struct Saved {
+        Layer                         *layer;
+        ExPolygons                     lslices;
+        std::vector<BoundingBox>       lslices_bboxes;
+        std::vector<SurfaceCollection> region_slices;
+    };
+    std::vector<Saved> m_saved;
+};
+
+bool PrintObject::oneshot_support() const { return Nonplanar::oneshot_requested(*this) || m_field_zonly; }
+
+SupportMaterialStyle PrintObject::tree_default_style() const
+{
+    if (m_config.nonplanar_mode.value != NonplanarMode::Off || !m_model_object->has_custom_layering())
+        return smsTreeOrganic;
+    std::vector<coordf_t> profile;
+    update_layer_height_profile(*m_model_object, this->slicing_parameters(), profile);
+    return check_object_layers_fixed(this->slicing_parameters(), profile) ? smsTreeOrganic : smsTreeSlim;
+}
+
+Polygons PrintObject::support_neighbor_footprint(coordf_t bottom_z, coordf_t top_z, coord_t gap_xy) const
+{
+    return m_support_neighbors ? m_support_neighbors->polygons(*this, bottom_z, top_z, gap_xy) : Polygons{};
+}
+
+void PrintObject::trim_support_paths_by_neighbors(const SupportNeighborFootprints &neighbors)
+{
+    if (neighbors.empty() || m_support_layers.empty())
+        return;
+
+    const coord_t bead_radius = std::max({support_material_flow(this).scaled_width(),
+        support_material_interface_flow(this).scaled_width(), support_material_1st_layer_flow(this).scaled_width()}) / 2;
+    const coord_t clearance = std::max(scaled<coord_t>(m_config.support_object_xy_distance.value),
+                                       bead_radius + coord_t(SCALED_EPSILON));
+    // Raft expansion and tree smoothing also produce paths outside their routing masks.
+    tbb::parallel_for(size_t(0), m_support_layers.size(), [&](size_t i) {
+        this->throw_if_canceled();
+        SupportLayer &layer = *m_support_layers[i];
+        if (layer.support_fills.empty())
+            return;
+        const Polygons footprint = neighbors.polygons(*this, layer.bottom_z(), layer.print_z, clearance);
+        if (footprint.empty())
+            return;
+        const ExPolygons mask = union_ex(footprint);
+        Nonplanar::clip_extrusions(layer.support_fills, mask, get_extents(mask));
+        layer.support_islands = diff_ex(layer.support_islands, mask);
+        if (!layer.lslices.empty()) {
+            layer.lslices = diff_ex(layer.lslices, mask);
+            layer.lslices_bboxes.clear();
+            for (const ExPolygon &slice : layer.lslices)
+                layer.lslices_bboxes.push_back(get_extents(slice));
+        }
+    });
+}
+
+void PrintObject::generate_support_material(bool with_belt_brim, const SupportNeighborFootprints *neighbors)
 {
     if (this->set_started(posSupportMaterial)) {
+        m_support_neighbors = neighbors && !neighbors->empty() ? neighbors : nullptr;
+        ScopeGuard clear_neighbors([this] { m_support_neighbors = nullptr; });
         this->clear_support_layers();
 
+        m_tree_support_preview_cache.reset();
+        NonplanarSupportView nonplanar_support_view(m_layers);
+        auto apply_auto_support = [this](bool critical_only, SupportMaterialStyle style) {
+            if (!m_auto_support_applied) {
+                m_auto_support_type     = m_config.support_type.value;
+                m_auto_support_style    = m_config.support_style.value;
+                m_auto_support_critical = m_config.support_critical_regions_only.value;
+            }
+            m_auto_support_applied                       = true;
+            m_config.enable_support.value                = true;
+            m_config.support_type.value                  = stTreeAuto;
+            m_config.support_critical_regions_only.value = critical_only;
+            m_config.support_style.value                 = style;
+            m_slicing_params.valid = false;
+            this->update_slicing_parameters();
+        };
+        if (m_auto_support && !m_auto_support_applied && !m_config.enable_support.value)
+            apply_auto_support(true, smsTreeHybrid);
+
+        if (m_oneshot_offer_support) {
+            m_config.support_type.value  = m_oneshot_offer_type;
+            m_config.support_style.value = m_oneshot_offer_style;
+            m_oneshot_offer_support      = false;
+        }
+        if (const Nonplanar::OneShotState *state = m_oneshot.get();
+            state != nullptr && state->offer != Nonplanar::OneShotState::Offer::Body && m_config.enable_support.value &&
+            Nonplanar::oneshot_requested(*this)) {
+            m_oneshot_offer_support      = true;
+            m_oneshot_offer_type         = m_config.support_type.value;
+            m_oneshot_offer_style        = m_config.support_style.value;
+            const bool normal            = state->offer == Nonplanar::OneShotState::Offer::NormalSupport;
+            m_config.support_type.value  = normal ? stNormalAuto : stTreeAuto;
+            m_config.support_style.value = normal ? smsDefault : smsTreeSlim;
+            m_slicing_params.valid       = false;
+            this->update_slicing_parameters();
+        }
         if(!has_support() && !m_print->get_no_check_flag()) {
             // BBS: pop a warning if objects have significant amount of overhangs but support material is not enabled
             // Note: we also need to pop warning if support is disabled and only raft is enabled
@@ -1020,7 +1508,81 @@ void PrintObject::generate_support_material(bool with_belt_brim)
         if ((this->has_support() && m_layers.size() > 1) || (this->has_raft() && !m_layers.empty())) {
             m_print->set_status(50, L("Generating support"));
 
+            std::vector<ExPolygons> grounded = m_multiplanar ? Nonplanar::grounded_route_slices(*this) : std::vector<ExPolygons>();
+            const std::vector<ExPolygons> upper = Nonplanar::grounded_route_upper(*this);
+            for (size_t i = 0; i + 1 < std::min({ grounded.size(), upper.size(), m_layers.size() }); ++i)
+                if (const ExPolygons chunks = diff_ex(upper[i], m_layers[i + 1]->lslices); !chunks.empty())
+                    grounded[i] = union_ex(grounded[i], chunks);
+            const bool              plate_only = m_config.support_on_build_plate_only.value;
+            auto swap_grounded = [this, &grounded]() {
+                for (size_t i = 0; i < std::min(grounded.size(), m_layers.size()); ++i) {
+                    std::swap(m_layers[i]->lslices, grounded[i]);
+                    m_layers[i]->lslices_bboxes.clear();
+                    for (const ExPolygon &expoly : m_layers[i]->lslices)
+                        m_layers[i]->lslices_bboxes.emplace_back(get_extents(expoly));
+                }
+            };
+            if (!grounded.empty()) {
+                swap_grounded();
+                m_config.support_on_build_plate_only.value = true;
+            }
+            try {
             this->_generate_support_material();
+            } catch (...) {
+                if (!grounded.empty()) {
+                    swap_grounded();
+                    m_config.support_on_build_plate_only.value = plate_only;
+                }
+                throw;
+            }
+            if (!grounded.empty()) {
+                swap_grounded();
+                m_config.support_on_build_plate_only.value = plate_only;
+            }
+            if (m_multiplanar)
+                Nonplanar::clear_route_support(*this, *m_multiplanar);
+            if (m_support_neighbors)
+                this->trim_support_paths_by_neighbors(*m_support_neighbors);
+            if (m_auto_support_applied) {
+                double volume = 0.;
+                for (const SupportLayer *layer : m_support_layers)
+                    volume += layer->support_fills.total_volume();
+                std::string message;
+                if (volume <= 0.) {
+                    this->clear_support_layers();
+                    m_config.enable_support.value = false;
+                    m_config.support_type.value   = m_auto_support_type;
+                    m_config.support_style.value  = m_auto_support_style;
+                    m_config.support_critical_regions_only.value = m_auto_support_critical;
+                    m_auto_support_applied        = false;
+                    m_slicing_params.valid        = false;
+                    this->update_slicing_parameters();
+                    if (m_auto_support_need != NoNeedSupp) {
+                        message = Slic3r::format(L("Looks like %s has %s. Try rotating it or turning on supports."),
+                                                 this->model_object()->name,
+                                                 m_auto_support_need == SharpTail ? L("floating regions") : L("floating cantilever"));
+                        this->active_step_add_warning(PrintStateBase::WarningLevel::NON_CRITICAL, WarningCode{ m_auto_support_need == SharpTail ? "floating_regions" : "floating_cantilever", warning_object(this->model_object()->name) }, message, PrintStateBase::SlicingNeedSupportOn);
+                    }
+                } else {
+                    message = (boost::format(_u8L("Support added: %1% would float without it (%2$.0f mm³).")) %
+                               this->model_object()->name % volume).str();
+                    this->active_step_add_warning(PrintStateBase::WarningLevel::NON_CRITICAL, WarningCode{ "support_added", warning_object(this->model_object()->name), nlohmann::json{ { "volume_mm3", volume } }.dump() }, message);
+                }
+                m_auto_support_volume = m_auto_support_applied ? volume : 0.;
+                BOOST_LOG_TRIVIAL(warning) << "Auto support " << this->model_object()->name << ": " << volume << " mm3 kept "
+                                           << m_auto_support_applied;
+            }
+        }
+        if ((this->has_support() && m_layers.size() > 1) || (this->has_raft() && !m_layers.empty())) {
+            Nonplanar::contour_support_interface(*this);
+            if (Nonplanar::conformal_support_wanted(*this)) {
+                const bool fresh = !m_conformal;
+                if (fresh)
+                    m_conformal = std::make_unique<Nonplanar::ConformalResult>();
+                Nonplanar::build_conformal_support(*this, *m_conformal);
+                if (fresh && m_conformal->patches.empty())
+                    m_conformal.reset();
+            }
             m_print->throw_if_canceled();
         }
         // Orca: the tree support collision/avoidance caches and support nodes are only used while this step runs
@@ -1031,6 +1593,73 @@ void PrintObject::generate_support_material(bool with_belt_brim)
         // those must exist before ToolOrdering is built at psWipeTower - one step
         // ahead of psSkirtBrim.  The brim options already invalidate
         // posSupportMaterial, so this needs no extra invalidation edges.
+        m_auto_band_demoted = false;
+        m_auto_kept_warning.clear();
+        if (!m_auto_floating_planar && !m_auto_planar_exact && (m_config.nonplanar_mode.value == NonplanarMode::Auto || m_auto_planar) &&
+            m_print->config().nonplanar_kinematics.value == RotaryLayout::None && !Nonplanar::rotary_auto_measurement() &&
+            !m_print->config().spiral_mode.value) {
+            const double band   = this->wall_band();
+            static const bool uniform = [] {
+                const char *v = research_switch("NP_AUTO_UNIFORM");
+                return v != nullptr && *v != 0 && *v != '0';
+            }();
+            m_auto_band_demoted = band >= WallBand && !uniform;
+            BOOST_LOG_TRIVIAL(warning) << "Auto wall band " << this->model_object()->name << ": " << band
+                                       << (m_auto_band_demoted ? ", printed planar exactly" : ", kept");
+        }
+        m_auto_floating_demoted = false;
+        m_auto_curved_floating  = -1.;
+        if (!m_auto_floating_planar && m_config.nonplanar_mode.value == NonplanarMode::Auto && m_conformal &&
+            !m_conformal->patches.empty() && !Nonplanar::rotary_auto_measurement() && !m_print->config().spiral_mode.value) {
+            const Nonplanar::Floating curved = Nonplanar::floating_road(*this, m_conformal.get());
+            m_auto_curved_floating           = curved.part;
+            if (Nonplanar::floats_past_bar(curved, {})) {
+                const bool                user_support = m_config.enable_support.value && !m_auto_support_applied;
+                const Nonplanar::Floating planar       = Nonplanar::planar_control_floating(*this, user_support);
+                m_print->throw_if_canceled();
+                m_auto_floating_demoted = planar.part >= 0. && Nonplanar::floats_past_bar(curved, planar);
+                if (!user_support)
+                    if (const std::string why = Nonplanar::may_need_support(this->model_object()->name, planar); !why.empty())
+                        this->active_step_add_warning(PrintStateBase::WarningLevel::NON_CRITICAL, WarningCode{ "may_need_support", warning_object(this->model_object()->name) }, why);
+                BOOST_LOG_TRIVIAL(warning) << "Auto floating " << this->model_object()->name << ": " << curved.part
+                                           << " mm of part road in air (support " << curved.support << ") against the planar control's "
+                                           << planar.part << " + " << planar.support << " (" << planar.air << " into the air)"
+                                           << (m_auto_floating_demoted ? ", demoted" : ", kept");
+            }
+        }
+        if (m_config.nonplanar_mode.value == NonplanarMode::Field && m_config.nonplanar_atom_toolpath.value.empty()) {
+            constexpr double MinFieldOverhangArea = 20.;
+            const bool planned = std::any_of(m_support_layers.begin(), m_support_layers.end(),
+                                             [](const SupportLayer *layer) { return !layer->support_fills.empty(); });
+            double residual = -1., planar = -1.;
+            if (m_field)
+                residual = m_field->stats().overhang_area, planar = m_field->stats().planar_overhang_area;
+            else if (!m_config.nonplanar_field_file.value.empty()) {
+                for (const auto &[key, value] : Nonplanar::load_npfield(m_config.nonplanar_field_file.value).terms) {
+                    if (key == "stat_overhang_area_mm2")
+                        residual = value;
+                    else if (key == "stat_planar_overhang_area_mm2")
+                        planar = value;
+                }
+            }
+            const double added  = residual >= 0. && planar >= 0. ? residual - planar : 0.;
+            const bool   floats = m_planar_floating_mm >= 0. && m_field_floating_mm >= 0. &&
+                                m_field_floating_mm > m_planar_floating_mm * 1.05 + 2.;
+            BOOST_LOG_TRIVIAL(info) << "Field path " << this->model_object()->name << ": overhang " << residual << " mm2 (planar "
+                                    << planar << "), floating wall " << m_field_floating_mm << " mm (planar " << m_planar_floating_mm
+                                    << "), Orca's check " << int(m_auto_support_need);
+            if (!planned && (m_auto_support_need != NoNeedSupp || added > MinFieldOverhangArea || floats))
+                throw Slic3r::SlicingError(Slic3r::format(
+                    _u8L("The field path can't print the support %1% needs (%2%; %3$.0f mm2 of overhang against planar's %4$.0f, "
+                         "%5$.0f mm of floating wall against planar's %6$.0f): print it one-shot or in planar layers."),
+                    this->model_object()->name,
+                    m_auto_support_need == SharpTail     ? _u8L("floating regions") :
+                    m_auto_support_need == Cantilever    ? _u8L("floating cantilever") :
+                    m_auto_support_need == LargeOverhang ? _u8L("large overhangs") :
+                    floats                               ? _u8L("it floats more than planar") :
+                                                           _u8L("overhang beyond planar's"),
+                    std::max(residual, 0.), std::max(planar, 0.), m_field_floating_mm, m_planar_floating_mm));
+        }
         m_belt_brim_pending = true;
         if (with_belt_brim)
             this->generate_belt_brim();
@@ -1077,6 +1706,50 @@ void PrintObject::estimate_curled_extrusions()
     }
 }
 
+void PrintObject::plan_wide_tops()
+{
+    m_wide_plan.reset();
+    if (!curved_tops_mode(m_config.nonplanar_mode.value) || m_config.nonplanar_curved_max_angle.value <= 12. + EPSILON)
+        return;
+    const bool simplified = this->is_step_done(posSimplifyPath) && this->is_step_done(posSimplifyInfill);
+    if (! simplified && (this->is_step_done(posSimplifyPath) || this->is_step_done(posSimplifyInfill)))
+        return;
+    struct Originals {
+        std::vector<std::pair<LayerRegion*, std::pair<ExtrusionEntityCollection, ExtrusionEntityCollection>>> regions;
+        ~Originals() {
+            for (auto &[region, paths] : regions) {
+                region->perimeters = std::move(paths.first);
+                region->fills      = std::move(paths.second);
+            }
+        }
+    } originals;
+    if (! simplified) {
+        for (Layer *layer : m_layers)
+            for (LayerRegion *region : layer->regions()) {
+                originals.regions.push_back({ region, { std::move(region->perimeters), std::move(region->fills) } });
+                region->perimeters = originals.regions.back().second.first;
+                region->fills      = originals.regions.back().second.second;
+            }
+        tbb::parallel_for(tbb::blocked_range<size_t>(0, m_layers.size()), [this](const tbb::blocked_range<size_t> &range) {
+            for (size_t i = range.begin(); i < range.end(); ++ i) {
+                m_print->throw_if_canceled();
+                m_layers[i]->simplify_wall_extrusion_path();
+                m_layers[i]->simplify_infill_extrusion_path();
+            }
+        });
+    }
+    try {
+        const size_t fingerprint = nonplanar_plan_fingerprint(*this);
+        auto plan = std::make_shared<const NonplanarDeferral>(
+            plan_nonplanar_deferral_reusing(*this, NonplanarClearanceModel::for_object(*this, m_config.layer_height.value), fingerprint));
+        m_wide_plan_fingerprint = fingerprint;
+        m_wide_plan = std::move(plan);
+    } catch (const CurvedTopsAccessError &error) {
+        BOOST_LOG_TRIVIAL(warning) << this->model_object()->name << ": no collision-free deposition order for " << error.surfaces.size()
+                                   << " curved top surfaces; the export prints them planar";
+        m_wide_plan.reset();
+    }
+}
 void PrintObject::simplify_extrusion_path()
 {
     if (this->set_started(posSimplifyPath)) {
@@ -1327,6 +2000,9 @@ AdaptiveInfillFields PrintObject::prepare_adaptive_infill_fields() const
 
 void PrintObject::clear_layers()
 {
+    m_nonplanar_feature_base_layers.clear();
+    m_nonplanar_feature_layers.clear();
+    m_nonplanar_region_cache->clear();
     if (!m_shared_object) {
         for (Layer *l : m_layers)
             delete l;
@@ -1477,6 +2153,59 @@ SupportLayerPtrs::iterator PrintObject::insert_support_layer(SupportLayerPtrs::i
 
 // Called by Print::apply().
 // This method only accepts PrintObjectConfig and PrintRegionConfig option keys.
+const std::unordered_set<std::string> &PrintObject::gcode_only_options()
+{
+    static const std::unordered_set<std::string> keys = {
+        "seam_slope_type",
+        "seam_slope_conditional",
+        "scarf_angle_threshold",
+        "scarf_overhang_threshold",
+        "scarf_joint_speed",
+        "seam_slope_start_height",
+        "seam_slope_entire_loop",
+        "seam_slope_min_length",
+        "seam_slope_steps",
+        "seam_slope_inner_walls",
+        "support_interface_speed",
+        "overhang_1_4_speed",
+        "overhang_2_4_speed",
+        "overhang_3_4_speed",
+        "overhang_4_4_speed",
+        "internal_bridge_speed",
+        "bed_mesh_min",
+        "bed_mesh_max",
+        "adaptive_bed_mesh_margin",
+        "bed_mesh_probe_distance",
+        "print_flow_ratio",
+        "first_layer_flow_ratio",
+        "top_solid_infill_flow_ratio",
+        "set_nonplanar_top_surface_flow_ratio",
+        "nonplanar_top_surface_flow_ratio",
+        "nonplanar_top_finish_flow",
+        "nonplanar_curved_shell_flow",
+        "nonplanar_tilt_flow",
+        "nonplanar_top_speed_factor",
+        "nonplanar_curved_shell_speed",
+        "nonplanar_top_fan_boost",
+        "bottom_solid_infill_flow_ratio",
+        "outer_wall_flow_ratio",
+        "inner_wall_flow_ratio",
+        "overhang_flow_ratio",
+        "sparse_infill_flow_ratio",
+        "internal_solid_infill_flow_ratio",
+        "gap_fill_flow_ratio",
+        "support_flow_ratio",
+        "support_interface_flow_ratio",
+        "brim_flow_ratio",
+        "filament_flow_ratio",
+        "scarf_joint_flow_ratio",
+        "wipe_inward",
+        "wipe_inward_distance",
+        "spiral_starting_flow_ratio",
+        "spiral_finishing_flow_ratio",
+    };
+    return keys;
+}
 bool PrintObject::invalidate_state_by_config_options(
     const ConfigOptionResolver &old_config, const ConfigOptionResolver &new_config, const std::vector<t_config_option_key> &opt_keys)
 {
@@ -1485,7 +2214,53 @@ bool PrintObject::invalidate_state_by_config_options(
 
     std::vector<PrintObjectStep> steps;
     bool invalidated = false;
+    if (!m_curved_planar_surfaces.empty()) {
+        m_curved_planar_surfaces.clear();
+        steps.emplace_back(posSlice);
+    }
+    if (m_curved_fallback_zaa || m_curved_fallback_off) {
+        m_curved_fallback_zaa = m_curved_fallback_off = false;
+        steps.emplace_back(posPerimeters);
+    }
+    if (m_auto_support_applied && std::any_of(opt_keys.begin(), opt_keys.end(), [](const t_config_option_key &key) {
+            return key == "enable_support" || key == "support_type" || key == "support_style" || key == "support_critical_regions_only";
+        })) {
+        m_config.enable_support.value                = false;
+        m_config.support_type.value                  = m_auto_support_type;
+        m_config.support_style.value                 = m_auto_support_style;
+        m_config.support_critical_regions_only.value = m_auto_support_critical;
+        m_auto_support_applied                       = false;
+        steps.emplace_back(posSlice);
+    }
+    if (m_oneshot_offer_support && std::any_of(opt_keys.begin(), opt_keys.end(), [](const t_config_option_key &key) {
+            return key == "enable_support" || key == "support_type" || key == "support_style";
+        })) {
+        m_config.support_type.value  = m_oneshot_offer_type;
+        m_config.support_style.value = m_oneshot_offer_style;
+        m_oneshot_offer_support      = false;
+        steps.emplace_back(posSlice);
+    }
+    if (m_auto_planar && std::any_of(opt_keys.begin(), opt_keys.end(), [](const t_config_option_key &key) {
+            return key == "nonplanar_mode" || key == "top_surface_acceleration" || key == "nonplanar_fallback_top_acceleration" ||
+                   key == "nonplanar_raised_top_acceleration";
+        })) {
+        m_auto_planar = false;
+        steps.emplace_back(posSlice);
+    }
+    static const std::set<std::string> low_plane_keys = { "nonplanar_top_shells", "nonplanar_fallback", "nonplanar_shell_layer_height",
+                                                          "wall_loops", "inner_wall_line_width", "top_surface_line_width" };
+    static const std::set<std::string> deform_keys = {
+        "seam_position", "outer_wall_speed", "inner_wall_speed", "sparse_infill_speed", "internal_solid_infill_speed",
+        "top_surface_speed", "gap_infill_speed", "bridge_speed", "default_acceleration", "outer_wall_acceleration",
+        "inner_wall_acceleration", "sparse_infill_acceleration", "internal_solid_infill_acceleration", "top_surface_acceleration",
+        "bridge_acceleration", "travel_acceleration" };
+    const bool curved = m_config.nonplanar_mode.value != NonplanarMode::Off;
+    const bool deform = Nonplanar::deform_slice_requested(*this) || Nonplanar::deform_slice_considered(*this);
     for (const t_config_option_key &opt_key : opt_keys) {
+        if (curved && low_plane_keys.count(opt_key) > 0)
+            steps.emplace_back(posSlice);
+        if (deform && deform_keys.count(opt_key) > 0)
+            steps.emplace_back(posPerimeters);
         if (   opt_key == "brim_width"
             || opt_key == "leading_brim_length"
             || opt_key == "extra_brim_width"
@@ -1542,7 +2317,21 @@ bool PrintObject::invalidate_state_by_config_options(
             || opt_key == "gap_infill_volumetric_flow") {
             steps.emplace_back(posPerimeters);
         } else if (
-            opt_key == "small_area_infill_flow_compensation_model") {
+            opt_key == "small_area_infill_flow_compensation_model"
+            || opt_key == "nonplanar_mode"
+            || opt_key.rfind("nonplanar_wave", 0) == 0
+            || opt_key == "nonplanar_region_source"
+            || opt_key == "nonplanar_deform"
+            || opt_key == "multiplanar_max_planes"
+            || opt_key == "multiplanar_overhang_threshold"
+            || opt_key == "nonplanar_slant_angle"
+            || opt_key == "nonplanar_slant_direction"
+            || opt_key == "nonplanar_slant_start_height"
+            || opt_key == "nonplanar_slant_morph_layers"
+            || opt_key == "nonplanar_atom_toolpath"
+            || opt_key == "nonplanar_steep_skin"
+            || opt_key == "nonplanar_oneshot_routes" || opt_key == "nonplanar_oneshot_fan_step"
+            || opt_key == "nonplanar_field_file") {
             steps.emplace_back(posSlice);
         } else if (opt_key == "gap_infill_speed"
             || opt_key == "filter_out_gap_fill" ) {
@@ -1567,6 +2356,8 @@ bool PrintObject::invalidate_state_by_config_options(
             steps.emplace_back(posPerimeters);
         } else if (
                opt_key == "layer_height"
+            || opt_key == "adaptive_layer_height_error"
+            || opt_key == "overhang_layer_contact"
             || opt_key == "mmu_segmented_region_max_width"
             || opt_key == "mmu_segmented_region_interlocking_depth"
             || opt_key == "raft_layers"
@@ -1598,14 +2389,32 @@ bool PrintObject::invalidate_state_by_config_options(
             || opt_key == "max_bridge_length"
             || opt_key == "support_interface_top_layers"
             || opt_key == "support_critical_regions_only"
+            || opt_key == "nonplanar_auto_support"
             || opt_key == "hole_to_polyhole"
             || opt_key == "hole_to_polyhole_threshold"
             || opt_key == "hole_to_polyhole_twisted"
             || opt_key == "hole_to_polyhole_max_edges"
             ) {
             steps.emplace_back(posSlice);
+        } else if (opt_key == "nonplanar_support_interface") {
+            steps.emplace_back(posSupportMaterial);
+            for (size_t region_id = 0; region_id < this->num_printing_regions(); ++region_id)
+                if (Nonplanar::overhangs_enabled(this->printing_region(region_id).config(), m_config)) {
+                    steps.emplace_back(posPerimeters);
+                    break;
+                }
         } else if (opt_key == "enable_support") {
             steps.emplace_back(posSupportMaterial);
+            if (m_auto_support)
+                steps.emplace_back(posSlice);
+            if (m_config.adaptive_layer_height_error.value > 0. || m_config.overhang_layer_contact.value > 0.)
+                steps.emplace_back(posSlice);
+            bool clip = m_config.nonplanar_mode.value == NonplanarMode::Auto;
+            for (size_t region_id = 0; region_id < this->num_printing_regions() && !clip; ++region_id)
+                clip = Nonplanar::overhangs_enabled(this->printing_region(region_id).config(), m_config) ||
+                       Nonplanar::bridges_enabled(this->printing_region(region_id).config(), m_config);
+            if (clip)
+                steps.emplace_back(posPerimeters);
             if (m_config.support_top_z_distance == 0.) {
             	// Enabling / disabling supports while soluble support interface is enabled.
             	// This changes the bridging logic (bridging enabled without supports, disabled with supports).
@@ -1632,6 +2441,8 @@ bool PrintObject::invalidate_state_by_config_options(
             || opt_key == "support_bottom_interface_spacing" //BBS
             || opt_key == "support_base_pattern"
             || opt_key == "support_style"
+            || opt_key == "native_support_base_pad"
+            || opt_key == "native_support_base_pad_min_ratio"
             || opt_key == "support_object_xy_distance"
             || opt_key == "support_object_first_layer_gap"
             || opt_key == "support_base_pattern_spacing"
@@ -1663,6 +2474,9 @@ bool PrintObject::invalidate_state_by_config_options(
             || opt_key == "tree_support_angle_slow"
             || opt_key == "tree_support_wall_count") {
             steps.emplace_back(posSupportMaterial);
+            if ((opt_key == "support_style" || opt_key == "support_threshold_angle") &&
+                (m_config.adaptive_layer_height_error.value > 0. || m_config.overhang_layer_contact.value > 0.))
+                steps.emplace_back(posSlice);
         } else if (
                opt_key == "bottom_shell_layers"
             || opt_key == "top_shell_layers"
@@ -1735,6 +2549,9 @@ bool PrintObject::invalidate_state_by_config_options(
             || opt_key == "lateral_lattice_angle_1"
             || opt_key == "lateral_lattice_angle_2"
             || opt_key == "infill_overhang_angle"
+            || opt_key == "top_texture"
+            || opt_key == "top_texture_depth"
+            || opt_key == "top_texture_pitch"
             || opt_key == "sparse_infill_strategy") {
             steps.emplace_back(posInfill);
         } else if (opt_key == "sparse_infill_pattern"
@@ -1756,7 +2573,9 @@ bool PrintObject::invalidate_state_by_config_options(
                    || opt_key == "skeleton_infill_density"
                    || opt_key == "skin_infill_density"
                    || opt_key == "infill_lock_depth"
-                   || opt_key == "skin_infill_depth") {
+                   || opt_key == "skin_infill_depth"
+                   || opt_key == "z_rivets"
+                   || opt_key == "z_rivet_span") {
             steps.emplace_back(posPrepareInfill);
         } else if (opt_key == "sparse_infill_density") {
             // One likely wants to reslice only when switching between zero infill to simulate boolean difference (subtracting volumes),
@@ -1815,10 +2634,46 @@ bool PrintObject::invalidate_state_by_config_options(
             || opt_key == "precise_outer_wall") {
             steps.emplace_back(posPerimeters);
             steps.emplace_back(posSupportMaterial);
+        } else if (
+               opt_key == "nonplanar_top_shells"
+            || opt_key == "nonplanar_bottom_shells"
+            || opt_key == "nonplanar_shell_layer_height"
+            || opt_key == "nonplanar_max_slope"
+            || opt_key == "nonplanar_max_surface_error"
+            || opt_key == "nonplanar_min_patch_area"
+            || opt_key == "nonplanar_top_pattern"
+            || opt_key == "nonplanar_top_order"
+            || opt_key == "nonplanar_surface_spacing"
+            || opt_key == "nonplanar_spiral_top"
+            || opt_key == "nonplanar_sublayer_walls"
+            || opt_key == "nonplanar_flow_mod"
+            || opt_key == "nonplanar_adaptive_bands"
+            || opt_key == "nonplanar_infill_depth"
+            || opt_key == "nonplanar_strength_roads"
+            || opt_key == "nonplanar_ironing"
+            || opt_key == "nonplanar_overhangs"
+            || opt_key == "nonplanar_bridges"
+            || opt_key == "nonplanar_fallback"
+            || opt_key == "nonplanar_full_conformal_max_thickness"
+            || opt_key == "nonplanar_surface_resolution"
+            || opt_key == "nonplanar_max_patch_height") {
+            steps.emplace_back(posPerimeters);
+            steps.emplace_back(posSupportMaterial);
         } else if (opt_key == "bridge_flow" || opt_key == "internal_bridge_flow") {
             steps.emplace_back(posPerimeters);
             steps.emplace_back(posInfill);
             steps.emplace_back(posSupportMaterial);
+        } else if (
+               opt_key == "nonplanar_curved_top_layers"
+            || opt_key == "nonplanar_continuous_top"
+            || opt_key == "nonplanar_curved_max_angle"
+            || opt_key == "nonplanar_curved_min_area"
+            || opt_key == "nonplanar_top_direction"
+            || opt_key == "nonplanar_morph_layers"
+            || opt_key == "nonplanar_conformal_rounding"
+            || opt_key == "nonplanar_conformal_fallback_angle"
+            || opt_key == "nonplanar_conformal_ramp_layers") {
+            steps.emplace_back(posSlice);
         } else if (
                 opt_key == "wall_generator"
             || opt_key == "wall_transition_length"
@@ -1831,62 +2686,10 @@ bool PrintObject::invalidate_state_by_config_options(
             || opt_key == "min_length_factor"
             || opt_key == "min_bead_width") {
             steps.emplace_back(posSlice);
-        } else if (
-               opt_key == "seam_position"
-            || opt_key == "seam_slope_type"
-            || opt_key == "seam_slope_conditional"
-            || opt_key == "scarf_angle_threshold"
-            || opt_key == "scarf_overhang_threshold"
-            || opt_key == "scarf_joint_speed"
-            || opt_key == "seam_slope_start_height"
-            || opt_key == "seam_slope_entire_loop"
-            || opt_key == "seam_slope_min_length"
-            || opt_key == "seam_slope_steps"
-            || opt_key == "seam_slope_inner_walls"
-            || opt_key == "support_speed"
-            || opt_key == "support_interface_speed"
-            || opt_key == "overhang_1_4_speed"
-            || opt_key == "overhang_2_4_speed"
-            || opt_key == "overhang_3_4_speed"
-            || opt_key == "overhang_4_4_speed"
-            || opt_key == "bridge_speed"
-            || opt_key == "internal_bridge_speed"
-            || opt_key == "support_interface_volumetric_flow"
-            || opt_key == "bridge_volumetric_flow"
-            || opt_key == "internal_bridge_volumetric_flow"
-            || opt_key == "outer_wall_speed"
-            || opt_key == "small_perimeter_speed"
-            || opt_key == "small_perimeter_threshold"
-            || opt_key == "small_support_perimeter_speed"
-            || opt_key == "small_support_perimeter_threshold"
-            || opt_key == "sparse_infill_speed"
-            || opt_key == "inner_wall_speed"
-            || opt_key == "internal_solid_infill_speed"
-            || opt_key == "top_surface_speed"
-            || opt_key == "bed_mesh_min"
-            || opt_key == "bed_mesh_max"
-            || opt_key == "adaptive_bed_mesh_margin"
-            || opt_key == "bed_mesh_probe_distance"
-            || opt_key == "print_flow_ratio"
-            || opt_key == "first_layer_flow_ratio"
-            || opt_key == "top_solid_infill_flow_ratio"
-            || opt_key == "bottom_solid_infill_flow_ratio"
-            || opt_key == "outer_wall_flow_ratio"
-            || opt_key == "inner_wall_flow_ratio"
-            || opt_key == "overhang_flow_ratio"
-            || opt_key == "sparse_infill_flow_ratio"
-            || opt_key == "internal_solid_infill_flow_ratio"
-            || opt_key == "gap_fill_flow_ratio"
-            || opt_key == "support_flow_ratio"
-            || opt_key == "support_interface_flow_ratio"
-            || opt_key == "brim_flow_ratio"
-            || opt_key == "filament_flow_ratio"
-            || opt_key == "scarf_joint_flow_ratio"
-            || opt_key == "wipe_inward"
-            || opt_key == "wipe_inward_distance"
-            || opt_key == "retract_after_outer_wall"
-            || opt_key == "spiral_starting_flow_ratio"
-            || opt_key == "spiral_finishing_flow_ratio") {
+        } else if (gcode_only_options().count(opt_key) != 0
+            || opt_key == "support_interface_volumetric_flow" || opt_key == "bridge_volumetric_flow"
+            || opt_key == "internal_bridge_volumetric_flow" || opt_key == "retract_after_outer_wall"
+            || opt_key == "seam_position" || opt_key == "bridge_speed") {
             invalidated |= m_print->invalidate_step(psGCodeExport);
         } else if (opt_key == "brim_filament_id") {
             // The belt brim is built with the supports and takes its line width from the brim filament's nozzle.
@@ -1908,7 +2711,14 @@ bool PrintObject::invalidate_state_by_config_options(
         }
     }
 
+    if (m_config.nonplanar_mode.value == NonplanarMode::Auto &&
+        std::any_of(steps.begin(), steps.end(), [](PrintObjectStep step) { return step > posSlice && step <= posNonplanar; }))
+        steps.emplace_back(posSlice);
     sort_remove_duplicates(steps);
+    if (!steps.empty() && steps.front() <= posNonplanar) {
+        m_nonplanar_repair.reset();
+        m_oneshot.reset();
+    }
     for (PrintObjectStep step : steps)
         invalidated |= this->invalidate_step(step);
     return invalidated;
@@ -1916,17 +2726,32 @@ bool PrintObject::invalidate_state_by_config_options(
 
 bool PrintObject::invalidate_step(PrintObjectStep step)
 {
+    if (step == posSupportMaterial && m_native_field && is_tree(m_config.support_type.value))
+        step = posSlice;
+    if (curved_tops_mode(m_config.nonplanar_mode.value) &&
+        step >= posPrepareInfill && step <= posNonplanar && is_step_done(posNonplanarProjection))
+        step = posPerimeters;
+
+    if (step == posSlice || step == posPrepareInfill || step == posNonplanar)
+        m_nonplanar_region_cache->clear();
+    if ((step == posSlice || step == posPerimeters || step == posPrepareInfill || step == posInfill || step == posIroning) &&
+        m_nonplanar_repair)
+        m_nonplanar_repair->curved_scaffold.reset();
 	bool invalidated = Inherited::invalidate_step(step);
 
     // propagate to dependent steps
     if (step == posPerimeters) {
-		invalidated |= this->invalidate_steps({ posPrepareInfill, posInfill, posIroning, posContouring, posSimplifyPath, posSimplifyInfill });
+		invalidated |= this->invalidate_steps({ posNonplanarProjection, posPrepareInfill, posInfill, posIroning, posNonplanar, posContouring, posSimplifyPath, posSimplifyInfill });
         invalidated |= m_print->invalidate_steps({ psSkirtBrim });
     } else if (step == posPrepareInfill) {
-        invalidated |= this->invalidate_steps({ posInfill, posIroning, posContouring, posSimplifyPath, posSimplifyInfill });
+        invalidated |= this->invalidate_steps({ posNonplanarProjection, posInfill, posIroning, posNonplanar, posContouring, posSimplifyPath, posSimplifyInfill });
     } else if (step == posInfill) {
-        invalidated |= this->invalidate_steps({ posIroning, posContouring, posSimplifyInfill });
+        invalidated |= this->invalidate_steps({ posNonplanarProjection, posIroning, posNonplanar, posContouring, posSimplifyInfill });
         invalidated |= m_print->invalidate_steps({ psSkirtBrim });
+    } else if (step == posIroning) {
+        invalidated |= this->invalidate_steps({ posNonplanar, posContouring });
+    } else if (step == posNonplanar) {
+        invalidated |= this->invalidate_steps({ posContouring });
     } else if (step == posSlice) {
         // posSimplifySupportPath is listed with posSupportMaterial: invalidate_steps() does not
         // propagate, so without it a re-slice regenerated the supports but kept the step done,
@@ -1935,13 +2760,15 @@ bool PrintObject::invalidate_step(PrintObjectStep step)
 		// starts over empty: without it here the step stayed done and the lift logic in
 		// GCode::needs_retraction() had no overhangs to test against until something else
 		// invalidated it.
-		invalidated |= this->invalidate_steps({ posPerimeters, posPrepareInfill, posInfill, posIroning, posContouring, posSupportMaterial, posSimplifyPath, posSimplifyInfill, posSimplifySupportPath, posDetectOverhangsForLift });
+		invalidated |= this->invalidate_steps({ posNonplanarProjection, posPerimeters, posPrepareInfill, posInfill, posIroning, posNonplanar, posContouring, posSupportMaterial, posSimplifyPath, posSimplifyInfill, posSimplifySupportPath, posDetectOverhangsForLift });
         invalidated |= m_print->invalidate_steps({ psSkirtBrim });
         m_slicing_params.valid = false;
         // The exact belt_floor_z_shift is recomputed when slice() runs again.
         m_belt_floor_z_shift_cache_valid = false;
     } else if (step == posSupportMaterial) {
         invalidated |= this->invalidate_steps({ posSimplifySupportPath });
+        if (this->has_conformal_support() && (this->is_step_done_unguarded(posPerimeters) || this->is_step_started_unguarded(posPerimeters)))
+            invalidated |= this->invalidate_step(posPerimeters);
         invalidated |= m_print->invalidate_steps({ psSkirtBrim });
         // SlicingParameters depend on support config (enable_support /
         // raft_layers / enforce_support_layers feed min/max layer height in
@@ -1953,6 +2780,15 @@ bool PrintObject::invalidate_step(PrintObjectStep step)
     // Wipe tower depends on the ordering of extruders, which in turn depends on everything.
     // It also decides about what the flush_into_infill / wipe_into_object / flush_into_support features will do,
     // and that too depends on many of the settings.
+    if (step >= posPerimeters && step <= posNonplanar && (this->has_conformal_support() || Nonplanar::support_free(m_config)))
+        invalidated |= this->invalidate_step(posSupportMaterial);
+    else if (step >= posPerimeters && step <= posNonplanar)
+        for (size_t region_id = 0; region_id < this->num_printing_regions(); ++region_id)
+            if (Nonplanar::bottom_shells_enabled(this->printing_region(region_id).config(), this->config()) ||
+                Nonplanar::full_conformal_thickness(this->printing_region(region_id).config(), *this) > 0.) {
+                invalidated |= this->invalidate_step(posSupportMaterial);
+                break;
+            }
     invalidated |= m_print->invalidate_step(psWipeTower);
     // Invalidate G-code export in any case.
     invalidated |= m_print->invalidate_step(psGCodeExport);
@@ -1962,12 +2798,15 @@ bool PrintObject::invalidate_step(PrintObjectStep step)
 bool PrintObject::invalidate_all_steps()
 {
 	// First call the "invalidate" functions, which may cancel background processing.
+    m_nonplanar_region_cache->clear();
     const bool inherited_invalidated = Inherited::invalidate_all_steps();
     const bool print_invalidated     = m_print->invalidate_all_steps();
     bool result = inherited_invalidated || print_invalidated;
 	// Then reset some of the depending values.
 	m_slicing_params.valid = false;
 	m_belt_floor_z_shift_cache_valid = false;
+    m_nonplanar_repair.reset();
+    m_oneshot.reset();
 	return result;
 }
 
@@ -1982,6 +2821,13 @@ bool PrintObject::invalidate_all_steps()
 // If a part of a region is of stBottom and stTop, the stBottom wins.
 void PrintObject::detect_surfaces_type()
 {
+bool curved = m_config.nonplanar_mode.value != NonplanarMode::Off || Nonplanar::wave_enabled(*this);
+    for (const PrintRegion &region : this->all_regions())
+curved |= WaveOverhangs::enabled(region.config(), *this);
+if (curved) {
+this->detect_surfaces_type_nonplanar();
+        return;
+                }
     BOOST_LOG_TRIVIAL(info) << "Detecting solid surfaces..." << log_memory_info();
 
     // Interface shells: the intersecting parts are treated as self standing objects supporting each other.
@@ -2462,22 +3308,975 @@ void PrintObject::detect_surfaces_type()
     m_typed_slices = true;
 }
 
-void PrintObject::process_external_surfaces()
+void PrintObject::detect_surfaces_type_nonplanar()
 {
-    BOOST_LOG_TRIVIAL(info) << "Processing external surfaces..." << log_memory_info();
+    BOOST_LOG_TRIVIAL(info) << "Detecting solid surfaces..." << log_memory_info();
 
-    // Cached surfaces covered by some extrusion, defining regions, over which the from the surfaces one layer higher are allowed to expand.
+    bool spiral_mode      = this->print()->config().spiral_mode.value && !Nonplanar::vase_with_conformal_roof(*this);
+    bool interface_shells = ! spiral_mode && m_config.interface_shells.value;
+    size_t num_layers     = spiral_mode ? std::min(size_t(this->printing_region(0).config().bottom_shell_layers), m_layers.size()) : m_layers.size();
+
+    for (Layer *l : m_layers) l->wave_overhang_shadow_polygons.clear();
+
+    for (size_t region_id = 0; region_id < this->num_printing_regions(); ++ region_id) {
+        BOOST_LOG_TRIVIAL(debug) << "Detecting solid surfaces for region " << region_id << " in parallel - start";
+#ifdef SLIC3R_DEBUG_SLICE_PROCESSING
+        for (Layer *layer : m_layers)
+            layer->m_regions[region_id]->export_region_fill_surfaces_to_svg_debug("1_detect_surfaces_type-initial");
+#endif
+        std::vector<Surfaces> surfaces_new;
+        if (interface_shells)
+            surfaces_new.assign(num_layers, Surfaces());
+	    tbb::parallel_for(
+            tbb::blocked_range<size_t>(0,
+            	spiral_mode ?
+            		((num_layers > 1) ? num_layers - 1 : num_layers) :
+            		m_layers.size()),
+            [this, region_id, interface_shells, &surfaces_new](const tbb::blocked_range<size_t>& range) {
+                bool bottom_is_fully_supported = this->has_support() && m_config.support_top_z_distance.value == 0 && is_auto(m_config.support_type.value);
+                if (m_config.support_type.value == stNormalAuto)
+                    bottom_is_fully_supported &= !m_config.bridge_no_support.value;
+                else if (m_config.support_type.value == stTreeAuto) {
+                    bottom_is_fully_supported &= (m_config.support_interface_top_layers.value > 0 && m_config.max_bridge_length.value == 0 && m_config.support_critical_regions_only.value==false);
+		                }
+                SurfaceType surface_type_bottom_other = bottom_is_fully_supported ? stBottom : stBottomBridge;
+                for (size_t idx_layer = range.begin(); idx_layer < range.end(); ++ idx_layer) {
+                    m_print->throw_if_canceled();
+                    Layer       *layer  = m_layers[idx_layer];
+                    LayerRegion *layerm = layer->m_regions[region_id];
+                    Layer       *upper_layer = (idx_layer + 1 < this->layer_count()) ? m_layers[idx_layer + 1] : nullptr;
+                    Layer       *lower_layer = (idx_layer > 0) ? m_layers[idx_layer - 1] : nullptr;
+                    const float offset = layerm->flow(frExternalPerimeter).scaled_width() / 10.f;
+
+                    ExPolygons     layerm_slices_surfaces = to_expolygons(layerm->slices.surfaces);
+                    if (layerm->region().config().counterbore_hole_bridging.value == chbFilled) {
+                        layerm_slices_surfaces = union_ex(layerm_slices_surfaces, to_expolygons(layerm->fill_surfaces.surfaces));
+                    }
+
+                    Surfaces nonplanar_surfaces;
+                    for (const Surface &surface : layerm->slices.surfaces)
+                        if (surface.is_nonplanar()) {
+                            if (surface.source_surface_id < 0 || surface.distance_to_top < 0)
+                                throw_nonplanar_internal(nonplanar_location(layer->print_z, layer->id()),
+                                    "shell without target surface or shell offset", this->id().id);
+                            nonplanar_surfaces.push_back(surface);
+                        }
+                    ExPolygons planar_surfaces = nonplanar_surfaces.empty() ? layerm_slices_surfaces :
+                        diff_ex(layerm_slices_surfaces, nonplanar_surfaces, ApplySafetyOffset::Yes);
+
+                    Surfaces top;
+                    if (upper_layer) {
+                        ExPolygons upper_slices = interface_shells ?
+                            diff_ex(layerm_slices_surfaces, upper_layer->m_regions[region_id]->slices.surfaces, ApplySafetyOffset::Yes) :
+                            diff_ex(layerm_slices_surfaces, upper_layer->lslices, ApplySafetyOffset::Yes);
+                        if (nonplanar_surfaces.empty())
+                            surfaces_append(top, opening_ex(upper_slices, offset), stTop);
+                        else
+                            surfaces_append(top, diff_ex(opening_ex(upper_slices, offset), nonplanar_surfaces, ApplySafetyOffset::Yes), stTop);
+                    } else if (! nonplanar_surfaces.empty()) {
+                        surfaces_append(top, union_ex(planar_surfaces), stTop);
+                    } else {
+                        top = layerm->slices.surfaces;
+                        for (Surface &surface : top)
+                            surface.surface_type = stTop;
+                    }
+
+                    Surfaces bottom;
+                    if (lower_layer) {
+#if 0
+                        Polygons lower_slices = interface_shells ?
+                            to_polygons(lower_layer->get_region(region_id)->slices.surfaces) :
+                            to_polygons(lower_layer->slices);
+                        surfaces_append(bottom,
+                            opening_ex(diff(layerm_slices_surfaces, lower_slices, true), offset),
+                            surface_type_bottom_other);
+#else
+                        surfaces_append(
+                            bottom,
+                            opening_ex(
+                                nonplanar_surfaces.empty() ?
+                                    diff_ex(layerm_slices_surfaces, lower_layer->lslices, ApplySafetyOffset::Yes) :
+                                    diff_ex(diff_ex(layerm_slices_surfaces, lower_layer->lslices, ApplySafetyOffset::Yes),
+                                            nonplanar_surfaces, ApplySafetyOffset::Yes),
+                                offset),
+                            surface_type_bottom_other);
+                        if (interface_shells) {
+                            surfaces_append(
+                                bottom,
+                                opening_ex(
+                                    diff_ex(
+                                        diff_ex(
+                                            intersection(layerm_slices_surfaces, lower_layer->lslices),
+                                            lower_layer->m_regions[region_id]->slices.surfaces,
+                                            ApplySafetyOffset::Yes),
+                                        nonplanar_surfaces,
+                                        ApplySafetyOffset::Yes),
+                                    offset),
+                                stBottom);
+                        }
+#endif
+                    } else {
+                        bottom = layerm->slices.surfaces;
+                        for (Surface &surface : bottom)
+                            surface.surface_type = stBottom;
+                    }
+
+                    if (! top.empty() && ! bottom.empty()) {
+                        const auto cracks = intersection_ex(top, bottom);
+                        if (!cracks.empty()) {
+                            if (lower_layer) {
+                                const float small_crack_threshold = -layerm->flow(frExternalPerimeter).scaled_width() * 1.5;
+                                
+                                for (const auto& crack : cracks) {
+                                    if (offset_ex(crack, small_crack_threshold).empty()) {
+                                        if (std::any_of(bottom.begin(), bottom.end(), [&crack, small_crack_threshold](const Surface& s) {
+                                                const auto& se = s.expolygon;
+                                                return diff_ex(crack, se, ApplySafetyOffset::Yes).empty()
+                                                    && se.area() > crack.area() * 2
+                                                    && !offset_ex(diff_ex(se, crack), small_crack_threshold).empty();
+                                        })) continue;
+
+                                        Surfaces bot_tmp;
+                                        for (auto& b : bottom) {
+                                            surfaces_append(bot_tmp, diff_ex(b.expolygon, offset_ex(crack, -small_crack_threshold)), b.surface_type);
+                                        }
+                                        bottom = std::move(bot_tmp);
+                                    }
+                                }
+                            }
+
+                            Polygons top_polygons = to_polygons(std::move(top));
+                            top.clear();
+                            surfaces_append(top, diff_ex(top_polygons, bottom), stTop);
+                        }
+                    }
+
+                    const PrintRegionConfig &region_config  = layerm->region().config();
+                    const double             top_expansion  = region_config.top_surface_expansion.value;
+                    if (top_expansion > 0. && region_config.top_shell_layers.value > 0 &&
+                        region_config.top_surface_density.value > 0. && ! top.empty()) {
+                        const double     d = scale_(top_expansion);
+                        const ExPolygons T = union_ex(to_expolygons(top));
+                        const int    wall_loops = region_config.only_one_wall_top.value ? std::min(region_config.wall_loops.value, 1)
+                                                                                        : region_config.wall_loops.value;
+                        const double wall_band  = wall_loops <= 0 ? 0. :
+                            double(layerm->flow(frExternalPerimeter).scaled_width()) +
+                            double(layerm->flow(frPerimeter).scaled_spacing()) * double(wall_loops - 1);
+                        const double margin     = scale_(region_config.top_surface_expansion_margin.value);
+                        const float  min_top    = float(layerm->flow(frTopSolidInfill).scaled_width());
+                        const auto   direction  = region_config.top_surface_expansion_direction.value;
+
+                        ExPolygons grown;
+                        for (const ExPolygon &island : union_ex(layerm_slices_surfaces)) {
+                            const ExPolygons infill_region = wall_band > 0. ? offset_ex(island, -float(wall_band)) : ExPolygons{ island };
+                            const ExPolygons island_top    = intersection_ex(
+                                ClipperUtils::clip_clipper_polygons_with_subject_bbox(T, get_extents(island).inflated(SCALED_EPSILON)),
+                                infill_region);
+                            if (opening_ex(island_top, min_top).empty())
+                                continue;
+                            ExPolygons expanded = offset_ex(island_top, float(d), jtMiter, 2.);
+                            if (direction != TopSurfaceExpansionDirection::InwardAndOutward) {
+                                ExPolygons outline;
+                                outline.reserve(island_top.size());
+                                for (const ExPolygon &ex : island_top)
+                                    outline.emplace_back(ex.contour);
+                                outline = union_ex(outline);
+                                expanded = direction == TopSurfaceExpansionDirection::Inward ?
+                                    intersection_ex(expanded, outline) :
+                                    diff_ex(expanded, diff_ex(outline, island_top));
+                            }
+                            const ExPolygons allowed = margin > 0. ? offset_ex(infill_region, -float(margin)) : infill_region;
+                            append(grown, intersection_ex(expanded, allowed));
+                        }
+
+                        ExPolygons new_top = diff_ex(union_ex(T, grown), to_expolygons(bottom));
+                        top.clear();
+                        surfaces_append(top, std::move(new_top), stTop);
+                    }
+
+        #ifdef SLIC3R_DEBUG_SLICE_PROCESSING
+                    {
+                        static int iRun = 0;
+                        std::vector<std::pair<Slic3r::ExPolygons, SVG::ExPolygonAttributes>> expolygons_with_attributes;
+                        expolygons_with_attributes.emplace_back(std::make_pair(union_ex(top),                           SVG::ExPolygonAttributes("green")));
+                        expolygons_with_attributes.emplace_back(std::make_pair(union_ex(bottom),                        SVG::ExPolygonAttributes("brown")));
+                        expolygons_with_attributes.emplace_back(std::make_pair(to_expolygons(layerm->slices.surfaces),  SVG::ExPolygonAttributes("black")));
+                        SVG::export_expolygons(debug_out_path("1_detect_surfaces_type_%d_region%d-layer_%f.svg", iRun ++, region_id, layer->print_z).c_str(), expolygons_with_attributes);
+                    }
+        #endif
+                    Surfaces &surfaces_out = interface_shells ? surfaces_new[idx_layer] : layerm->slices.surfaces;
+                    Surfaces  surfaces_backup;
+                    if (! interface_shells) {
+                        surfaces_backup = std::move(surfaces_out);
+                        surfaces_out.clear();
+                    }
+                    const ExPolygons& surfaces_prev_expolys = interface_shells ? layerm_slices_surfaces : to_expolygons(surfaces_backup);
+
+                    {
+                        Polygons topbottom = to_polygons(top);
+                        polygons_append(topbottom, to_polygons(bottom));
+                        polygons_append(topbottom, to_polygons(nonplanar_surfaces));
+                        surfaces_append(surfaces_out, diff_ex(surfaces_prev_expolys, topbottom), stInternal);
+                    }
+
+                    surfaces_append(surfaces_out, std::move(top));
+                    surfaces_append(surfaces_out, std::move(bottom));
+                    surfaces_append(surfaces_out, std::move(nonplanar_surfaces));
+
+        #ifdef SLIC3R_DEBUG_SLICE_PROCESSING
+                    layerm->export_region_slices_to_svg_debug("detect_surfaces_type-final");
+        #endif
+	            	}
+	        }
+	    );
+	    m_print->throw_if_canceled();
+        if (interface_shells) {
+            for (size_t idx_layer = 0; idx_layer < num_layers; ++ idx_layer)
+                m_layers[idx_layer]->m_regions[region_id]->slices.surfaces = std::move(surfaces_new[idx_layer]);
+	}
+
+        if (spiral_mode) {
+        	if (num_layers > 1)
+	        	m_layers[num_layers - 1]->m_regions[region_id]->slices.set_type(stTop);
+	        for (size_t i = num_layers; i < m_layers.size(); ++ i)
+	        	m_layers[i]->m_regions[region_id]->slices.set_type(stInternal);
+        }
+        
+        if( (this->config().enable_extra_bridge_layer.value == eblApplyToAll) || (this->config().enable_extra_bridge_layer.value == eblExternalBridgeOnly)){
+            const size_t last = (m_layers.empty() ? 0 : m_layers.size() - 1);
+
+            std::vector<Polygons> bridge_polys_per_layer(last);
+            tbb::parallel_for(tbb::blocked_range<size_t>(0, last), [this, region_id, &bridge_polys_per_layer](const tbb::blocked_range<size_t> &range) {
+                for (size_t i = range.begin(); i < range.end(); ++i) {
+                    m_print->throw_if_canceled();
+                    const Surfaces &bot_surfs = m_layers[i]->m_regions[region_id]->slices.surfaces;
+                    for (const Surface &sbot : bot_surfs) {
+                        if (sbot.surface_type == stBottomBridge) {
+                            polygons_append(bridge_polys_per_layer[i], to_polygons(sbot));
+                        }
+                    }
+                }
+            });
+
+            tbb::parallel_for( tbb::blocked_range<size_t>(0, last), [this, region_id, &bridge_polys_per_layer](const tbb::blocked_range<size_t> &range) {
+                for (size_t i = range.begin(); i < range.end(); ++i) {
+                    m_print->throw_if_canceled();
+
+                    const Polygons &polygons_bridge = bridge_polys_per_layer[i];
+
+                    if (polygons_bridge.empty())
+                        continue;
+                    
+                    Surfaces &top_surfs = m_layers[i + 1]->m_regions[region_id]->slices.surfaces;
+                    Surfaces new_surfaces;
+                    new_surfaces.reserve(top_surfs.size());
+                    
+                    LayerRegion *layerm = m_layers[i]->m_regions[region_id];
+                    int number_of_internal_walls = std::max(0, layerm->m_region->config().wall_loops - 1);
+                    float        offset_distance = layerm->flow(frExternalPerimeter).scaled_width()
+                                                    + ((layerm->flow(frPerimeter).scaled_width()) * number_of_internal_walls);
+                    ExPolygons same_layer_top_expanded;
+                    {
+                        ExPolygons same_layer_top;
+                        for (const Surface &s : top_surfs) {
+                            if (s.surface_type == stTop)
+                                same_layer_top.push_back(s.expolygon);
+                        }
+                        if (! same_layer_top.empty())
+                            same_layer_top_expanded = offset_ex(same_layer_top, offset_distance);
+                    }
+
+                    for (Surface &s_up : top_surfs) {
+                        if (s_up.surface_type != stInternal) {
+                            new_surfaces.push_back(std::move(s_up));
+                            continue;
+                        }
+                        Polygons p_up = to_polygons(s_up);
+                        ExPolygons overlap   = intersection_ex(p_up, polygons_bridge , ApplySafetyOffset::Yes);
+                        overlap = offset_ex(shrink_ex(overlap, offset_distance), offset_distance);
+
+                        if (! same_layer_top_expanded.empty() && ! overlap.empty())
+                            overlap = diff_ex(overlap, same_layer_top_expanded, ApplySafetyOffset::Yes);
+
+                        ExPolygons remainder = diff_ex(p_up, overlap, ApplySafetyOffset::Yes);
+                        
+                        ExPolygons unified_remainder = union_safety_offset_ex(remainder);
+                        for (auto &ex_remainder : unified_remainder) {
+                            Surface s(stInternal, ex_remainder);
+                            new_surfaces.push_back(std::move(s));
+                        }
+                        ExPolygons unified_overlap = union_safety_offset_ex(overlap);
+                        for (auto &ex_overlap : unified_overlap) {
+                            Surface s(stInternalAfterExternalBridge, ex_overlap);
+                            new_surfaces.push_back(std::move(s));
+                        }
+                    }
+                    top_surfs = std::move(new_surfaces);
+                }
+            }
+            );
+            for (size_t region_id = 0; region_id < this->num_printing_regions(); ++region_id) {
+                tbb::parallel_for( tbb::blocked_range<size_t>(0, m_layers.size()), [this, region_id](const tbb::blocked_range<size_t> &range) {
+                    for (size_t idx_layer = range.begin(); idx_layer < range.end(); ++idx_layer) {
+                        Surfaces &surfs = m_layers[idx_layer]->m_regions[region_id]->slices.surfaces;
+                        for (Surface &s : surfs) {
+                            if (s.surface_type == stInternalAfterExternalBridge) {
+                                s.surface_type = stBottomBridge;
+                            }
+                        }
+                    }
+                }
+              );
+            }
+        }
+        {
+            const PrintRegionConfig &rconf = this->printing_region(region_id).config();
+            const int floor_layers        = rconf.wave_overhang_floor_layers.value;
+            const int bottom_shell_layers = rconf.bottom_shell_layers.value;
+            const int top_shell_layers    = rconf.top_shell_layers.value;
+            const int shadow_up   = std::max(floor_layers, bottom_shell_layers);
+            const int shadow_down = top_shell_layers;
+            if (WaveOverhangs::enabled(rconf, *this)) {
+                tbb::parallel_for(tbb::blocked_range<size_t>(0, m_layers.size()),
+                    [this, shadow_up, shadow_down](const tbb::blocked_range<size_t> &range) {
+                        for (size_t idx_layer = range.begin(); idx_layer < range.end(); ++ idx_layer) {
+                            m_print->throw_if_canceled();
+                            Layer *layer = m_layers[idx_layer];
+
+                            Polygons shadow = std::move(layer->wave_overhang_shadow_polygons);
+                            append(shadow, layer->wave_overhang_floor_polygons);
+                            for (int k = 1; k <= shadow_up; ++k) {
+                                if ((int)idx_layer - k < 0) break;
+                                append(shadow, m_layers[idx_layer - k]->wave_overhang_floor_polygons);
+                            }
+                            for (int k = 1; k <= shadow_down; ++k) {
+                                if (idx_layer + k >= m_layers.size()) break;
+                                append(shadow, m_layers[idx_layer + k]->wave_overhang_floor_polygons);
+                            }
+                            if (!shadow.empty())
+                                shadow = union_(shadow);
+                            layer->wave_overhang_shadow_polygons = std::move(shadow);
+                        }
+                    });
+                m_print->throw_if_canceled();
+            }
+        }
+
+        BOOST_LOG_TRIVIAL(debug) << "Detecting solid surfaces for region " << region_id << " - clipping in parallel - start";
+        tbb::parallel_for(
+            tbb::blocked_range<size_t>(0, m_layers.size()),
+            [this, region_id](const tbb::blocked_range<size_t>& range) {
+                for (size_t idx_layer = range.begin(); idx_layer < range.end(); ++ idx_layer) {
+                    m_print->throw_if_canceled();
+                    // BOOST_LOG_TRIVIAL(trace) << "Processing external surface, layer" << m_layers[layer_idx]->print_z;
+                    LayerRegion *layerm = m_layers[idx_layer]->m_regions[region_id];
+                    layerm->slices_to_fill_surfaces_clipped();
+#ifdef SLIC3R_DEBUG_SLICE_PROCESSING
+                    layerm->export_region_fill_surfaces_to_svg_debug("1_detect_surfaces_type-final");
+#endif
+                }
+            });
+        m_print->throw_if_canceled();
+        BOOST_LOG_TRIVIAL(debug) << "Detecting solid surfaces for region " << region_id << " - clipping in parallel - end";
+                }
+    m_typed_slices = true;
+                    }
+double PrintObject::curved_footprint() const
+{
+    double total = 0.;
+    for (const auto &surface : m_nonplanar_surfaces)
+        for (const ExPolygon &polygon : surface.horizontal_projection())
+            total += polygon.area() * SCALING_FACTOR * SCALING_FACTOR;
+    return total;
+                    }
+bool
+PrintObject::check_nonplanar_collisions(NonplanarSurface &surface)
+{
+    Polygons nonplanar_polygon = to_polygons(surface.horizontal_projection());
+	for (size_t region_id = 0; region_id < this->num_printing_regions(); ++ region_id) {
+        Polygons collider;
+        for (size_t idx_layer = 0; idx_layer < m_layers.size(); ++ idx_layer) {
+            m_print->throw_if_canceled();
+            Layer       *layer  = m_layers[idx_layer];
+            LayerRegion *layerm = layer->m_regions[region_id];
+
+            if (surface.stats.min.z > layer->slice_z + layer->height) continue;
+            if (surface.stats.max.z < layer->slice_z) break;
+
+            BOOST_LOG_TRIVIAL(trace) << "Check nonplanar collisions for region " << region_id << " and layer " << layer->print_z;
+
+            ExPolygons collisions = union_ex(intersection(layerm->slices.surfaces, diff(collider, nonplanar_polygon)));
+
+#ifdef SLIC3R_DEBUG_SLICE_PROCESSING
+                {
+                    static int iRun = 0;
+                    SVG svg(debug_out_path("Layer-%u-collider-%u_collisions_layer%.2f.svg", layer->id(), iRun++, layer->print_z), get_extents(layerm->slices.surfaces));
+                    svg.draw(layerm->slices.surfaces, "blue");
+                    svg.draw(collisions, "red", 0.7f);
+                    svg.arrows = false;
+                    svg.Close();
+                }
+#endif
+
+            if (!collisions.empty()) {
+                double area = 0;
+                for (auto& c : collisions){
+                    area += c.area();
+                }
+
+                if (1.0 < unscale<double>(unscale<double>(area))) {
+                    BOOST_LOG_TRIVIAL(trace) << "Surface removed: collision on layer " << layer->print_z << "mm (" << unscale<double>(unscale<double>(area)) << " mm²)";
+
+#ifdef SLIC3R_DEBUG_SLICE_PROCESSING
+                {
+                    static int iRun = 0;
+                    SVG svg(debug_out_path("Layer-%u-collider-%u_removed_layer%.2f.svg", layer->id(), iRun++, layer->print_z), get_extents(layerm->slices.surfaces));
+                    svg.draw(layerm->slices.surfaces, "blue");
+                    svg.draw(union_ex(diff(collider,nonplanar_polygon)), "red", 0.7f);
+                    svg.draw_outline(collider);
+                    svg.arrows = false;
+                    svg.Close();
+                }
+#endif
+
+                    return true;
+                }
+            }
+
+            if (layer->upper_layer != NULL) {
+                Layer* upper_layer = layer->upper_layer;
+                LayerRegion *upper_layerm = upper_layer->m_regions[region_id];
+                collider = union_(
+                                intersection(
+                                    diff_ex(layerm->slices.surfaces, upper_layerm->slices.surfaces, ApplySafetyOffset::No),
+                                    nonplanar_polygon,
+                                    ApplySafetyOffset::No),
+                                collider);
+
+#ifdef SLIC3R_DEBUG_SLICE_PROCESSING
+                {
+                    static int iRun = 0;
+                    SVG svg(debug_out_path("Layer-%u-collider-%u_layer%.2f.svg", layer->id(), iRun++, layer->print_z), get_extents(layerm->slices.surfaces));
+                    svg.draw_outline(collider, "black", scale_(0.1f));
+                    svg.Close();
+                }
+#endif
+            }
+        }
+    }
+
+    return false;
+}
+
+void
+PrintObject::detect_nonplanar_surfaces()
+{
+    if(!curved_tops_mode(m_config.nonplanar_mode.value)) return;
+    bool moved_surfaces = false;
+        for (Layer *layer : m_layers)
+                for (LayerRegion *layerm : layer->m_regions)
+            layerm->clear_nonplanar_surfaces();
+        for (Layer *layer : m_layers) {
+            layer->region_slices_before_nonplanar.clear();
+            layer->lslices_before_nonplanar.clear();
+        if (layer->id() == 0)
+                continue;
+        Polygons merged;
+        for (LayerRegion *layerm : layer->m_regions) {
+            layer->region_slices_before_nonplanar.emplace_back(to_expolygons(layerm->slices.surfaces));
+            polygons_append(merged, to_polygons(layerm->slices.surfaces));
+    }
+        layer->lslices_before_nonplanar = union_safety_offset_ex(merged);
+        }
+    for (size_t region_id = 0; region_id < this->num_printing_regions(); ++ region_id) {
+            m_print->throw_if_canceled();
+        BOOST_LOG_TRIVIAL(trace) << "detect_nonplanar_surfaces for region " << region_id;
+        const PrintRegion &region = this->printing_region(region_id);
+        std::optional<double> planar_ironing_from_z;
+        if (!m_layers.empty() && Layer::choose_ironing_extruder(region.config(), m_print->config().spiral_mode, true) >= 0)
+            planar_ironing_from_z = region.config().ironing_type == IroningType::TopmostOnly ?
+                m_layers.back()->slice_z : m_layers.front()->slice_z;
+        for (const auto& nonplanar_surface: this->nonplanar_surfaces()) {
+            ExPolygons raw_projection = nonplanar_surface.horizontal_projection(planar_ironing_from_z);
+            if (const auto *repair = nonplanar_repair(); repair != nullptr) {
+                Polygons struck;
+                for (const auto &disc : repair->planar) {
+                    if (std::isfinite(disc.z) && (disc.z + disc.radius < nonplanar_surface.stats.min.z ||
+                        disc.z - disc.radius > nonplanar_surface.stats.max.z))
+                continue;
+                    Polygon circle = make_circle(scale_(disc.radius), scale_(0.01));
+                    circle.translate(Point::new_scale(disc.p));
+                    struck.emplace_back(std::move(circle));
+    }
+                raw_projection = diff_ex(raw_projection, struck, ApplySafetyOffset::No);
+    }
+            const float boundary_radius = 2.f * region.flow(*this, frExternalPerimeter,
+                m_config.layer_height.value, false).scaled_width();
+            const auto *hints = nonplanar_repair();
+            const bool native_mesh = curved_tops_mode(m_config.nonplanar_mode.value) &&
+                (curved_tops_mode(m_config.nonplanar_mode.value) ||
+                 (hints != nullptr && hints->curved_finish == Nonplanar::RepairHints::CurvedFinish::NativeMesh));
+            ExPolygons projection = native_mesh ? raw_projection : intersection_ex(raw_projection,
+                opening_ex(raw_projection, boundary_radius, jtRound, scale_(0.01)), ApplySafetyOffset::No);
+            if (curved_tops_mode(m_config.nonplanar_mode.value) && !native_mesh)
+                projection = Nonplanar::smooth_curved_top_footprint(projection, unscale<double>(boundary_radius));
+            float distance_to_top = 0.0f;
+            const int curved_shells = curved_top_layers(*this);
+            size_t previous_home = std::numeric_limits<size_t>::max();
+            for (int shell_thickness = 0; curved_shells > shell_thickness; ++shell_thickness){
+                for (LayerPtrs::reverse_iterator home_layer_it = this->m_layers.rbegin(); home_layer_it != this->m_layers.rend(); ++home_layer_it){
+                    Layer* home_layer        = *home_layer_it;
+                    LayerRegion &home_layerm = *home_layer->m_regions[region_id];
+                    if (home_layer->slice_z > nonplanar_surface.stats.max.z - distance_to_top || home_layer->id() >= previous_home) continue;
+                    previous_home = home_layer->id();
+                    for (LayerPtrs::iterator layer_it = this->m_layers.begin(); layer_it != this->m_layers.end(); ++layer_it){
+                        Layer* layer        = *layer_it;
+                        LayerRegion &layerm = *layer->m_regions[region_id];
+                        if (nonplanar_surface.stats.min.z-layer->height-distance_to_top > layer->slice_z) continue;
+                        if (home_layer->slice_z < layer->slice_z) break;
+                        if (layer->lower_layer == NULL) continue;
+                        BOOST_LOG_TRIVIAL(trace) << "detect_nonplanar_surfaces for region " << region_id << " and layer " << layer->print_z;
+                        Surfaces layerm_slices_surfaces = layerm.slices.surfaces;
+                        SurfaceCollection topNonplanar;
+                        if (layer->upper_layer != NULL) {
+                            Layer* upper_layer = layer->upper_layer;
+                            LayerRegion &upper_layerm = *upper_layer->m_regions[region_id];
+                            Surfaces upper_surfaces = upper_layerm.slices.surfaces;
+                            ExPolygons exposed = intersection_ex(
+                                    projection,
+                                union_ex(
+                                    diff_ex(
+                                        layerm_slices_surfaces,
+                                        upper_surfaces,
+                                        ApplySafetyOffset::No)),
+                                        ApplySafetyOffset::No);
+                            Polygons other_regions;
+                            for (size_t other = 0; other < upper_layer->region_slices_before_nonplanar.size(); ++other)
+                                if (other != region_id)
+                                    polygons_append(other_regions, to_polygons(upper_layer->region_slices_before_nonplanar[other]));
+                            if (!exposed.empty() && !other_regions.empty())
+                                exposed = diff_ex(exposed, other_regions, ApplySafetyOffset::No);
+                            topNonplanar.append(
+                                std::move(exposed),
+                                (shell_thickness == 0 ? stTopNonplanar : stInternalSolidNonplanar),
+                                distance_to_top
+	    );
+                            SurfaceCollection upper_nonplanar;
+                            for (const Surface &s : upper_surfaces){
+                                if (s.is_nonplanar() && s.source_surface_id == nonplanar_surface.stable_id &&
+                                    s.distance_to_top < distance_to_top) {
+                                    upper_nonplanar.surfaces.push_back(s);
+        }
+        }
+                            if (upper_nonplanar.size() > 0)
+                            topNonplanar.append(
+                                intersection_ex(
+                                    projection,
+                                        to_expolygons(upper_nonplanar.surfaces),
+                                    ApplySafetyOffset::No),
+                                (shell_thickness == 0 ? stTopNonplanar : stInternalSolidNonplanar),
+                                distance_to_top
+	    );
+                        }
+                        else {
+                            topNonplanar.append(
+                                intersection_ex(
+                                    projection,
+                                    union_ex(to_expolygons(layerm_slices_surfaces)),
+                                    ApplySafetyOffset::No),
+                                (shell_thickness == 0 ? stTopNonplanar : stInternalSolidNonplanar),
+                                distance_to_top
+	    );
+                        }
+                        if (!topNonplanar.surfaces.empty()) {
+                            Surfaces painted;
+                            for (const Surface &piece : topNonplanar.surfaces)
+                                surfaces_append(painted, Nonplanar::nonplanar_paint_mask(*this, layer->id(),
+                                    ExPolygons{piece.expolygon}), piece);
+                            topNonplanar.surfaces = std::move(painted);
+                        }
+                        if (topNonplanar.size() > 0) {
+                            BoundingBox claim;
+                            for (const Surface &piece : topNonplanar.surfaces)
+                                claim.merge(get_extents(piece.expolygon));
+                            Polygons owned;
+                            for (const Surface &s : layerm_slices_surfaces)
+                                if (s.is_nonplanar() && claim.overlap(get_extents(s.expolygon)))
+                                    polygons_append(owned, to_polygons(s.expolygon));
+                            if (! owned.empty()) {
+                                owned = union_(owned);
+                                const BoundingBox owned_box = get_extents(owned);
+                                Surfaces unclaimed;
+                                double overlap = 0;
+                                for (const Surface &piece : topNonplanar.surfaces) {
+                                    const BoundingBox piece_box = get_extents(piece.expolygon);
+                                    if (! owned_box.overlap(piece_box)) {
+                                        unclaimed.push_back(piece);
+            continue;
+}
+                                    ExPolygons rest = diff_ex(piece.expolygon,
+                                        ClipperUtils::clip_clipper_polygons_with_subject_bbox(owned, piece_box.inflated(SCALED_EPSILON)),
+                                        ApplySafetyOffset::No);
+                                    overlap += std::max(0., piece.expolygon.area() - area(rest));
+                                    surfaces_append(unclaimed, std::move(rest), piece);
+        }
+                                if (overlap > 0)
+                                    BOOST_LOG_TRIVIAL(warning) << "Nonplanar surface " << nonplanar_surface.stable_id
+                                        << " shell offset " << distance_to_top << " overlaps an existing shell in layer "
+                                        << layer->id() << " by " << overlap * SCALING_FACTOR * SCALING_FACTOR << " mm2; kept the first owner";
+                                topNonplanar.surfaces = std::move(unclaimed);
+    }
+    }
+                        if (topNonplanar.size() > 0) {
+                            for (Surface &source_piece : topNonplanar.surfaces) {
+                                source_piece.source_layer_id = layer->id();
+                                source_piece.source_surface_id = nonplanar_surface.stable_id;
+    }
+                            BOOST_LOG_TRIVIAL(trace) << "Removing " << topNonplanar.size() << " nonplanar surfaces from layer " << layer->print_z;
+                            layerm.remove_nonplanar_slices(topNonplanar);
+                            BOOST_LOG_TRIVIAL(trace) << "Adding " << topNonplanar.size() << " nonplanar surfaces to layer " << home_layer->print_z;
+                            home_layerm.append_top_nonplanar_slices(topNonplanar);
+                            home_layerm.append_nonplanar_surface(nonplanar_surface);
+                            moved_surfaces = true;
+                        }
+                        }
+                    distance_to_top += home_layer->height;
+            break;
+                        }
+                    }
+                }
+                }
+    if (! moved_surfaces)
+        for (Layer *layer : m_layers) {
+            layer->region_slices_before_nonplanar.clear();
+            layer->lslices_before_nonplanar.clear();
+}
+    if(moved_surfaces) {
+        for (Layer *layer : m_layers)
+            if (layer->id() > 0) {
+                for (LayerRegion *layerm : layer->m_regions)
+                    layerm->merge_nonplanar_shell_slices();
+                layer->make_slices();
+        }
+        for (Layer *layer : m_layers) {
+            layer->lslices_bboxes.clear();
+            for (const ExPolygon &expoly : layer->lslices)
+                layer->lslices_bboxes.emplace_back(get_extents(expoly));
+        }
+}
+#ifdef SLIC3R_DEBUG_SLICE_PROCESSING
+    for (size_t region_id = 0; region_id < this->num_printing_regions(); ++ region_id) {
+        for (const Layer *layer : m_layers) {
+                    LayerRegion *layerm = layer->m_regions[region_id];
+            layerm->export_region_slices_to_svg_debug("0_detect_nonplanar_surfaces");
+            layerm->export_region_fill_surfaces_to_svg_debug("0_detect_nonplanar_surfaces");
+}
+}
+#endif
+    m_typed_slices = true;
+        }
+void
+PrintObject::project_nonplanar_surfaces()
+{
+    if (!curved_tops_mode(m_config.nonplanar_mode.value) || is_step_done(posNonplanarProjection))
+        return;
+    set_started(posNonplanarProjection);
+    struct PlanarLayer {
+        std::vector<Surfaces> slices;
+        ExPolygons outlines;
+        std::vector<BoundingBox> boxes;
+    };
+    std::vector<PlanarLayer> planar(m_layers.size());
+    for (size_t i = 0; i < m_layers.size(); ++i) {
+        Layer &layer = *m_layers[i];
+        planar[i].outlines = layer.lslices;
+        planar[i].boxes = layer.lslices_bboxes;
+        for (const LayerRegion *region : layer.regions())
+            planar[i].slices.push_back(region->slices.surfaces);
+                        }
+    this->detect_nonplanar_surfaces();
+    struct ShellLayer : Layer {
+        ShellLayer(const Layer &source, PrintObject *object) :
+            Layer(source.id(), object, source.height, source.print_z, source.slice_z) {}
+    };
+    std::vector<std::unique_ptr<ShellLayer>> shells;
+    std::vector<std::vector<ExPolygons>> replaced(m_layers.size());
+    Polygons patch_polygons;
+    std::map<int, Polygons> top_footprints;
+    std::map<int, float> top_insets;
+    for (size_t i = 0; i < m_layers.size(); ++i) {
+        Layer &layer = *m_layers[i];
+        auto shell = std::make_unique<ShellLayer>(layer, this);
+        for (size_t r = 0; r < layer.region_count(); ++r) {
+            LayerRegion &region = *layer.get_region(int(r));
+            LayerRegion &target = *shell->add_region(&region.region());
+            Surfaces remaining;
+            for (const Surface &surface : region.slices.surfaces)
+                if (surface.is_nonplanar()) {
+                    target.slices.surfaces.push_back(surface);
+                    polygons_append(patch_polygons, to_polygons(surface.expolygon));
+                    if (surface.distance_to_top >= 0.f && surface.distance_to_top < 0.001f) {
+                        polygons_append(top_footprints[surface.source_surface_id], to_polygons(surface.expolygon));
+                        top_insets[surface.source_surface_id] = std::max(top_insets[surface.source_surface_id],
+                            float(0.5 * region.flow(frExternalPerimeter).scaled_width()));
+		}
+                } else
+                    remaining.push_back(surface);
+            for (const NonplanarSurface &surface : region.nonplanar_surfaces())
+                target.append_nonplanar_surface(surface);
+            replaced[i].push_back(diff_ex(planar[i].slices[r], remaining, ApplySafetyOffset::No));
+            region.slices.surfaces = std::move(planar[i].slices[r]);
+		}
+        layer.lslices = std::move(planar[i].outlines);
+        layer.lslices_bboxes = std::move(planar[i].boxes);
+        shell->make_slices();
+        shells.emplace_back(std::move(shell));
+		}
+    tbb::parallel_for(tbb::blocked_range<size_t>(0, shells.size()), [this, &shells](const tbb::blocked_range<size_t> &range) {
+        for (size_t i = range.begin(); i < range.end(); ++i) {
+		                m_print->throw_if_canceled();
+            Layer &shell = *shells[i];
+                        if (shell.empty())
+                        continue;
+            shell.make_perimeters();
+            for (LayerRegion *region : shell.regions())
+                region->slices_to_fill_surfaces_clipped();
+            shell.make_fills(&m_adaptive_fill_octrees, m_lightning_generator.get());
+            for (LayerRegion *region : shell.regions())
+                region->project_nonplanar_surfaces();
+		}
+        });
+    std::vector<Layer *> boundary_layers;
+    for (const auto &shell : shells) boundary_layers.push_back(shell.get());
+    if (m_config.nonplanar_continuous_top.value)
+        Nonplanar::make_continuous_curved_tops(*this, boundary_layers);
+    Nonplanar::finish_curved_top_boundaries(*this, boundary_layers);
+    const ExPolygons patch_footprint = union_ex(patch_polygons);
+    if (!m_nonplanar_repair) m_nonplanar_repair = std::make_shared<Nonplanar::RepairHints>();
+    m_nonplanar_repair->curved_top_areas.clear();
+    for (const auto &[id, polygons] : top_footprints)
+        m_nonplanar_repair->curved_top_areas[id] = area(offset_ex(union_ex(polygons), -top_insets[id])) *
+            SCALING_FACTOR * SCALING_FACTOR;
+    const std::array<std::uint64_t, 3> generation{{this->step_state_with_timestamp(posPerimeters).timestamp,
+        this->step_state_with_timestamp(posInfill).timestamp, this->step_state_with_timestamp(posIroning).timestamp}};
+    if (!m_nonplanar_repair->curved_scaffold || m_nonplanar_repair->curved_scaffold->owner != this ||
+        m_nonplanar_repair->curved_scaffold->generation != generation) {
+        m_nonplanar_repair->curved_scaffold = std::make_shared<Nonplanar::CurvedTopsScaffold>();
+        m_nonplanar_repair->curved_scaffold->owner = this;
+        m_nonplanar_repair->curved_scaffold->generation = generation;
+	}
+    std::map<float, ExPolygons> inset_footprints;
+    for (size_t i = 0; i < m_layers.size(); ++i)
+        for (size_t r = 0; r < m_layers[i]->region_count(); ++r) {
+            LayerRegion &region = *m_layers[i]->get_region(int(r));
+            const float inset = -float(0.5 * region.flow(frTopSolidInfill).scaled_width());
+            auto footprint = inset_footprints.find(inset);
+            if (footprint == inset_footprints.end())
+                footprint = inset_footprints.emplace(inset, offset_ex(patch_footprint, inset)).first;
+            const ExPolygons area = intersection_ex(replaced[i][r], footprint->second, ApplySafetyOffset::No);
+            const LayerRegion &source_shell = *shells[i]->get_region(int(r));
+            if (!area.empty() || source_shell.has_extrusions())
+                m_nonplanar_repair->curved_scaffold->remember(region);
+            if (!area.empty()) {
+                const BoundingBox box = get_extents(area);
+                Nonplanar::clip_planar_remainder(region.perimeters, area, box);
+                Nonplanar::clip_planar_remainder(region.fills, area, box);
+                Nonplanar::clip_planar_remainder(region.thin_fills, area, box);
+}
+            LayerRegion &shell = *shells[i]->get_region(int(r));
+            region.perimeters.append(std::move(shell.perimeters.entities));
+            region.fills.append(std::move(shell.fills.entities));
+}
+    auto &scaffold = *m_nonplanar_repair->curved_scaffold;
+    if (scaffold.restored) {
+        for (const auto &saved : scaffold.regions) {
+            saved.region->simplify_wall_extrusion_entity();
+            saved.region->simplify_infill_extrusion_entity();
+}
+        scaffold.restored = false;
+            }
+    set_done(posNonplanarProjection);
+            }
+void PrintObject::apply_wave_overhang_floor_layer_authority()
+    {
+    bool any_wave = false;
+	for (size_t region_id = 0; region_id < this->num_printing_regions(); ++ region_id)
+        if (WaveOverhangs::enabled(this->printing_region(region_id).config(), *this)) {
+            any_wave = true;
+                break;
+            }
+    if (!any_wave)
+            return;
+    BOOST_LOG_TRIVIAL(info) << "Applying wave-overhang floor-layer authority...";
+    for (size_t region_id = 0; region_id < this->num_printing_regions(); ++ region_id) {
+        const PrintRegionConfig &rconf = this->printing_region(region_id).config();
+        if (!WaveOverhangs::enabled(rconf, *this))
+            continue;
+        const int floor_layers = rconf.wave_overhang_floor_layers.value;
+    tbb::parallel_for(tbb::blocked_range<size_t>(0, m_layers.size()),
+            [this, region_id, floor_layers](const tbb::blocked_range<size_t> &range) {
+                for (size_t idx_layer = range.begin(); idx_layer < range.end(); ++ idx_layer) {
+                    m_print->throw_if_canceled();
+                Layer *layer = m_layers[idx_layer];
+                    if (layer->wave_overhang_shadow_polygons.empty())
+            continue;
+                    Polygons own = m_layers[idx_layer]->wave_overhang_floor_polygons;
+                    if (! own.empty())
+                        own = union_(own);
+                    Polygons solid;
+                    for (int d = 1; d <= floor_layers && (int) idx_layer - d >= 0; ++d)
+                        append(solid, m_layers[idx_layer - d]->wave_overhang_floor_polygons);
+                    if (! solid.empty())
+                        solid = union_(solid);
+                    const Polygons solid_only = solid.empty() ? Polygons{} : diff(solid, own);
+                    Polygons covered = own;
+                    append(covered, solid);
+                    if (! covered.empty())
+                        covered = union_(covered);
+                    const Polygons &shadow = layer->wave_overhang_shadow_polygons;
+                    LayerRegion *layerm = layer->m_regions[region_id];
+                    Surfaces &surfs = layerm->fill_surfaces.surfaces;
+                    Surfaces new_surfaces;
+                    new_surfaces.reserve(surfs.size() + 6);
+                    for (Surface &s : surfs) {
+                        Polygons   p       = to_polygons(s);
+                        ExPolygons inside  = intersection_ex(p, shadow, ApplySafetyOffset::Yes);
+                        if (inside.empty()) {
+                            new_surfaces.push_back(std::move(s));
+            continue;
+                        }
+                        const Polygons    inside_p = to_polygons(inside);
+                        const SurfaceType orig     = s.surface_type;
+                        const bool        is_geometric_face =
+                            orig == stTop || orig == stBottom || orig == stBottomBridge;
+                        for (auto &ex_out : union_safety_offset_ex(diff_ex(p, inside_p, ApplySafetyOffset::Yes)))
+                            new_surfaces.emplace_back(orig, std::move(ex_out));
+                        if (! solid_only.empty()) {
+                            const SurfaceType t = is_geometric_face ? orig : stInternalSolid;
+                            for (auto &ex_in : union_safety_offset_ex(intersection_ex(inside_p, solid_only, ApplySafetyOffset::Yes)))
+                            new_surfaces.emplace_back(t, std::move(ex_in));
+                    }
+                        const SurfaceType t = is_geometric_face ? orig : stInternal;
+                        for (auto &ex_in : union_safety_offset_ex(diff_ex(inside_p, covered, ApplySafetyOffset::Yes)))
+                            new_surfaces.emplace_back(t, std::move(ex_in));
+                        }
+                    surfs = std::move(new_surfaces);
+                        }
+            });
+        m_print->throw_if_canceled();
+                    }
+                }
+void PrintObject::apply_wave_overhang_bridge_suppression()
+                        {
+    bool any = false;
+    for (size_t region_id = 0; region_id < this->num_printing_regions(); ++ region_id) {
+        const PrintRegionConfig &rconf = this->printing_region(region_id).config();
+        if (WaveOverhangs::enabled(rconf, *this) && rconf.wave_overhangs_instead_of_bridges.value) {
+            any = true;
+                break;
+    }
+    }
+    if (!any)
+            return;
+    BOOST_LOG_TRIVIAL(info) << "Applying wave-overhang bridge suppression...";
+    for (size_t region_id = 0; region_id < this->num_printing_regions(); ++ region_id) {
+        const PrintRegionConfig &rconf = this->printing_region(region_id).config();
+        if (!WaveOverhangs::enabled(rconf, *this) || !rconf.wave_overhangs_instead_of_bridges.value)
+            continue;
+    tbb::parallel_for(tbb::blocked_range<size_t>(0, m_layers.size()),
+            [this, region_id](const tbb::blocked_range<size_t> &range) {
+                    for (size_t idx_layer = range.begin(); idx_layer < range.end(); ++ idx_layer) {
+                        m_print->throw_if_canceled();
+                    Layer       *layer  = m_layers[idx_layer];
+                    LayerRegion *layerm = layer->m_regions[region_id];
+                    Surfaces    &surfs  = layerm->fill_surfaces.surfaces;
+                    for (Surface &s : surfs) {
+                        if (s.surface_type == stBottomBridge || s.surface_type == stInternalBridge) {
+                            s.surface_type = stInternalSolid;
+                            s.bridge_angle = 0;
+                        }
+                        }
+                        }
+                });
+            m_print->throw_if_canceled();
+                    }
+                    }
+namespace {
+static void tag_wave_overhang_perimeter_recursive(ExtrusionEntity *ent, bool floor_layer, int8_t distance)
+                    {
+    if (!ent) return;
+    auto stamp = [floor_layer, distance](ExtrusionPath &p) {
+        if (floor_layer) {
+            p.wave_overhang_floor_perimeter = true;
+            p.wave_overhang_floor_distance  = distance;
+        } else {
+            p.wave_overhang_perimeter = true;
+        }
+                    };
+    if (auto *path = dynamic_cast<ExtrusionPath*>(ent))         { stamp(*path); }
+    else if (auto *loop = dynamic_cast<ExtrusionLoop*>(ent))    { for (ExtrusionPath &p : loop->paths) stamp(p); }
+    else if (auto *mp = dynamic_cast<ExtrusionMultiPath*>(ent)) { for (ExtrusionPath &p : mp->paths)   stamp(p); }
+    else if (auto *coll = dynamic_cast<ExtrusionEntityCollection*>(ent))
+        for (ExtrusionEntity *child : coll->entities) tag_wave_overhang_perimeter_recursive(child, floor_layer, distance);
+        }
+        }
+void PrintObject::tag_wave_overhang_perimeters()
+                    {
+    bool any_wave = false;
+    int  max_floor_layers = 0;
+    for (size_t region_id = 0; region_id < this->num_printing_regions(); ++ region_id) {
+        const PrintRegionConfig &rconf = this->printing_region(region_id).config();
+        if (WaveOverhangs::enabled(rconf, *this)) {
+            any_wave = true;
+            max_floor_layers = std::max(max_floor_layers, rconf.wave_overhang_floor_layers.value);
+                            }
+                            }
+    if (!any_wave)
+            return;
+    BOOST_LOG_TRIVIAL(info) << "Tagging wave-overhang perimeters...";
+    tbb::parallel_for(tbb::blocked_range<size_t>(0, m_layers.size()),
+        [this, max_floor_layers](const tbb::blocked_range<size_t> &range) {
+                for (size_t idx_layer = range.begin(); idx_layer < range.end(); ++ idx_layer) {
+                    m_print->throw_if_canceled();
+                Layer *layer = m_layers[idx_layer];
+                const bool is_wave_layer  = !layer->wave_overhang_floor_polygons.empty();
+                const bool in_shadow      = !is_wave_layer && !layer->wave_overhang_shadow_polygons.empty();
+                if (!is_wave_layer && !in_shadow)
+                                continue;
+                int8_t distance = 0;
+                if (in_shadow && max_floor_layers > 0) {
+                    const int search_limit = std::min<int>(max_floor_layers, 127);
+                    for (int k = 1; k <= search_limit; ++k) {
+                        if ((int)idx_layer - k < 0) break;
+                        if (!m_layers[idx_layer - k]->wave_overhang_floor_polygons.empty()) {
+                            distance = static_cast<int8_t>(k);
+                break;
+                    }
+                    }
+                    }
+                const bool is_floor_layer = in_shadow && distance > 0;
+                if (!is_wave_layer && !is_floor_layer)
+                                continue;
+    for (size_t region_id = 0; region_id < this->num_printing_regions(); ++ region_id) {
+                    if (!WaveOverhangs::enabled(this->printing_region(region_id).config(), *this))
+                                continue;
+                    LayerRegion *layerm = layer->m_regions[region_id];
+                    tag_wave_overhang_perimeter_recursive(&layerm->perimeters, is_floor_layer, distance);
+                        }
+                        }
+                });
+                        }
+void PrintObject::process_external_surfaces()
+                    {
+    BOOST_LOG_TRIVIAL(info) << "Processing external surfaces..." << log_memory_info();
     std::vector<Polygons> surfaces_covered;
-    // Is there any printing region, that has zero infill? If so, then we don't want the expansion to be performed over the complete voids, but only
-    // over voids, which are supported by the layer below.
     bool 				  has_voids = false;
 	for (size_t region_id = 0; region_id < this->num_printing_regions(); ++ region_id)
 		if (this->printing_region(region_id).config().sparse_infill_density == 0) {
 			has_voids = true;
-			break;
-		}
+                break;
+	                    }
 	if (has_voids && m_layers.size() > 1) {
-	    // All but stInternal fill surfaces will get expanded and possibly trimmed.
 	    std::vector<unsigned char> layer_expansions_and_voids(m_layers.size(), false);
 	    for (size_t layer_idx = 1; layer_idx < m_layers.size(); ++ layer_idx) {
 	    	const Layer *layer = m_layers[layer_idx];
@@ -2487,106 +4286,530 @@ void PrintObject::process_external_surfaces()
 	    		for (const Surface &surface : layerm->fill_surfaces.surfaces) {
 	    			if (surface.surface_type == stInternal)
 	    				voids = true;
-	    			else
+                        else
 	    				expansions = true;
 	    			if (voids && expansions) {
 	    				layer_expansions_and_voids[layer_idx] = true;
 	    				goto end;
-	    			}
-	    		}
-	    	}
+	                }
+	                }
+	                }
 		end:;
-		}
+	                }
 	    BOOST_LOG_TRIVIAL(debug) << "Collecting surfaces covered with extrusions in parallel - start";
 	    surfaces_covered.resize(m_layers.size() - 1, Polygons());
     	auto unsupported_width = - float(scale_(0.3 * EXTERNAL_INFILL_MARGIN));
-	    tbb::parallel_for(
+        tbb::parallel_for(
 	        tbb::blocked_range<size_t>(0, m_layers.size() - 1),
 	        [this, &surfaces_covered, &layer_expansions_and_voids, unsupported_width](const tbb::blocked_range<size_t>& range) {
 	            for (size_t layer_idx = range.begin(); layer_idx < range.end(); ++ layer_idx)
 	            	if (layer_expansions_and_voids[layer_idx + 1]) {
-                        // Layer above is partially filled with solid infill (top, bottom, bridging...),
-                        // while some sparse inill regions are empty (0% infill).
-		                m_print->throw_if_canceled();
+                    m_print->throw_if_canceled();
 		                Polygons voids;
 		                for (const LayerRegion *layerm : m_layers[layer_idx]->regions()) {
 		                	if (layerm->region().config().sparse_infill_density.value == 0.)
 		                		for (const Surface &surface : layerm->fill_surfaces.surfaces)
-		                			// Shrink the holes, let the layer above expand slightly inside the unsupported areas.
 		                			polygons_append(voids, offset(surface.expolygon, unsupported_width));
-		                }
+                        }
 		                surfaces_covered[layer_idx] = diff(m_layers[layer_idx]->lslices, voids);
-	            	}
-	        }
-	    );
-	    m_print->throw_if_canceled();
+	                }
+	                }
+        );
+                    m_print->throw_if_canceled();
 	    BOOST_LOG_TRIVIAL(debug) << "Collecting surfaces covered with extrusions in parallel - end";
-	}
-
-    BOOST_LOG_TRIVIAL(debug) << "Processing external surfaces in parallel - start";
-    // The regions of a layer only write their own fill surfaces here, and a layer cut through a fine relief takes far
-    // longer than the others, so the regions run next to each other instead of one after another, each still over all
-    // layers.
-    tbb::parallel_for(size_t(0), this->num_printing_regions(), [this, &surfaces_covered](size_t region_id) {
+	                }
+BOOST_LOG_TRIVIAL(debug) << "Processing external surfaces in parallel - start";
+tbb::parallel_for(size_t(0), this->num_printing_regions(), [this, &surfaces_covered](size_t region_id) {
         tbb::parallel_for(
             tbb::blocked_range<size_t>(0, m_layers.size()),
             [this, &surfaces_covered, region_id](const tbb::blocked_range<size_t>& range) {
                 for (size_t layer_idx = range.begin(); layer_idx < range.end(); ++ layer_idx) {
-                    m_print->throw_if_canceled();
-                    // BOOST_LOG_TRIVIAL(trace) << "Processing external surface, layer" << m_layers[layer_idx]->print_z;
+        m_print->throw_if_canceled();
                     m_layers[layer_idx]->get_region(int(region_id))->process_external_surfaces(
-                        // lower layer
                     	(layer_idx == 0) ? nullptr : m_layers[layer_idx - 1],
-                        // lower layer polygons with density > 0%
                     	(layer_idx == 0 || surfaces_covered.empty() || surfaces_covered[layer_idx - 1].empty()) ? nullptr : &surfaces_covered[layer_idx - 1]);
-                }
-            }
+                    }
+                    }
         );
-    });
-    m_print->throw_if_canceled();
-    BOOST_LOG_TRIVIAL(debug) << "Processing external surfaces in parallel - end";
-}
-
+            });
+        m_print->throw_if_canceled();
+BOOST_LOG_TRIVIAL(debug) << "Processing external surfaces in parallel - end";
+                    }
 void PrintObject::discover_vertical_shells()
-{
+                    {
+bool curved = m_config.nonplanar_mode.value != NonplanarMode::Off || Nonplanar::wave_enabled(*this);
+    for (const PrintRegion &region : this->all_regions())
+curved |= WaveOverhangs::enabled(region.config(), *this);
+if (curved) {
+this->discover_vertical_shells_nonplanar();
+            return;
+                    }
     PROFILE_FUNC();
-
     BOOST_LOG_TRIVIAL(info) << "Discovering vertical shells..." << log_memory_info();
-
     struct DiscoverVerticalShellsCacheEntry
-    {
-        // Collected polygons, offsetted
+                    {
         Polygons    top_surfaces;
         Polygons    bottom_surfaces;
         Polygons    holes;
-    };
+                    };
     bool     spiral_mode      = this->print()->config().spiral_mode.value;
     size_t   num_layers       = spiral_mode ? std::min(size_t(this->printing_region(0).config().bottom_shell_layers), m_layers.size()) : m_layers.size();
     std::vector<DiscoverVerticalShellsCacheEntry> cache_top_botom_regions(num_layers, DiscoverVerticalShellsCacheEntry());
     bool top_bottom_surfaces_all_regions = this->num_printing_regions() > 1 && ! m_config.interface_shells.value;
-//    static constexpr const float top_bottom_expansion_coeff = 1.05f;
-    // Just a tiny fraction of an infill extrusion width to merge neighbor regions reliably.
     static constexpr const float top_bottom_expansion_coeff = 0.05f;
     if (top_bottom_surfaces_all_regions) {
-        // This is a multi-material print and interface_shells are disabled, meaning that the vertical shell thickness
-        // is calculated over all materials.
-        // Is the "ensure vertical wall thickness" applicable to any region?
+        bool has_extra_layers = false;
+        for (size_t region_id = 0; region_id < this->num_printing_regions(); ++region_id) {
+            const PrintRegionConfig &config = this->printing_region(region_id).config();
+            if (config.ensure_vertical_shell_thickness.value == evstAll) {
+                has_extra_layers = true;
+            break;
+                    }
+                    }
+        if (! has_extra_layers)
+            return;
+        BOOST_LOG_TRIVIAL(debug) << "Discovering vertical shells in parallel - start : cache top / bottom";
+        tbb::parallel_for(
+tbb::blocked_range<size_t>(0, num_layers, 1),
+            [this, &cache_top_botom_regions](const tbb::blocked_range<size_t>& range) {
+                    const std::initializer_list<SurfaceType> surfaces_bottom { stBottom, stBottomBridge };
+                const size_t num_regions = this->num_printing_regions();
+                for (size_t idx_layer = range.begin(); idx_layer < range.end(); ++ idx_layer) {
+        m_print->throw_if_canceled();
+                    const Layer                      &layer = *m_layers[idx_layer];
+                    DiscoverVerticalShellsCacheEntry &cache = cache_top_botom_regions[idx_layer];
+const auto top_bottom_expansion = [&layer](size_t region_id) {
+return float(layer.m_regions[region_id]->flow(frSolidInfill).scaled_spacing()) * top_bottom_expansion_coeff;
+    };
+#ifdef SLIC3R_DEBUG_SLICE_PROCESSING
+        			static size_t debug_idx = 0;
+        			++ debug_idx;
+#endif
+tbb::parallel_invoke(
+[&]() {
+for (size_t region_id = 0; region_id < num_regions; ++ region_id)
+append(cache.top_surfaces, offset(layer.m_regions[region_id]->slices.filter_by_type(stTop), top_bottom_expansion(region_id)));
+cache.top_surfaces = union_(cache.top_surfaces);
+},
+[&]() {
+for (size_t region_id = 0; region_id < num_regions; ++ region_id)
+append(cache.bottom_surfaces, offset(layer.m_regions[region_id]->slices.filter_by_types(surfaces_bottom), top_bottom_expansion(region_id)));
+                    cache.bottom_surfaces = union_(cache.bottom_surfaces);
+},
+[&]() {
+float perimeter_offset      = 0.f;
+float perimeter_min_spacing = FLT_MAX;
+                    for (size_t region_id = 0; region_id < num_regions; ++ region_id) {
+const LayerRegion &layerm = *layer.m_regions[region_id];
+                        unsigned int perimeters = 0;
+for (const Surface &s : layerm.slices.surfaces)
+                            perimeters = std::max<unsigned int>(perimeters, s.extra_perimeters);
+                        perimeters += layerm.region().config().wall_loops.value;
+                        if (perimeters > 0) {
+                            Flow extflow = layerm.flow(frExternalPerimeter);
+                            Flow flow    = layerm.flow(frPerimeter);
+                            perimeter_offset = std::max(perimeter_offset,
+                                0.5f * float(extflow.scaled_width() + extflow.scaled_spacing()) + (float(perimeters) - 1.f) * flow.scaled_spacing());
+                            perimeter_min_spacing = std::min(perimeter_min_spacing, float(std::min(extflow.scaled_spacing(), flow.scaled_spacing())));
+                    }
+                        polygons_append(cache.holes, to_polygons(layerm.fill_expolygons));
+                    }
+                    if (perimeter_offset > 0.) {
+                        polygons_append(cache.holes, offset2(layer.lslices, 0.3f * perimeter_min_spacing, - perimeter_offset - 0.3f * perimeter_min_spacing));
+#ifdef SLIC3R_DEBUG_SLICE_PROCESSING
+                    {
+                            Slic3r::SVG svg(debug_out_path("discover_vertical_shells-extra-holes-%d.svg", debug_idx), get_extents(layer.lslices));
+                            svg.draw(layer.lslices, "blue");
+                            svg.draw(union_ex(cache.holes), "red");
+                            svg.draw_outline(union_ex(cache.holes), "black", "blue", scale_(0.05));
+                        svg.Close();
+                    }
+#endif
+                    }
+                    cache.holes = union_(cache.holes);
+            });
+                }
+            });
+        m_print->throw_if_canceled();
+        BOOST_LOG_TRIVIAL(debug) << "Discovering vertical shells in parallel - end : cache top / bottom";
+                }
+using AccumulationKey = std::array<double, 5>;
+struct ShellAccumulation
+{
+AccumulationKey key;
+Polygons        shell;
+Polygons        holes;
+    };
+const auto accumulation_key = [](const PrintRegionConfig &region_config, const LayerRegion *layerm) {
+return AccumulationKey{ double(region_config.top_shell_layers.value), region_config.top_shell_thickness.value,
+double(region_config.bottom_shell_layers.value), region_config.bottom_shell_thickness.value,
+double(layerm->flow(frExternalPerimeter).scaled_spacing()) };
+    };
+const auto accumulate_shell = [this, &cache_top_botom_regions](size_t idx_layer, const PrintRegionConfig &region_config,
+const LayerRegion *layerm, Polygons &shell, Polygons &holes) {
+const Layer *layer = m_layers[idx_layer];
+			        polygons_append(holes, cache_top_botom_regions[idx_layer].holes);
+                    auto combine_holes = [&holes](const Polygons &holes2) {
+                        if (holes.empty() || holes2.empty())
+                            holes.clear();
+                        else
+                            holes = intersection(holes, holes2);
+    };
+                    auto combine_shells = [&shell](const Polygons &shells2) {
+                    if (shell.empty())
+                            shell = std::move(shells2);
+                        else if (! shells2.empty()) {
+                            polygons_append(shell, shells2);
+                            shell = union_(shell);
+}
+    };
+                    static constexpr const bool one_more_layer_below_top_bottom_surfaces = false;
+			        if (int n_top_layers = region_config.top_shell_layers.value; n_top_layers > 0) {
+                        coordf_t print_z = layer->print_z;
+                        int i = int(idx_layer) + 1;
+                        int itop = int(idx_layer) + n_top_layers;
+                        bool at_least_one_top_projected = false;
+	                    for (; i < int(cache_top_botom_regions.size()) &&
+	                         (i < itop || m_layers[i]->print_z - print_z < region_config.top_shell_thickness - EPSILON);
+	                        ++ i) {
+                            at_least_one_top_projected = true;
+	                        const DiscoverVerticalShellsCacheEntry &cache = cache_top_botom_regions[i];
+							combine_holes(cache.holes);
+                            combine_shells(cache.top_surfaces);
+        }
+                        if (!at_least_one_top_projected && i < int(cache_top_botom_regions.size())) {
+                            Polygons anchor_area = intersection(expand(cache_top_botom_regions[idx_layer].top_surfaces,
+                                                                       layerm->flow(frExternalPerimeter).scaled_spacing()),
+                                                                to_polygons(m_layers[i]->lslices));
+                            combine_shells(anchor_area);
+        }
+                        if (one_more_layer_below_top_bottom_surfaces)
+                            if (i < int(cache_top_botom_regions.size()) &&
+                                (i <= itop || m_layers[i]->bottom_z() - print_z < region_config.top_shell_thickness - EPSILON))
+                                combine_holes(cache_top_botom_regions[i].holes);
+        }
+	                if (int n_bottom_layers = region_config.bottom_shell_layers.value; n_bottom_layers > 0) {
+                        coordf_t bottom_z = layer->bottom_z();
+                        int i = int(idx_layer) - 1;
+                        int ibottom = int(idx_layer) - n_bottom_layers;
+                        bool at_least_one_bottom_projected = false;
+	                    for (; i >= 0 &&
+	                         (i > ibottom || bottom_z - m_layers[i]->bottom_z() < region_config.bottom_shell_thickness - EPSILON);
+	                        -- i) {
+                                at_least_one_bottom_projected = true;
+	                        const DiscoverVerticalShellsCacheEntry &cache = cache_top_botom_regions[i];
+							combine_holes(cache.holes);
+                            combine_shells(cache.bottom_surfaces);
+                }
+                        if (!at_least_one_bottom_projected && i >= 0) {
+                            Polygons anchor_area = intersection(expand(cache_top_botom_regions[idx_layer].bottom_surfaces,
+                                                                       layerm->flow(frExternalPerimeter).scaled_spacing()),
+                                                                to_polygons(m_layers[i]->lslices));
+                            combine_shells(anchor_area);
+                        }
+                        if (one_more_layer_below_top_bottom_surfaces)
+                            if (i >= 0 &&
+                                (i > ibottom || bottom_z - m_layers[i]->print_z < region_config.bottom_shell_thickness - EPSILON))
+                                combine_holes(cache_top_botom_regions[i].holes);
+                }
+    };
+std::vector<std::vector<ShellAccumulation>> shell_accumulations(top_bottom_surfaces_all_regions ? num_layers : 0);
+if (! shell_accumulations.empty()) {
+std::vector<std::array<size_t, 3>> todo;
+for (size_t idx_layer = 0; idx_layer < num_layers; ++ idx_layer) {
+std::vector<ShellAccumulation> &accumulations = shell_accumulations[idx_layer];
+    for (size_t region_id = 0; region_id < this->num_printing_regions(); ++ region_id) {
+if (this->printing_region(region_id).config().ensure_vertical_shell_thickness.value != evstAll)
+                    continue;
+const LayerRegion    *layerm = m_layers[idx_layer]->m_regions[region_id];
+const AccumulationKey key    = accumulation_key(layerm->region().config(), layerm);
+if (std::none_of(accumulations.begin(), accumulations.end(), [&key](const ShellAccumulation &a) { return a.key == key; })) {
+todo.push_back({ idx_layer, accumulations.size(), region_id });
+accumulations.push_back({ key, {}, {} });
+                                    }
+                                    }
+                                    }
+tbb::parallel_for(size_t(0), todo.size(), [this, &todo, &shell_accumulations, &accumulate_shell](size_t i) {
+        m_print->throw_if_canceled();
+const LayerRegion *layerm = m_layers[todo[i][0]]->m_regions[todo[i][2]];
+ShellAccumulation &out    = shell_accumulations[todo[i][0]][todo[i][1]];
+accumulate_shell(todo[i][0], layerm->region().config(), layerm, out.shell, out.holes);
+        });
+        m_print->throw_if_canceled();
+                                }
+const auto process_region = [&](size_t region_id) {
+        const PrintRegion &region = this->printing_region(region_id);
+        if (region.config().ensure_vertical_shell_thickness.value != evstAll )
+            return;
+        size_t grain_size = std::max(num_layers / 16, size_t(1));
+        if (! top_bottom_surfaces_all_regions) {
+            BOOST_LOG_TRIVIAL(debug) << "Discovering vertical shells for region " << region_id << " in parallel - start : cache top / bottom";
+        tbb::parallel_for(
+            tbb::blocked_range<size_t>(0, num_layers, grain_size),
+                [this, region_id, &cache_top_botom_regions](const tbb::blocked_range<size_t>& range) {
+                    const std::initializer_list<SurfaceType> surfaces_bottom { stBottom, stBottomBridge };
+                for (size_t idx_layer = range.begin(); idx_layer < range.end(); ++ idx_layer) {
+        m_print->throw_if_canceled();
+                        Layer       &layer                = *m_layers[idx_layer];
+                        LayerRegion &layerm               = *layer.m_regions[region_id];
+                        float        top_bottom_expansion = float(layerm.flow(frSolidInfill).scaled_spacing()) * top_bottom_expansion_coeff;
+                        auto &cache = cache_top_botom_regions[idx_layer];
+cache.top_surfaces = offset(layerm.slices.filter_by_type(stTop), top_bottom_expansion);
+                        cache.bottom_surfaces = offset(layerm.slices.filter_by_types(surfaces_bottom), top_bottom_expansion);
+                        if (cache.holes.empty()) {
+                            for (size_t region_id = 0; region_id < layer.regions().size(); ++ region_id)
+                                polygons_append(cache.holes, to_polygons(layer.regions()[region_id]->fill_expolygons));
+    }
+    }
+        });
+        m_print->throw_if_canceled();
+            BOOST_LOG_TRIVIAL(debug) << "Discovering vertical shells for region " << region_id << " in parallel - end : cache top / bottom";
+        }
+        BOOST_LOG_TRIVIAL(debug) << "Discovering vertical shells for region " << region_id << " in parallel - start : ensure vertical wall thickness";
+        grain_size = 1;
+        tbb::parallel_for(
+            tbb::blocked_range<size_t>(0, num_layers, grain_size),
+[this, region_id, &shell_accumulations, &accumulation_key, &accumulate_shell]
+            (const tbb::blocked_range<size_t>& range) {
+                for (size_t idx_layer = range.begin(); idx_layer < range.end(); ++ idx_layer) {
+        m_print->throw_if_canceled();
+#ifdef SLIC3R_DEBUG_SLICE_PROCESSING
+        			static size_t debug_idx = 0;
+        			++ debug_idx;
+#endif
+                    Layer       	        *layer          = m_layers[idx_layer];
+                    LayerRegion 	        *layerm         = layer->m_regions[region_id];
+                    const PrintRegionConfig &region_config  = layerm->region().config();
+#ifdef SLIC3R_DEBUG_SLICE_PROCESSING
+                    layerm->export_region_slices_to_svg_debug("3_discover_vertical_shells-initial");
+                    layerm->export_region_fill_surfaces_to_svg_debug("3_discover_vertical_shells-initial");
+#endif
+                    Flow         solid_infill_flow   = layerm->flow(frSolidInfill);
+                    coord_t      infill_line_spacing = solid_infill_flow.scaled_spacing();
+                    Polygons shell;
+                    Polygons holes;
+#ifdef SLIC3R_DEBUG_SLICE_PROCESSING
+                    ExPolygons shell_ex;
+#endif
+                    float min_perimeter_infill_spacing = float(infill_line_spacing) * 1.05f;
+#if 0
+    {
+        				Slic3r::SVG svg_cummulative(debug_out_path("discover_vertical_shells-perimeters-before-union-run%d.svg", debug_idx), this->bounding_box());
+                        for (int n = (int)idx_layer - n_extra_bottom_layers; n <= (int)idx_layer + n_extra_top_layers; ++ n) {
+                            if (n < 0 || n >= (int)m_layers.size())
+                    continue;
+                            ExPolygons &expolys = m_layers[n]->perimeter_expolygons;
+                            for (size_t i = 0; i < expolys.size(); ++ i) {
+        						Slic3r::SVG svg(debug_out_path("discover_vertical_shells-perimeters-before-union-run%d-layer%d-expoly%d.svg", debug_idx, n, i), get_extents(expolys[i]));
+                                svg.draw(expolys[i]);
+                                svg.draw_outline(expolys[i].contour, "black", scale_(0.05));
+                                svg.draw_outline(expolys[i].holes, "blue", scale_(0.05));
+    svg.Close();
+                                svg_cummulative.draw(expolys[i]);
+                                svg_cummulative.draw_outline(expolys[i].contour, "black", scale_(0.05));
+                                svg_cummulative.draw_outline(expolys[i].holes, "blue", scale_(0.05));
+                    }
+                    }
+                    }
+#endif
+const AccumulationKey key = accumulation_key(region_config, layerm);
+const ShellAccumulation *reused = shell_accumulations.empty() ? nullptr :
+[&]() -> const ShellAccumulation * {
+for (const ShellAccumulation &a : shell_accumulations[idx_layer])
+if (a.key == key)
+return &a;
+    return nullptr;
+            }();
+if (reused != nullptr) {
+shell = reused->shell;
+holes = reused->holes;
+                } else
+accumulate_shell(idx_layer, region_config, layerm, shell, holes);
+#ifdef SLIC3R_DEBUG_SLICE_PROCESSING
+    {
+        				Slic3r::SVG svg(debug_out_path("discover_vertical_shells-perimeters-before-union-%d.svg", debug_idx), get_extents(shell));
+                        svg.draw(shell);
+                        svg.draw_outline(shell, "black", scale_(0.05));
+    svg.Close();
+            }
+#endif
+#if 0
+                    shell = union_(shell, false);
+#endif
+#ifdef SLIC3R_DEBUG_SLICE_PROCESSING
+                    shell_ex = union_safety_offset_ex(shell);
+#endif
+
+#ifdef SLIC3R_DEBUG_SLICE_PROCESSING
+                    {
+                        Slic3r::SVG svg(debug_out_path("discover_vertical_shells-perimeters-after-union-%d.svg", debug_idx), get_extents(shell));
+                        svg.draw(shell_ex);
+                        svg.draw_outline(shell_ex, "black", "blue", scale_(0.05));
+                        svg.Close();
+}
+
+#endif
+
+#ifdef SLIC3R_DEBUG_SLICE_PROCESSING
+{
+                        Slic3r::SVG svg(debug_out_path("discover_vertical_shells-internal-wshell-%d.svg", debug_idx), get_extents(shell));
+                        svg.draw(layerm->fill_surfaces.filter_by_type(stInternal), "yellow", 0.5);
+                        svg.draw_outline(layerm->fill_surfaces.filter_by_type(stInternal), "black", "blue", scale_(0.05));
+                        svg.draw(shell_ex, "blue", 0.5);
+                        svg.draw_outline(shell_ex, "black", "blue", scale_(0.05));
+                        svg.Close();
+                    }
+    {
+        // Collected polygons, offsetted
+                        Slic3r::SVG svg(debug_out_path("discover_vertical_shells-internalvoid-wshell-%d.svg", debug_idx), get_extents(shell));
+                        svg.draw(layerm->fill_surfaces.filter_by_type(stInternalVoid), "yellow", 0.5);
+                        svg.draw_outline(layerm->fill_surfaces.filter_by_type(stInternalVoid), "black", "blue", scale_(0.05));
+                        svg.draw(shell_ex, "blue", 0.5);
+                        svg.draw_outline(shell_ex, "black", "blue", scale_(0.05));
+                        svg.Close();
+            }
+                    {
+                        Slic3r::SVG svg(debug_out_path("discover_vertical_shells-internalvoid-wshell-%d.svg", debug_idx), get_extents(shell));
+                        svg.draw(layerm->fill_surfaces.filter_by_type(stInternalVoid), "yellow", 0.5);
+                        svg.draw_outline(layerm->fill_surfaces.filter_by_type(stInternalVoid), "black", "blue", scale_(0.05));
+                        svg.draw(shell_ex, "blue", 0.5);
+                        svg.draw_outline(shell_ex, "black", "blue", scale_(0.05));
+                        svg.Close();
+        }
+#endif
+const Polygons polygonsInternal = to_polygons(layerm->fill_surfaces.filter_by_types({ stInternal, stInternalVoid, stInternalSolid }));
+                    shell = intersection(shell, polygonsInternal, ApplySafetyOffset::Yes);
+                    polygons_append(shell, diff(polygonsInternal, holes));
+                    if (shell.empty())
+                            continue;
+polygons_append(shell, to_polygons(layerm->fill_surfaces.filter_by_type(stInternalSolid)));
+#ifdef SLIC3R_DEBUG_SLICE_PROCESSING
+                    Polygons shell_before = shell;
+#endif /* SLIC3R_DEBUG_SLICE_PROCESSING */
+                    // The top surfaces, the bottom surfaces and the holes are independent of each other.
+                    ExPolygons regularized_shell;
+    {
+                        const float narrow_ensure_vertical_wall_thickness_region_radius = 0.5f * 0.65f * min_perimeter_infill_spacing;
+                        const float narrow_sparse_infill_region_radius                  = 0.5f * 1.2f * min_perimeter_infill_spacing;
+                        const float tiny_overlap_radius                                 = 0.2f        * min_perimeter_infill_spacing;
+                        regularized_shell = shrink_ex(offset2_ex(union_ex(shell),
+                            -narrow_ensure_vertical_wall_thickness_region_radius,
+                            narrow_ensure_vertical_wall_thickness_region_radius + narrow_sparse_infill_region_radius, jtSquare),
+                            narrow_sparse_infill_region_radius - tiny_overlap_radius, jtSquare);
+                        Polygons object_volume;
+                        Polygons internal_volume;
+    {
+if (idx_layer > 0 && idx_layer + 1 < m_layers.size())
+object_volume = to_polygons(intersection_ex_by_piece(m_layers[idx_layer - 1]->lslices, to_polygons(m_layers[idx_layer + 1]->lslices)));
+                            internal_volume = closing(polygonsInternal, SCALED_EPSILON);
+                                }
+std::vector<BoundingBox> internal_bboxes;
+internal_bboxes.reserve(internal_volume.size());
+for (const Polygon &poly : internal_volume)
+internal_bboxes.emplace_back(get_extents(poly));
+                        regularized_shell.erase(std::remove_if(regularized_shell.begin(), regularized_shell.end(),
+[&internal_volume, &internal_bboxes, &min_perimeter_infill_spacing,
+                                                                &object_volume](const ExPolygon &p) {
+const bool small = p.area() < min_perimeter_infill_spacing * scaled(1.5) ||
+                                                                           (p.area() < min_perimeter_infill_spacing * scaled(8.0) &&
+diff(to_polygons(p),
+ClipperUtils::clip_clipper_polygons_with_subject_bbox(
+object_volume, get_extents(p).inflated(SCALED_EPSILON)))
+.empty());
+if (!small)
+        return false;
+const Polygons    expanded = expand(to_polygons(p), min_perimeter_infill_spacing);
+const BoundingBox bbox     = get_extents(expanded);
+Polygons          nearby;
+for (size_t i = 0; i < internal_volume.size(); ++i)
+if (internal_bboxes[i].overlap(bbox))
+nearby.emplace_back(internal_volume[i]);
+return diff(nearby, expanded).size() >= nearby.size();
+                                                               }),
+                                                regularized_shell.end());
+                            }
+                            // For a multi-material print, simulate perimeter / infill split as if only a single extruder has been used for the whole print.
+                    if (regularized_shell.empty())
+                            continue;
+ExPolygons new_internal_solid = intersection_ex(polygonsInternal, regularized_shell);
+#ifdef SLIC3R_DEBUG_SLICE_PROCESSING
+                                {
+                        Slic3r::SVG svg(debug_out_path("discover_vertical_shells-regularized-%d.svg", debug_idx), get_extents(shell_before));
+                        svg.draw(union_safety_offset_ex(shell_before));
+                        svg.draw_outline(union_safety_offset_ex(shell), "black", "blue", scale_(0.05));
+                        svg.draw_outline(new_internal_solid, "red", "magenta", scale_(0.05));
+                                    svg.Close();
+                                }
+#endif /* SLIC3R_DEBUG_SLICE_PROCESSING */
+const Polygons     regularized_shell_polygons = to_polygons(regularized_shell);
+Slic3r::ExPolygons new_internal = diff_ex_by_piece(to_expolygons(layerm->fill_surfaces.filter_by_type(stInternal)), regularized_shell_polygons);
+Slic3r::ExPolygons new_internal_void = diff_ex_by_piece(to_expolygons(layerm->fill_surfaces.filter_by_type(stInternalVoid)), regularized_shell_polygons);
+#ifdef SLIC3R_DEBUG_SLICE_PROCESSING
+    {
+                        SVG::export_expolygons(debug_out_path("discover_vertical_shells-new_internal-%d.svg", debug_idx), get_extents(shell), new_internal, "black", "blue", scale_(0.05));
+        				SVG::export_expolygons(debug_out_path("discover_vertical_shells-new_internal_void-%d.svg", debug_idx), get_extents(shell), new_internal_void, "black", "blue", scale_(0.05));
+        				SVG::export_expolygons(debug_out_path("discover_vertical_shells-new_internal_solid-%d.svg", debug_idx), get_extents(shell), new_internal_solid, "black", "blue", scale_(0.05));
+                            }
+#endif
+layerm->fill_surfaces.keep_types({ stTop, stBottom, stBottomBridge });
+                    layerm->fill_surfaces.append(new_internal,       stInternal);
+                    layerm->fill_surfaces.append(new_internal_void,  stInternalVoid);
+                    layerm->fill_surfaces.append(new_internal_solid, stInternalSolid);
+                }
+            });
+        m_print->throw_if_canceled();
+        BOOST_LOG_TRIVIAL(debug) << "Discovering vertical shells for region " << region_id << " in parallel - end";
+
+#ifdef SLIC3R_DEBUG_SLICE_PROCESSING
+		for (size_t idx_layer = 0; idx_layer < m_layers.size(); ++idx_layer) {
+			LayerRegion *layerm = m_layers[idx_layer]->get_region(region_id);
+			layerm->export_region_slices_to_svg_debug("3_discover_vertical_shells-final");
+			layerm->export_region_fill_surfaces_to_svg_debug("3_discover_vertical_shells-final");
+    }
+
+    // With one top/bottom cache for all regions, the shell and hole accumulation in the loop below depends on nothing
+    // region-specific but the shell settings and the external perimeter spacing, so a region sharing them with an earlier
+    // one reuses its result instead of repeating it: that accumulation is a union over several layers of top/bottom
+    // surfaces, and a multi-material print has a region per filament.
+#endif
+    };
+if (top_bottom_surfaces_all_regions)
+tbb::parallel_for(size_t(0), this->num_printing_regions(), process_region);
+                            else
+	for (size_t region_id = 0; region_id < this->num_printing_regions(); ++ region_id)
+process_region(region_id);
+                            }
+void PrintObject::discover_vertical_shells_nonplanar()
+        {
+    PROFILE_FUNC();
+    BOOST_LOG_TRIVIAL(info) << "Discovering vertical shells..." << log_memory_info();
+    struct DiscoverVerticalShellsCacheEntry
+        {
+        Polygons    top_surfaces;
+        Polygons    bottom_surfaces;
+        Polygons    holes;
+                        };
+    bool     spiral_mode      = this->print()->config().spiral_mode.value;
+    size_t   num_layers       = spiral_mode ? std::min(size_t(this->printing_region(0).config().bottom_shell_layers), m_layers.size()) : m_layers.size();
+    std::vector<DiscoverVerticalShellsCacheEntry> cache_top_botom_regions(num_layers, DiscoverVerticalShellsCacheEntry());
+    bool top_bottom_surfaces_all_regions = this->num_printing_regions() > 1 && ! m_config.interface_shells.value;
+    static constexpr const float top_bottom_expansion_coeff = 0.05f;
+    if (top_bottom_surfaces_all_regions) {
         bool has_extra_layers = false;
         for (size_t region_id = 0; region_id < this->num_printing_regions(); ++region_id) {
             const PrintRegionConfig &config = this->printing_region(region_id).config();
             if (config.ensure_vertical_shell_thickness.value == evstAll) {
                 has_extra_layers = true;
                 break;
-            }
-        }
+                            }
+
+    	                }
         if (! has_extra_layers)
-            // The "ensure vertical wall thickness" feature is not applicable to any of the regions. Quit.
             return;
         BOOST_LOG_TRIVIAL(debug) << "Discovering vertical shells in parallel - start : cache top / bottom";
-        // One layer per task: on a layer cut through a fine relief the unions below take far longer than elsewhere, and a
-        // few such layers next to each other must not end up in one task.
+        size_t grain_size = std::max(num_layers / 16, size_t(1));
         tbb::parallel_for(
-            tbb::blocked_range<size_t>(0, num_layers, 1),
+            tbb::blocked_range<size_t>(0, num_layers, grain_size),
             [this, &cache_top_botom_regions](const tbb::blocked_range<size_t>& range) {
                 const std::initializer_list<SurfaceType> surfaces_bottom { stBottom, stBottomBridge };
                 const size_t num_regions = this->num_printing_regions();
@@ -2594,198 +4817,64 @@ void PrintObject::discover_vertical_shells()
                     m_print->throw_if_canceled();
                     const Layer                      &layer = *m_layers[idx_layer];
                     DiscoverVerticalShellsCacheEntry &cache = cache_top_botom_regions[idx_layer];
-                    const auto top_bottom_expansion = [&layer](size_t region_id) {
-                        return float(layer.m_regions[region_id]->flow(frSolidInfill).scaled_spacing()) * top_bottom_expansion_coeff;
-                    };
+                    float                             perimeter_offset = 0.f;
+                    float                             perimeter_min_spacing = FLT_MAX;
 #ifdef SLIC3R_DEBUG_SLICE_PROCESSING
                     static size_t debug_idx = 0;
                     ++ debug_idx;
-#endif /* SLIC3R_DEBUG_SLICE_PROCESSING */
-                    // The top surfaces, the bottom surfaces and the holes are independent of each other.
-                    tbb::parallel_invoke(
-                        [&]() {
-                            for (size_t region_id = 0; region_id < num_regions; ++ region_id)
-                                append(cache.top_surfaces, offset(layer.m_regions[region_id]->slices.filter_by_type(stTop), top_bottom_expansion(region_id)));
-//                              append(cache.top_surfaces, offset(layerm.fill_surfaces.filter_by_type(stTop), top_bottom_expansion));
-                            // Save some computing time by reducing the number of polygons.
-                            cache.top_surfaces = union_(cache.top_surfaces);
-                        },
-                        [&]() {
-                            for (size_t region_id = 0; region_id < num_regions; ++ region_id)
-                                append(cache.bottom_surfaces, offset(layer.m_regions[region_id]->slices.filter_by_types(surfaces_bottom), top_bottom_expansion(region_id)));
-//                              append(cache.bottom_surfaces, offset(layerm.fill_surfaces.filter_by_types(surfaces_bottom), top_bottom_expansion));
-                            cache.bottom_surfaces = union_(cache.bottom_surfaces);
-                        },
-                        [&]() {
-                            // Simulate single set of perimeters over all merged regions.
-                            float perimeter_offset      = 0.f;
-                            float perimeter_min_spacing = FLT_MAX;
-                            for (size_t region_id = 0; region_id < num_regions; ++ region_id) {
-                                const LayerRegion &layerm = *layer.m_regions[region_id];
-                                // Calculate the maximum perimeter offset as if the slice was extruded with a single extruder only.
-                                // First find the maxium number of perimeters per region slice.
-                                unsigned int perimeters = 0;
-                                for (const Surface &s : layerm.slices.surfaces)
-                                    perimeters = std::max<unsigned int>(perimeters, s.extra_perimeters);
-                                perimeters += layerm.region().config().wall_loops.value;
-                                // Then calculate the infill offset.
-                                if (perimeters > 0) {
-                                    Flow extflow = layerm.flow(frExternalPerimeter);
-                                    Flow flow    = layerm.flow(frPerimeter);
-                                    perimeter_offset = std::max(perimeter_offset,
-                                        0.5f * float(extflow.scaled_width() + extflow.scaled_spacing()) + (float(perimeters) - 1.f) * flow.scaled_spacing());
-                                    perimeter_min_spacing = std::min(perimeter_min_spacing, float(std::min(extflow.scaled_spacing(), flow.scaled_spacing())));
-                                }
-                                polygons_append(cache.holes, to_polygons(layerm.fill_expolygons));
+#endif
+                    for (size_t region_id = 0; region_id < num_regions; ++ region_id) {
+                        LayerRegion &layerm               = *layer.m_regions[region_id];
+                        float        top_bottom_expansion = float(layerm.flow(frSolidInfill).scaled_spacing()) * top_bottom_expansion_coeff;
+                        append(cache.top_surfaces, offset(layerm.slices.filter_by_types({ stTop, stTopNonplanar }), top_bottom_expansion));
+                        append(cache.bottom_surfaces, offset(layerm.slices.filter_by_types(surfaces_bottom), top_bottom_expansion));
+                        if (!layer.wave_overhang_shadow_polygons.empty()) {
+                            if (!cache.bottom_surfaces.empty())
+                                cache.bottom_surfaces = diff(cache.bottom_surfaces, layer.wave_overhang_shadow_polygons);
+                            if (!cache.top_surfaces.empty())
+                                cache.top_surfaces    = diff(cache.top_surfaces,    layer.wave_overhang_shadow_polygons);
+    	                    }
+
+                        unsigned int perimeters = 0;
+                        for (Surface &s : layerm.slices.surfaces)
+                            perimeters = std::max<unsigned int>(perimeters, s.extra_perimeters);
+                        perimeters += layerm.region().config().wall_loops.value;
+                        if (perimeters > 0) {
+                            Flow extflow = layerm.flow(frExternalPerimeter);
+                            Flow flow    = layerm.flow(frPerimeter);
+                            perimeter_offset = std::max(perimeter_offset,
+                                0.5f * float(extflow.scaled_width() + extflow.scaled_spacing()) + (float(perimeters) - 1.f) * flow.scaled_spacing());
+                            perimeter_min_spacing = std::min(perimeter_min_spacing, float(std::min(extflow.scaled_spacing(), flow.scaled_spacing())));
                             }
-                            // For a multi-material print, simulate perimeter / infill split as if only a single extruder has been used for the whole print.
-                            if (perimeter_offset > 0.) {
-                                // The layer.lslices are forced to merge by expanding them first.
-                                polygons_append(cache.holes, offset2(layer.lslices, 0.3f * perimeter_min_spacing, - perimeter_offset - 0.3f * perimeter_min_spacing));
+
+                        polygons_append(cache.holes, to_polygons(layerm.fill_expolygons));
+    	                }
+                    cache.top_surfaces    = union_(cache.top_surfaces);
+                    cache.bottom_surfaces = union_(cache.bottom_surfaces);
+                    if (perimeter_offset > 0.) {
+                        polygons_append(cache.holes, offset2(layer.lslices, 0.3f * perimeter_min_spacing, - perimeter_offset - 0.3f * perimeter_min_spacing));
 #ifdef SLIC3R_DEBUG_SLICE_PROCESSING
-                                {
-                                    Slic3r::SVG svg(debug_out_path("discover_vertical_shells-extra-holes-%d.svg", debug_idx), get_extents(layer.lslices));
-                                    svg.draw(layer.lslices, "blue");
-                                    svg.draw(union_ex(cache.holes), "red");
-                                    svg.draw_outline(union_ex(cache.holes), "black", "blue", scale_(0.05));
-                                    svg.Close();
-                                }
-#endif /* SLIC3R_DEBUG_SLICE_PROCESSING */
-                            }
-                            cache.holes = union_(cache.holes);
-                        });
+                        {
+                            Slic3r::SVG svg(debug_out_path("discover_vertical_shells-extra-holes-%d.svg", debug_idx), get_extents(layer.lslices));
+                            svg.draw(layer.lslices, "blue");
+                            svg.draw(union_ex(cache.holes), "red");
+                            svg.draw_outline(union_ex(cache.holes), "black", "blue", scale_(0.05));
+                            svg.Close();
                 }
-            });
+#endif
+            }
+                    cache.holes = union_(cache.holes);
+        }
+        });
         m_print->throw_if_canceled();
         BOOST_LOG_TRIVIAL(debug) << "Discovering vertical shells in parallel - end : cache top / bottom";
     }
 
-    // With one top/bottom cache for all regions, the shell and hole accumulation in the loop below depends on nothing
-    // region-specific but the shell settings and the external perimeter spacing, so a region sharing them with an earlier
-    // one reuses its result instead of repeating it: that accumulation is a union over several layers of top/bottom
-    // surfaces, and a multi-material print has a region per filament.
-    using AccumulationKey = std::array<double, 5>;
-    struct ShellAccumulation
-    {
-        AccumulationKey key;
-        Polygons        shell;
-        Polygons        holes;
-    };
-    const auto accumulation_key = [](const PrintRegionConfig &region_config, const LayerRegion *layerm) {
-        return AccumulationKey{ double(region_config.top_shell_layers.value), region_config.top_shell_thickness.value,
-                                double(region_config.bottom_shell_layers.value), region_config.bottom_shell_thickness.value,
-                                double(layerm->flow(frExternalPerimeter).scaled_spacing()) };
-    };
-    const auto accumulate_shell = [this, &cache_top_botom_regions](size_t idx_layer, const PrintRegionConfig &region_config,
-                                                                   const LayerRegion *layerm, Polygons &shell, Polygons &holes) {
-        const Layer *layer = m_layers[idx_layer];
-    			        polygons_append(holes, cache_top_botom_regions[idx_layer].holes);
-                        auto combine_holes = [&holes](const Polygons &holes2) {
-                            if (holes.empty() || holes2.empty())
-                                holes.clear();
-                            else
-                                holes = intersection(holes, holes2);
-                        };
-                        auto combine_shells = [&shell](const Polygons &shells2) {
-                            if (shell.empty())
-                                shell = std::move(shells2);
-                            else if (! shells2.empty()) {
-                                polygons_append(shell, shells2);
-                                // Running the union_ using the Clipper library piece by piece is cheaper
-                                // than running the union_ all at once.
-                                shell = union_(shell);
-                            }
-                        };
-                        static constexpr const bool one_more_layer_below_top_bottom_surfaces = false;
-    			        if (int n_top_layers = region_config.top_shell_layers.value; n_top_layers > 0) {
-                            // Gather top regions projected to this layer.
-                            coordf_t print_z = layer->print_z;
-                            int i = int(idx_layer) + 1;
-                            int itop = int(idx_layer) + n_top_layers;
-                            bool at_least_one_top_projected = false;
-    	                    for (; i < int(cache_top_botom_regions.size()) &&
-    	                         (i < itop || m_layers[i]->print_z - print_z < region_config.top_shell_thickness - EPSILON);
-    	                        ++ i) {
-                                at_least_one_top_projected = true;
-    	                        const DiscoverVerticalShellsCacheEntry &cache = cache_top_botom_regions[i];
-                                combine_holes(cache.holes);
-                                combine_shells(cache.top_surfaces);
-    	                    }
-                            if (!at_least_one_top_projected && i < int(cache_top_botom_regions.size())) {
-                                // Lets consider this a special case - with only 1 top solid and minimal shell thickness settings, the
-                                // boundaries of solid layers are not anchored over/under perimeters, so lets fix it by adding at least one
-                                // perimeter width of area
-                                Polygons anchor_area = intersection(expand(cache_top_botom_regions[idx_layer].top_surfaces,
-                                                                           layerm->flow(frExternalPerimeter).scaled_spacing()),
-                                                                    to_polygons(m_layers[i]->lslices));
-                                combine_shells(anchor_area);
-                            }
-
-                            if (one_more_layer_below_top_bottom_surfaces)
-                                if (i < int(cache_top_botom_regions.size()) &&
-                                    (i <= itop || m_layers[i]->bottom_z() - print_z < region_config.top_shell_thickness - EPSILON))
-                                    combine_holes(cache_top_botom_regions[i].holes);
-    	                }
-    	                if (int n_bottom_layers = region_config.bottom_shell_layers.value; n_bottom_layers > 0) {
-                            // Gather bottom regions projected to this layer.
-                            coordf_t bottom_z = layer->bottom_z();
-                            int i = int(idx_layer) - 1;
-                            int ibottom = int(idx_layer) - n_bottom_layers;
-                            bool at_least_one_bottom_projected = false;
-    	                    for (; i >= 0 &&
-    	                         (i > ibottom || bottom_z - m_layers[i]->bottom_z() < region_config.bottom_shell_thickness - EPSILON);
-    	                        -- i) {
-                                    at_least_one_bottom_projected = true;
-    	                        const DiscoverVerticalShellsCacheEntry &cache = cache_top_botom_regions[i];
-    							combine_holes(cache.holes);
-                                combine_shells(cache.bottom_surfaces);
-    	                    }
-
-                            if (!at_least_one_bottom_projected && i >= 0) {
-                                Polygons anchor_area = intersection(expand(cache_top_botom_regions[idx_layer].bottom_surfaces,
-                                                                           layerm->flow(frExternalPerimeter).scaled_spacing()),
-                                                                    to_polygons(m_layers[i]->lslices));
-                                combine_shells(anchor_area);
-                            }
-
-                            if (one_more_layer_below_top_bottom_surfaces)
-                                if (i >= 0 &&
-                                    (i > ibottom || bottom_z - m_layers[i]->print_z < region_config.bottom_shell_thickness - EPSILON))
-                                    combine_holes(cache_top_botom_regions[i].holes);
-    	                }
-    };
-    std::vector<std::vector<ShellAccumulation>> shell_accumulations(top_bottom_surfaces_all_regions ? num_layers : 0);
-    if (! shell_accumulations.empty()) {
-        // Every (layer, key) pair is accumulated once, before the regions, so that nothing in the loop below is shared
-        // between them and they can run next to each other.
-        std::vector<std::array<size_t, 3>> todo; // layer, its slot, a region holding the key
-        for (size_t idx_layer = 0; idx_layer < num_layers; ++ idx_layer) {
-            std::vector<ShellAccumulation> &accumulations = shell_accumulations[idx_layer];
-            for (size_t region_id = 0; region_id < this->num_printing_regions(); ++ region_id) {
-                if (this->printing_region(region_id).config().ensure_vertical_shell_thickness.value != evstAll)
-                    continue;
-                const LayerRegion    *layerm = m_layers[idx_layer]->m_regions[region_id];
-                const AccumulationKey key    = accumulation_key(layerm->region().config(), layerm);
-                if (std::none_of(accumulations.begin(), accumulations.end(), [&key](const ShellAccumulation &a) { return a.key == key; })) {
-                    todo.push_back({ idx_layer, accumulations.size(), region_id });
-                    accumulations.push_back({ key, {}, {} });
-                }
-            }
-        }
-        tbb::parallel_for(size_t(0), todo.size(), [this, &todo, &shell_accumulations, &accumulate_shell](size_t i) {
-            m_print->throw_if_canceled();
-            const LayerRegion *layerm = m_layers[todo[i][0]]->m_regions[todo[i][2]];
-            ShellAccumulation &out    = shell_accumulations[todo[i][0]][todo[i][1]];
-            accumulate_shell(todo[i][0], layerm->region().config(), layerm, out.shell, out.holes);
-        });
-        m_print->throw_if_canceled();
-    }
-
-    const auto process_region = [&](size_t region_id) {
+    for (size_t region_id = 0; region_id < this->num_printing_regions(); ++ region_id) {
         const PrintRegion &region = this->printing_region(region_id);
         if (region.config().ensure_vertical_shell_thickness.value != evstAll )
             // This region will be handled by discover_horizontal_shells().
-            return;
+                            continue;
 
         //FIXME Improve the heuristics for a grain size.
         size_t grain_size = std::max(num_layers / 16, size_t(1));
@@ -2805,12 +4894,18 @@ void PrintObject::discover_vertical_shells()
                         float        top_bottom_expansion = float(layerm.flow(frSolidInfill).scaled_spacing()) * top_bottom_expansion_coeff;
                         // Top surfaces.
                         auto &cache = cache_top_botom_regions[idx_layer];
-                        cache.top_surfaces = offset(layerm.slices.filter_by_type(stTop), top_bottom_expansion);
+                        cache.top_surfaces = offset(layerm.slices.filter_by_types({ stTop, stTopNonplanar }), top_bottom_expansion);
 //                        append(cache.top_surfaces, offset(layerm.fill_surfaces.filter_by_type(stTop), top_bottom_expansion));
                         // Bottom surfaces.
                         cache.bottom_surfaces = offset(layerm.slices.filter_by_types(surfaces_bottom), top_bottom_expansion);
 //                        append(cache.bottom_surfaces, offset(layerm.fill_surfaces.filter_by_types(surfaces_bottom), top_bottom_expansion));
                         // Holes over all regions. Only collect them once, they are valid for all region_id iterations.
+                        if (!layer.wave_overhang_shadow_polygons.empty()) {
+                            if (!cache.bottom_surfaces.empty())
+                                cache.bottom_surfaces = diff(cache.bottom_surfaces, layer.wave_overhang_shadow_polygons);
+                            if (!cache.top_surfaces.empty())
+                                cache.top_surfaces    = diff(cache.top_surfaces,    layer.wave_overhang_shadow_polygons);
+                        }
                         if (cache.holes.empty()) {
                             for (size_t region_id = 0; region_id < layer.regions().size(); ++ region_id)
                                 polygons_append(cache.holes, to_polygons(layer.regions()[region_id]->fill_expolygons));
@@ -2825,7 +4920,7 @@ void PrintObject::discover_vertical_shells()
         grain_size = 1;
         tbb::parallel_for(
             tbb::blocked_range<size_t>(0, num_layers, grain_size),
-            [this, region_id, &shell_accumulations, &accumulation_key, &accumulate_shell]
+            [this, region_id, &cache_top_botom_regions]
             (const tbb::blocked_range<size_t>& range) {
                 // printf("discover_vertical_shells from %d to %d\n", range.begin(), range.end());
                 for (size_t idx_layer = range.begin(); idx_layer < range.end(); ++ idx_layer) {
@@ -2875,19 +4970,73 @@ void PrintObject::discover_vertical_shells()
                         }
                     }
 #endif /* SLIC3R_DEBUG_SLICE_PROCESSING */
-                    const AccumulationKey key = accumulation_key(region_config, layerm);
-                    const ShellAccumulation *reused = shell_accumulations.empty() ? nullptr :
-                        [&]() -> const ShellAccumulation * {
-                            for (const ShellAccumulation &a : shell_accumulations[idx_layer])
-                                if (a.key == key)
-                                    return &a;
-                            return nullptr;
-                        }();
-                    if (reused != nullptr) {
-                        shell = reused->shell;
-                        holes = reused->holes;
-                    } else
-                        accumulate_shell(idx_layer, region_config, layerm, shell, holes);
+			        polygons_append(holes, cache_top_botom_regions[idx_layer].holes);
+                    auto combine_holes = [&holes](const Polygons &holes2) {
+                        if (holes.empty() || holes2.empty())
+                            holes.clear();
+                        else
+                            holes = intersection(holes, holes2);
+                    };
+                    auto combine_shells = [&shell](const Polygons &shells2) {
+                        if (shell.empty())
+                            shell = std::move(shells2);
+                        else if (! shells2.empty()) {
+                            polygons_append(shell, shells2);
+                            shell = union_(shell);
+                        }
+                    };
+                    static constexpr const bool one_more_layer_below_top_bottom_surfaces = false;
+			        if (int n_top_layers = region_config.top_shell_layers.value; n_top_layers > 0) {
+                        coordf_t print_z = layer->print_z;
+                        int i = int(idx_layer) + 1;
+                        int itop = int(idx_layer) + n_top_layers;
+                        bool at_least_one_top_projected = false;
+	                    for (; i < int(cache_top_botom_regions.size()) &&
+	                         (i < itop || m_layers[i]->print_z - print_z < region_config.top_shell_thickness - EPSILON);
+	                        ++ i) {
+                            at_least_one_top_projected = true;
+	                        const DiscoverVerticalShellsCacheEntry &cache = cache_top_botom_regions[i];
+                            combine_holes(cache.holes);
+                            combine_shells(cache.top_surfaces);
+	                    }
+                        if (!at_least_one_top_projected && i < int(cache_top_botom_regions.size())) {
+                            Polygons anchor_area = intersection(expand(cache_top_botom_regions[idx_layer].top_surfaces,
+                                                                       layerm->flow(frExternalPerimeter).scaled_spacing()),
+                                                                to_polygons(m_layers[i]->lslices));
+                            combine_shells(anchor_area);
+                        }
+
+                        if (one_more_layer_below_top_bottom_surfaces)
+                            if (i < int(cache_top_botom_regions.size()) &&
+                                (i <= itop || m_layers[i]->bottom_z() - print_z < region_config.top_shell_thickness - EPSILON))
+                                combine_holes(cache_top_botom_regions[i].holes);
+	                }
+	                if (int n_bottom_layers = region_config.bottom_shell_layers.value; n_bottom_layers > 0) {
+                        coordf_t bottom_z = layer->bottom_z();
+                        int i = int(idx_layer) - 1;
+                        int ibottom = int(idx_layer) - n_bottom_layers;
+                        bool at_least_one_bottom_projected = false;
+	                    for (; i >= 0 &&
+	                         (i > ibottom || bottom_z - m_layers[i]->bottom_z() < region_config.bottom_shell_thickness - EPSILON);
+	                        -- i) {
+                                at_least_one_bottom_projected = true;
+	                        const DiscoverVerticalShellsCacheEntry &cache = cache_top_botom_regions[i];
+							combine_holes(cache.holes);
+                            combine_shells(cache.bottom_surfaces);
+	                    }
+
+                        if (!at_least_one_bottom_projected && i >= 0) {
+                            Polygons anchor_area = intersection(expand(cache_top_botom_regions[idx_layer].bottom_surfaces,
+                                                                       layerm->flow(frExternalPerimeter).scaled_spacing()),
+                                                                to_polygons(m_layers[i]->lslices));
+                            combine_shells(anchor_area);
+                        }
+
+                        if (one_more_layer_below_top_bottom_surfaces)
+                            if (i >= 0 &&
+                                (i > ibottom || bottom_z - m_layers[i]->print_z < region_config.bottom_shell_thickness - EPSILON))
+                                combine_holes(cache_top_botom_regions[i].holes);
+	                }
 #ifdef SLIC3R_DEBUG_SLICE_PROCESSING
                     {
         				Slic3r::SVG svg(debug_out_path("discover_vertical_shells-perimeters-before-union-%d.svg", debug_idx), get_extents(shell));
@@ -2944,14 +5093,15 @@ void PrintObject::discover_vertical_shells()
 #endif /* SLIC3R_DEBUG_SLICE_PROCESSING */
 
                     // Trim the shells region by the internal & internal void surfaces.
-                    const Polygons polygonsInternal = to_polygons(layerm->fill_surfaces.filter_by_types({ stInternal, stInternalVoid, stInternalSolid }));
+                    const Polygons polygonsInternal = to_polygons(layerm->fill_surfaces.filter_by_types({ stInternal, stInternalVoid, stInternalSolid, stInternalSolidNonplanar }));
+                    const Polygons polygonsInternalNonplanar = to_polygons(layerm->fill_surfaces.filter_by_type(stInternalSolidNonplanar));
                     shell = intersection(shell, polygonsInternal, ApplySafetyOffset::Yes);
                     polygons_append(shell, diff(polygonsInternal, holes));
                     if (shell.empty())
                         continue;
 
                     // Append the internal solids, so they will be merged with the new ones.
-                    polygons_append(shell, to_polygons(layerm->fill_surfaces.filter_by_type(stInternalSolid)));
+                    polygons_append(shell, to_polygons(layerm->fill_surfaces.filter_by_types({ stInternalSolid, stInternalSolidNonplanar })));
 
                     // These regions will be filled by a rectilinear full infill. Currently this type of infill
                     // only fills regions, which fit at least a single line. To avoid gaps in the sparse infill,
@@ -2981,8 +5131,11 @@ void PrintObject::discover_vertical_shells()
                         Polygons object_volume;
                         Polygons internal_volume;
                         {
-                            if (idx_layer > 0 && idx_layer + 1 < m_layers.size())
-                                object_volume = to_polygons(intersection_ex_by_piece(m_layers[idx_layer - 1]->lslices, to_polygons(m_layers[idx_layer + 1]->lslices)));
+                            Polygons shrinked_bottom_slice = idx_layer > 0 ? to_polygons(m_layers[idx_layer - 1]->lslices) : Polygons{};
+                            Polygons shrinked_upper_slice  = (idx_layer + 1) < m_layers.size() ?
+                                                                 to_polygons(m_layers[idx_layer + 1]->lslices) :
+                                                                 Polygons{};
+                            object_volume = intersection(shrinked_bottom_slice, shrinked_upper_slice);
                             internal_volume = closing(polygonsInternal, SCALED_EPSILON);
                         }
 
@@ -2999,35 +5152,22 @@ void PrintObject::discover_vertical_shells()
                         // object_volume is clipped to the piece's box, and only the internal polygons whose box meets
                         // the expanded piece take part in the count, since the others pass through the difference
                         // unchanged and add the same number to both sides of it.
-                        std::vector<BoundingBox> internal_bboxes;
-                        internal_bboxes.reserve(internal_volume.size());
-                        for (const Polygon &poly : internal_volume)
-                            internal_bboxes.emplace_back(get_extents(poly));
                         regularized_shell.erase(std::remove_if(regularized_shell.begin(), regularized_shell.end(),
-                                                               [&internal_volume, &internal_bboxes, &min_perimeter_infill_spacing,
+                                                               [&internal_volume, &min_perimeter_infill_spacing,
                                                                 &object_volume](const ExPolygon &p) {
-                                                                   const bool small = p.area() < min_perimeter_infill_spacing * scaled(1.5) ||
+                                                                   return (p.area() < min_perimeter_infill_spacing * scaled(1.5) ||
                                                                                       (p.area() < min_perimeter_infill_spacing * scaled(8.0) &&
-                                                                                       diff(to_polygons(p),
-                                                                                            ClipperUtils::clip_clipper_polygons_with_subject_bbox(
-                                                                                                object_volume, get_extents(p).inflated(SCALED_EPSILON)))
-                                                                                           .empty());
-                                                                   if (!small)
-                                                                       return false;
-                                                                   const Polygons    expanded = expand(to_polygons(p), min_perimeter_infill_spacing);
-                                                                   const BoundingBox bbox     = get_extents(expanded);
-                                                                   Polygons          nearby;
-                                                                   for (size_t i = 0; i < internal_volume.size(); ++i)
-                                                                       if (internal_bboxes[i].overlap(bbox))
-                                                                           nearby.emplace_back(internal_volume[i]);
-                                                                   return diff(nearby, expanded).size() >= nearby.size();
+                                                                            diff(to_polygons(p), object_volume).empty())) &&
+                                                                          diff(internal_volume,
+                                                                               expand(to_polygons(p), min_perimeter_infill_spacing))
+                                                                                  .size() >= internal_volume.size();
                                                                }),
                                                 regularized_shell.end());
                     }
                     if (regularized_shell.empty())
                         continue;
 
-                    ExPolygons new_internal_solid = intersection_ex(polygonsInternal, regularized_shell);
+                    ExPolygons new_internal_solid = intersection_ex(diff_ex(polygonsInternal, polygonsInternalNonplanar), regularized_shell);
 #ifdef SLIC3R_DEBUG_SLICE_PROCESSING
                     {
                         Slic3r::SVG svg(debug_out_path("discover_vertical_shells-regularized-%d.svg", debug_idx), get_extents(shell_before));
@@ -3042,9 +5182,8 @@ void PrintObject::discover_vertical_shells()
 #endif /* SLIC3R_DEBUG_SLICE_PROCESSING */
 
                     // Trim the internal & internalvoid by the shell.
-                    const Polygons     regularized_shell_polygons = to_polygons(regularized_shell);
-                    Slic3r::ExPolygons new_internal = diff_ex_by_piece(to_expolygons(layerm->fill_surfaces.filter_by_type(stInternal)), regularized_shell_polygons);
-                    Slic3r::ExPolygons new_internal_void = diff_ex_by_piece(to_expolygons(layerm->fill_surfaces.filter_by_type(stInternalVoid)), regularized_shell_polygons);
+                    Slic3r::ExPolygons new_internal = diff_ex(layerm->fill_surfaces.filter_by_type(stInternal), regularized_shell);
+                    Slic3r::ExPolygons new_internal_void = diff_ex(layerm->fill_surfaces.filter_by_type(stInternalVoid), regularized_shell);
 
 #ifdef SLIC3R_DEBUG_SLICE_PROCESSING
                     {
@@ -3055,7 +5194,7 @@ void PrintObject::discover_vertical_shells()
 #endif /* SLIC3R_DEBUG_SLICE_PROCESSING */
 
                     // Assign resulting internal surfaces to layer.
-                    layerm->fill_surfaces.keep_types({ stTop, stBottom, stBottomBridge });
+                    layerm->fill_surfaces.keep_types({ stTop, stTopNonplanar, stBottom, stBottomBridge, stInternalSolidNonplanar });
                     layerm->fill_surfaces.append(new_internal,       stInternal);
                     layerm->fill_surfaces.append(new_internal_void,  stInternalVoid);
                     layerm->fill_surfaces.append(new_internal_solid, stInternalSolid);
@@ -3071,42 +5210,15 @@ void PrintObject::discover_vertical_shells()
 			layerm->export_region_fill_surfaces_to_svg_debug("3_discover_vertical_shells-final");
 		}
 #endif /* SLIC3R_DEBUG_SLICE_PROCESSING */
-    }; // for each region
-    if (top_bottom_surfaces_all_regions)
-        // Nothing is shared between the regions, and a layer cut through a fine relief takes far longer than the others,
-        // so they run next to each other instead of one after another.
-        tbb::parallel_for(size_t(0), this->num_printing_regions(), process_region);
-    else
-        // Here every region fills the one top/bottom cache with its own surfaces first.
-        for (size_t region_id = 0; region_id < this->num_printing_regions(); ++ region_id)
-            process_region(region_id);
-} // void PrintObject::discover_vertical_shells()
-
-// #define DEBUG_BRIDGE_OVER_INFILL
-#ifdef DEBUG_BRIDGE_OVER_INFILL
-template<typename T> void debug_draw(std::string name, const T& a, const T& b, const T& c, const T& d)
-{
-        std::vector<std::string> colors = {"red", "green", "blue", "orange"};
-    BoundingBox              bbox   = get_extents(a);
-    bbox.merge(get_extents(b));
-    bbox.merge(get_extents(c));
-    bbox.merge(get_extents(d));
-    bbox.offset(scale_(1.));
-    ::Slic3r::SVG svg(debug_out_path(name.c_str()).c_str(), bbox);   
-    svg.draw(a, colors[0], scale_(0.3));
-    svg.draw(b, colors[1], scale_(0.23));
-    svg.draw(c, colors[2], scale_(0.16));
-    svg.draw(d, colors[3], scale_(0.10));
-    svg.Close();
+    }
 }
-#endif
 
-// Whether a fill surface of the layer with the given id prints at full density, by the density Fill.cpp gives its type, once
-// bridge_over_infill() and combine_infill() have run.
+// This method applies bridge flow to the first internal solid layer above sparse infill.
 static bool prints_dense(const Surface &surface, const PrintRegionConfig &region_config, const PrintObjectConfig &object_config, size_t layer_id)
 {
     switch (surface.surface_type) {
     case stInternal: return region_config.sparse_infill_density.value == 100;
+    case stTopNonplanar:
     case stTop: return region_config.top_surface_density.value == 100;
     case stBottom: return region_config.bottom_surface_density.value == 100;
     case stBottomBridge: return region_config.bridge_density.value == 100;
@@ -4329,7 +6441,82 @@ static void clamp_feature_filament_to_valid(ConfigOptionInt &opt, size_t num_ext
         opt.value = 1;
 }
 
-PrintObjectConfig PrintObject::object_config_from_model_object(const PrintObjectConfig &default_object_config, const ModelObject &object, size_t num_extruders, std::vector<int>& variant_index)
+static bool auto_single_curved_top(const ModelObject &object)
+{
+    if (object.instances.empty())
+        return false;
+    constexpr double cell = 0.5;
+    struct Facet { Vec3d a, b, c; double nz; };
+    std::vector<Facet> facets;
+    BoundingBoxf box;
+    const Transform3d instance = object.instances.front()->get_matrix();
+    for (const ModelVolume *volume : object.volumes) {
+        if (!volume->is_model_part())
+            continue;
+        const Transform3d m = instance * volume->get_matrix();
+        const indexed_triangle_set &its = volume->mesh().its;
+        for (const stl_triangle_vertex_indices &f : its.indices) {
+            const Vec3d a = m * its.vertices[f[0]].cast<double>(), b = m * its.vertices[f[1]].cast<double>(),
+                        c = m * its.vertices[f[2]].cast<double>();
+            const Vec3d n = (b - a).cross(c - a);
+            if (n.norm() <= 0.)
+                continue;
+            facets.push_back({ a, b, c, n.z() / n.norm() });
+            for (const Vec3d &v : { a, b, c }) box.merge(Vec2d(v.head<2>()));
+        }
+    }
+    if (facets.empty() || !box.defined)
+        return false;
+    const int nx = int(std::ceil(box.size().x() / cell)) + 1, ny = int(std::ceil(box.size().y() / cell)) + 1;
+    if (nx <= 1 || ny <= 1 || size_t(nx) * size_t(ny) > 4000000)
+        return false;
+    std::vector<uint8_t> footprint(size_t(nx) * ny, 0);
+    std::vector<float> top_z(size_t(nx) * ny, -FLT_MAX), low_z(size_t(nx) * ny, FLT_MAX), top_nz(size_t(nx) * ny, 1.f);
+    for (const Facet &f : facets) {
+        const Vec2d a = f.a.head<2>(), b = f.b.head<2>(), c = f.c.head<2>();
+        const double det = (b - a).x() * (c - a).y() - (b - a).y() * (c - a).x();
+        if (std::abs(det) < 1e-12)
+            continue;
+        const int x0 = std::max(0, int((std::min({ a.x(), b.x(), c.x() }) - box.min.x()) / cell)),
+                  x1 = std::min(nx - 1, int((std::max({ a.x(), b.x(), c.x() }) - box.min.x()) / cell) + 1),
+                  y0 = std::max(0, int((std::min({ a.y(), b.y(), c.y() }) - box.min.y()) / cell)),
+                  y1 = std::min(ny - 1, int((std::max({ a.y(), b.y(), c.y() }) - box.min.y()) / cell) + 1);
+        for (int iy = y0; iy <= y1; ++iy)
+            for (int ix = x0; ix <= x1; ++ix) {
+                const Vec2d p = box.min + Vec2d(ix + 0.5, iy + 0.5) * cell;
+                const double u = ((p - a).x() * (c - a).y() - (p - a).y() * (c - a).x()) / det,
+                             v = ((b - a).x() * (p - a).y() - (b - a).y() * (p - a).x()) / det;
+                if (u < 0. || v < 0. || u + v > 1.)
+                    continue;
+                const size_t i = size_t(iy) * nx + ix;
+                footprint[i] = 1;
+                if (f.nz <= 0.02)
+                    continue;
+                const double z = (f.a + u * (f.b - f.a) + v * (f.c - f.a)).z();
+                if (z > top_z[i]) { top_z[i] = float(z); top_nz[i] = float(f.nz); }
+                low_z[i] = std::min(low_z[i], float(z));
+            }
+    }
+    size_t covered = 0, topped = 0, stacked = 0, curved = 0, steep = 0;
+    const double flat_nz = std::cos(1. * M_PI / 180.), steep_nz = std::cos(20. * M_PI / 180.);
+    for (size_t i = 0; i < footprint.size(); ++i) {
+        covered += footprint[i];
+        if (top_z[i] == -FLT_MAX)
+            continue;
+        ++topped;
+        stacked += top_z[i] - low_z[i] > 1.f;
+        curved += top_nz[i] < flat_nz && top_nz[i] >= steep_nz;
+        steep += top_nz[i] < steep_nz;
+    }
+    const double tops = double(std::max<size_t>(topped, 1));
+    BOOST_LOG_TRIVIAL(info) << "Single curved top: " << object.name << " topped " << topped / double(std::max<size_t>(covered, 1))
+                            << " (>= 0.9) stacked " << stacked / tops << " (<= 0.02) steep " << steep / tops << " (<= 0.02) curved "
+                            << curved / tops << " (>= 0.6)";
+    return covered > 0 && topped >= 0.9 * covered && stacked <= 0.02 * topped && steep <= 0.02 * topped && curved >= 0.6 * topped;
+}
+
+PrintObjectConfig PrintObject::object_config_from_model_object(const PrintObjectConfig &default_object_config, const ModelObject &object, size_t num_extruders, std::vector<int>& variant_index,
+                                                                 const PrintConfig *printer)
 {
     PrintObjectConfig config = default_object_config;
     {
@@ -4340,6 +6527,24 @@ PrintObjectConfig PrintObject::object_config_from_model_object(const PrintObject
     // Clamp invalid extruders to the default extruder (with index 1).
     clamp_exturder_to_default(config.support_filament,           num_extruders);
     clamp_exturder_to_default(config.support_interface_filament, num_extruders);
+    if (config.support_style.value == smsNative && printer != nullptr && !Nonplanar::native_support_capable(*printer))
+        config.support_style.value = smsDefault;
+    if (config.support_style.value == smsNative && config.enable_support.value && config.nonplanar_mode.value == NonplanarMode::Auto)
+        config.nonplanar_mode.value = NonplanarMode::Off;
+    static const bool legacy = research_switch("NP_AUTO_LEGACY") != nullptr;
+    const bool fixed_head = printer != nullptr && printer->nonplanar_kinematics.value == RotaryLayout::None;
+    auto morph = [&]() {
+        return !config.enable_support.value && !printer->nonplanar_head.value.empty() && !printer->spiral_mode.value &&
+               !printer->belt_printer.value && object.volumes.size() == 1 && object.layer_config_ranges.empty() &&
+               !object.is_mm_painted() && !Nonplanar::auto_morph_refused(object) && auto_single_curved_top(object);
+    };
+    if (config.nonplanar_mode.value == NonplanarMode::CurvedTops)
+        throw Slic3r::SlicingError(object.name + ": Fast curved tops is now Curved tops (nonplanar_mode = nonplanar_top) with Curved top "
+                                                 "layers 1; the setting was not migrated.");
+    if (config.nonplanar_mode.value == NonplanarMode::Auto && !legacy && fixed_head)
+        config.nonplanar_mode.value = morph() ? NonplanarMode::SmoothMorph : NonplanarMode::NonplanarTop;
+    else if (config.nonplanar_mode.value == NonplanarMode::NonplanarTop && fixed_head && Nonplanar::top_picks_morph() && morph())
+        config.nonplanar_mode.value = NonplanarMode::SmoothMorph;
     if (config.brim_filament_id.value > (int)num_extruders)
         config.brim_filament_id.value = 0;
     return config;
@@ -4561,7 +6766,7 @@ SlicingParameters PrintObject::slicing_parameters(const DynamicPrintConfig &full
 	default_region_config.apply(full_config, true);
     // BBS
 	size_t              filament_extruders = print_config.filament_diameter.size();
-	object_config = object_config_from_model_object(object_config, model_object, filament_extruders, variant_index);
+	object_config = object_config_from_model_object(object_config, model_object, filament_extruders, variant_index, &print_config);
 
 	std::vector<unsigned int> object_extruders;
 	for (const ModelVolume* model_volume : model_object.volumes)
@@ -4676,7 +6881,10 @@ bool PrintObject::update_layer_height_profile(const ModelObject &model_object, c
 
     if (layer_height_profile.empty() || layer_height_profile[1] != slicing_parameters.first_object_layer_height) {
         //layer_height_profile = layer_height_profile_adaptive(slicing_parameters, model_object.layer_config_ranges, model_object.volumes);
-        layer_height_profile = layer_height_profile_from_ranges(slicing_parameters, model_object.layer_config_ranges);
+        layer_height_profile = (slicing_parameters.surface_error > 0. || slicing_parameters.overhang_reach > 0.) &&
+                model_object.layer_config_ranges.empty() ?
+            layer_height_profile_surface_error(slicing_parameters, model_object) :
+            layer_height_profile_from_ranges(slicing_parameters, model_object.layer_config_ranges);
         // The layer height profile is already compressed.
         updated = true;
     }
@@ -4847,14 +7055,19 @@ void PrintObject::discover_horizontal_shells()
                 // Surfaces including the area of perimeters. Everything, that is visible from the top / bottom
                 // (not covered by a layer above / below).
                 // This does not contain the areas covered by perimeters!
+                auto of_type = [type](const Surface &surface) {
+                    return surface.surface_type == type || (type == stTop && surface.surface_type == stTopNonplanar);
+                };
                 Polygons solid;
                 for (const Surface &surface : layerm->slices.surfaces)
-                    if (surface.surface_type == type)
+                    if (of_type(surface))
                         polygons_append(solid, to_polygons(surface.expolygon));
                 // Infill areas (slices without the perimeters).
                 for (const Surface &surface : layerm->fill_surfaces.surfaces)
-                    if (surface.surface_type == type)
+                    if (of_type(surface))
                         polygons_append(solid, to_polygons(surface.expolygon));
+                if (!layer->wave_overhang_shadow_polygons.empty() && !solid.empty())
+                    solid = diff(solid, layer->wave_overhang_shadow_polygons);
                 if (solid.empty())
                     continue;
 //                Slic3r::debugf "Layer %d has %s surfaces\n", $i, ($type == stTop) ? 'top' : 'bottom';
@@ -4975,7 +7188,13 @@ void PrintObject::discover_horizontal_shells()
                     // internal-solid are the union of the existing internal-solid surfaces
                     // and new ones
                     SurfaceCollection backup = std::move(neighbor_layerm->fill_surfaces);
+                    Surfaces neighbor_nonplanar;
+                    for (const Surface &surface : backup.surfaces)
+                        if (surface.is_nonplanar())
+                            neighbor_nonplanar.push_back(surface);
                     polygons_append(new_internal_solid, to_polygons(backup.filter_by_type(stInternalSolid)));
+                    if (! neighbor_nonplanar.empty())
+                        new_internal_solid = diff(new_internal_solid, to_polygons(neighbor_nonplanar));
                     ExPolygons internal_solid = union_ex(new_internal_solid);
                     // assign new internal-solid surfaces to layer
                     neighbor_layerm->fill_surfaces.set(internal_solid, stInternalSolid);
@@ -4994,6 +7213,7 @@ void PrintObject::discover_horizontal_shells()
                             diff_ex(group, polygons_internal),
                             // Use an existing surface as a template, it carries the bridge angle etc.
                             *group.front());
+                    neighbor_layerm->fill_surfaces.append(std::move(neighbor_nonplanar));
                 }
 		EXTERNAL:;
             } // foreach type (stTop, stBottom, stBottomBridge)
@@ -5020,7 +7240,12 @@ void PrintObject::combine_infill()
     for (size_t region_id = 0; region_id < this->num_printing_regions(); ++ region_id) {
         const PrintRegion &region = this->printing_region(region_id);
         //BBS
-        const bool enable_combine_infill = region.config().infill_combination.value;
+        const bool enable_combine_infill = region.config().infill_combination.value ||
+                                           (this->config().nonplanar_mode.value == NonplanarMode::Auto &&
+                                            m_print->config().nonplanar_kinematics.value == RotaryLayout::None &&
+                                            Nonplanar::infill_depth(region.config(), *this) == 0.) ||
+                                           (Nonplanar::oneshot_requested(*this) && !this->oneshot_state().field_path() &&
+                                            this->oneshot_state().combine_infill());
         if (enable_combine_infill == false || region.config().sparse_infill_density == 0.)
             continue;
 
@@ -5139,6 +7364,8 @@ void PrintObject::combine_infill()
 
 void PrintObject::_generate_support_material()
 {
+    if (Nonplanar::generate_planar_native_support(*this))
+        return;
     if (is_tree(m_config.support_type.value)) {
         TreeSupport tree_support(*this, m_slicing_params);
         tree_support.throw_on_cancel = [this]() { this->throw_if_canceled(); };
@@ -5190,7 +7417,7 @@ void PrintObject::_generate_support_material()
         // Resolve effective support style (same logic as SupportParameters).
         auto style = m_config.support_style.value;
         if (style == smsDefault)
-            style = smsTreeOrganic;
+            style = tree_default_style();
         if (style == smsTreeOrganic) {
             for (SupportLayer *sl : m_support_layers)
                 sl->print_z += m_belt_global_z_offset;
@@ -5547,29 +7774,54 @@ void PrintObject::project_and_append_custom_facets(
         bool seam, EnforcerBlockerType type, std::vector<Polygons>& out, std::vector<std::pair<Vec3f, Vec3f>>* vertical_points) const
 {
     const Transform3d object_trafo = this->trafo_sliced();
-    for (const ModelVolume* mv : this->model_object()->volumes)
-        if (mv->is_model_part()) {
-            const indexed_triangle_set custom_facets = seam
-                    ? mv->seam_facets.get_facets_strict(*mv, type)
-                    : mv->supported_facets.get_facets_strict(*mv, type);
-            if (! custom_facets.indices.empty()) {
-                if (seam)
-                    project_triangles_to_slabs(this->layers(), custom_facets,
-                        (object_trafo * mv->get_matrix()).cast<float>(),
-                        seam, out);
-                else {
+    auto project_support_facets = [&](const indexed_triangle_set &facets, const Transform3d &trafo) {
+        if (facets.indices.empty())
+            return;
                     std::vector<Polygons> projected;
                     // Support blockers or enforcers. Project downward facing painted areas upwards to their respective slicing plane.
-                    slice_mesh_slabs(custom_facets, zs_from_layers(this->layers()), object_trafo * mv->get_matrix(), nullptr, &projected, vertical_points, [](){});
+        slice_mesh_slabs(facets, zs_from_layers(this->layers()), trafo, nullptr, &projected, vertical_points, [](){});
                     // Merge these projections with the output, layer by layer.
                     assert(! projected.empty());
                     assert(out.empty() || out.size() == projected.size());
                     if (out.empty())
                         out = std::move(projected);
                     else
-                        for (size_t i = 0; i < out.size(); ++ i)
+            for (size_t i = 0; i < out.size(); ++i)
                             append(out[i], std::move(projected[i]));
-                }
+    };
+    for (const ModelVolume* mv : this->model_object()->volumes)
+        if (mv->is_model_part()) {
+            const indexed_triangle_set custom_facets = seam
+                    ? mv->seam_facets.get_facets_strict(*mv, type)
+                    : mv->supported_facets.get_facets_strict(*mv, type);
+            const Transform3d volume_trafo = object_trafo * mv->get_matrix();
+            if (seam) {
+                if (!custom_facets.indices.empty())
+                    project_triangles_to_slabs(this->layers(), custom_facets,
+                        volume_trafo.cast<float>(), seam, out);
+            } else
+                project_support_facets(custom_facets, volume_trafo);
+        }
+    if (!seam)
+        if (const auto *facets = Nonplanar::NativeSliceOverride::support_facets(this->model_object()->name, type))
+            project_support_facets(*facets, object_trafo);
+    if (! seam && type == EnforcerBlockerType::BLOCKER && m_conformal &&
+        (! m_conformal->self_supported.empty() || ! m_conformal->flat_printed.empty() || ! m_conformal->bridged.empty())) {
+        std::vector<Polygons> enforcers = this->slice_support_enforcers();
+        this->project_and_append_custom_facets(false, EnforcerBlockerType::ENFORCER, enforcers);
+        out.resize(std::max(out.size(), m_layers.size()));
+        for (size_t i = 0; i < out.size(); ++ i) {
+            Polygons blocked;
+            if (i < m_conformal->self_supported.size())
+                polygons_append(blocked, to_polygons(m_conformal->self_supported[i]));
+            if (i < m_conformal->flat_printed.size())
+                polygons_append(blocked, to_polygons(m_conformal->flat_printed[i]));
+            if (i < m_conformal->bridged.size())
+                polygons_append(blocked, to_polygons(m_conformal->bridged[i]));
+            if (blocked.empty())
+                continue;
+            polygons_append(out[i], i < enforcers.size() && ! enforcers[i].empty() ?
+                                        diff(blocked, expand(enforcers[i], float(scale_(0.3)))) : blocked);
             }
         }
 }

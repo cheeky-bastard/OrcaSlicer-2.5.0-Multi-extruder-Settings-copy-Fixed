@@ -76,6 +76,11 @@ struct SlicingParameters
 
     // First layer height of the print, this may be used for the first layer of the raft
     // or for the first layer of the print.
+    coordf_t    surface_error { 0 };
+    coordf_t    overhang_reach { 0 };
+    coordf_t    shell_top_nz { 2 };
+    coordf_t    curved_underside_nz { 2 };
+    coordf_t    road_width { 0 };
     coordf_t    first_print_layer_height { 0 };
 
     // Thickness of the first layer. This is either the first print layer thickness if printed without a raft,
@@ -180,6 +185,9 @@ std::vector<double> layer_height_profile_adaptive(
     const SlicingParameters& slicing_params,
     const ModelObject& object, float quality_factor);
 
+std::vector<coordf_t> layer_height_profile_surface_error(
+    const SlicingParameters &slicing_params,
+    const ModelObject       &object);
 struct HeightProfileSmoothingParams
 {
     unsigned int radius;

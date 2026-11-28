@@ -303,6 +303,11 @@ private:
                                                    const std::string&        mode,
                                                    const BoundingBoxf&       bed_extents);
 
+    GLModel     m_nonplanar_head_model;
+    std::string m_nonplanar_head_name;
+    std::string m_nonplanar_head_key;
+    std::string m_nonplanar_sliced_head_key;
+
     GLModel     m_imex_toolhead_box;    // shared box mesh for all carriage footprint overlays
     float       m_imex_box_mesh_wx{ 0.0f };  // clearance dimensions m_imex_toolhead_box was built for
     float       m_imex_box_mesh_wy{ 0.0f };
@@ -630,6 +635,8 @@ private:
     void render_toolpaths();
     // The sequential markers and the IDEX/IQEX toolhead boxes.
     void render_markers(int canvas_width, int canvas_height);
+    void update_nonplanar_head();
+    void render_nonplanar_head();
     void render_shells();
     // ORCA: a filament color as the toolpaths show it, opaque unless translucent filaments are shown
     ColorRGBA shown_filament_color(ColorRGBA color) const;

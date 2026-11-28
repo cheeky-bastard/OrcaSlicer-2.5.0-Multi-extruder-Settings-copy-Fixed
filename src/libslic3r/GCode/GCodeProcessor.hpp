@@ -2,6 +2,7 @@
 #define slic3r_GCodeProcessor_hpp_
 
 #include "libslic3r/CommonDefs.hpp"
+#include "libslic3r/ChunkedVector.hpp"
 #include "libslic3r/libslic3r.h"
 #include "libslic3r/BoundingBox.hpp"
 #include "libslic3r/Polygon.hpp"
@@ -16,11 +17,16 @@
 #include "libslic3r/GCode/ExclusionVolumePathCheck.hpp"
 #include "libslic3r/GCode/MachineFrameTransform.hpp"
 
+#include "libslic3r/GCode/ToolKinematics.hpp"
+#include "libslic3r/GCode/ClearanceVerifier.hpp"
+#include "libslic3r/Nonplanar/Report.hpp"
 #include <cstddef>
 #include <cassert>
 #include <cstdint>
 #include <algorithm>
+#include <cstring>
 #include <array>
+#include <deque>
 #include <unordered_map>
 #include <utility>
 #include <map>
@@ -233,7 +239,23 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
             }
         };
 
-        struct MoveVertex
+        struct MoveState
+        {
+            float fan_speed{ 0.0f };
+            float temperature{ 0.0f };
+            float pressure_advance{ 0.0f };
+            float acceleration{ 0.0f };
+            float jerk{ 0.0f };
+            float print_z{ 0.0f };
+            int   object_label_id{ -1 };
+            unsigned char nonplanar_patch_shell{ 0xFF };
+            signed char nonplanar_band{ -1 };
+            short nonplanar_patch{ -1 };
+            int wave_object{ -1 };
+            uint32_t native_road_id{ UINT32_MAX };
+            bool operator==(const MoveState &other) const { return std::memcmp(this, &other, sizeof(MoveState)) == 0; }
+        };
+struct MoveVertex
         {
             unsigned int gcode_id{ 0 };
             EMoveType type{ EMoveType::Noop };
@@ -247,28 +269,31 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
             float width{ 0.0f }; // mm
             float height{ 0.0f }; // mm
             float mm3_per_mm{ 0.0f };
-            float travel_dist{ 0.0f }; // mm
-            float fan_speed{ 0.0f }; // percentage
-            float temperature{ 0.0f }; // Celsius degrees
-// ORCA: Add Pressure Advance visualization support
-            float pressure_advance{ 0.0f };
-            // ORCA: Add Acceleration visualization support
-            float acceleration{ 0.0f }; // mm/s^2
-            // ORCA: Add Jerk visualization support
-            float jerk{ 0.0f }; // mm/s
             std::array<float, static_cast<size_t>(PrintEstimatedStatistics::ETimeMode::Count)> time{ 0.0f, 0.0f }; // s
-            float layer_duration{ 0.0f }; // s
             unsigned int layer_id{ 0 };
+            unsigned int state{ 0 };
             bool internal_only{ false };
 
             //BBS
-            int  object_label_id{-1};
-            float print_z{0.0f};
+            bool timing_only{ false };
+            bool clearance_pose_known{ true };
+            bool clearance_from_unknown{ false };
+    float travel_dist{ 0.0f };
+    float layer_duration{ 0.0f };
+    float fan_speed{ 0.0f };
+    float temperature{ 0.0f };
+    float pressure_advance{ 0.0f };
+    float acceleration{ 0.0f };
+    float jerk{ 0.0f };
+    float print_z{ 0.0f };
+    int object_label_id{ -1 };
 
             float volumetric_rate() const { return feedrate * mm3_per_mm; }
             float actual_volumetric_rate() const { return actual_feedrate * mm3_per_mm; }
         };
 
+        static_assert(sizeof(MoveState) == 40, "MoveState is compared and hashed bitwise: no padding.");
+using Moves = std::vector<MoveVertex>;
         struct SliceWarning {
             int         level;                  // 0: normal tips, 1: warning; 2: error
             std::string msg;                    // enum string
@@ -330,7 +355,14 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
 
         std::string filename;
         unsigned int id;
-        std::vector<MoveVertex> moves;
+        Moves moves;
+        std::vector<MoveState> move_states{ MoveState() };
+        ChunkedVector<JointPose> joints;
+        std::array<float, static_cast<size_t>(EMoveType::Count)> move_type_distances{};
+        std::vector<float> clearance;
+        bool nonplanar = false;
+        ClearanceReport clearance_report;
+        Nonplanar::NonplanarReport nonplanar_report;
         ObjectMass plate_mass;
         // One per object instance, and one per connected body of the instances of several, when the sliced objects were at hand.
         std::vector<ObjectMass> object_masses;
@@ -426,6 +458,13 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
         void reset();
 
         //BBS: add mutex for protection of gcode result
+        const MoveState &state(const MoveVertex &move) const { return move_states[move.state]; }
+        bool has_joints() const { return !joints.empty(); }
+        const JointPose &joint(size_t i) const
+        {
+            static const JointPose none;
+            return joints.empty() ? none : joints[i];
+        }
         mutable std::mutex result_mutex;
         GCodeProcessorResult& operator=(const GCodeProcessorResult &other) { assign(other); return *this; }
         // Declared because the user-declared copy assignment suppresses the implicit move.
@@ -436,6 +475,13 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
             filename = std::forward<Other>(other).filename;
             id = std::forward<Other>(other).id;
             moves = std::forward<Other>(other).moves;
+            move_states = std::forward<Other>(other).move_states;
+            joints = std::forward<Other>(other).joints;
+            move_type_distances = other.move_type_distances;
+            clearance = std::forward<Other>(other).clearance;
+            nonplanar = other.nonplanar;
+            clearance_report = std::forward<Other>(other).clearance_report;
+            nonplanar_report = std::forward<Other>(other).nonplanar_report;
             plate_mass = std::forward<Other>(other).plate_mass;
             object_masses = std::forward<Other>(other).object_masses;
             body_masses = std::forward<Other>(other).body_masses;
@@ -663,7 +709,7 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
         static bool contains_reserved_tags(const std::string& gcode, unsigned int max_count, std::vector<std::string>& found_tag, bool is_bbl_printer);
 
         static int get_gcode_last_filament(const std::string &gcode_str);
-        static bool get_last_z_from_gcode(const std::string& gcode_str, double& z);
+        static bool get_last_z_from_gcode(const std::string& gcode_str, double& z, double initial_z = 0.);
         static bool get_last_position_from_gcode(const std::string &gcode_str, Vec3f &pos);
 
         static const float Wipe_Width;
@@ -734,6 +780,8 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
                 bool recalculate{ false };
                 bool nominal_length{ false };
                 bool prepare_stage{ false };
+                bool nonplanar{ false };
+                bool arc_continuation{ false };
             };
 
             EMoveType move_type{ EMoveType::Noop };
@@ -755,6 +803,9 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
             // Peak cruise speed squared in effect when this block was planned. Only set on a block
             // that can accelerate; the delayed blocks after it are seeded from its value.
             float peak_cruise_v2{ 0.0f };
+            float feed_interval{ 0.0f };
+            float smooth_acceleration{ 0.0f };
+            float smooth_cruise{ 0.0f };
             Flags flags;
             FeedrateProfile feedrate_profile;
             Trapezoid trapezoid;
@@ -779,6 +830,7 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
                 float safe_feedrate; // mm/s
                 //BBS: feedrate of X-Y-Z-E axis. But when the move is G2 and G3, X-Y will be
                 //same value which means feedrate in X-Y plane.
+                std::array<float, 2> rotary_feedrate{};
                 AxisCoords axis_feedrate; // mm/s
                 AxisCoords abs_axis_feedrate; // mm/s
 
@@ -870,6 +922,14 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
             using AdditionalBuffer      = std::vector<AdditionalBufferBlock>;
             AdditionalBuffer m_additional_time_buffer;
 
+            struct HostFeed
+            {
+                static constexpr size_t PlannerBlocks = 32;
+                double             last_arrival{ 0. };
+                std::deque<double> starts;
+                float stall(const TimeBlock& block, double now);
+            };
+            HostFeed host_feed;
             void reset();
 
             // Merge adjacent buffer entries that target the same move type.
@@ -1001,7 +1061,7 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
             void build_extruder_free_blocks(const std::vector<ExtruderPreHeating::FilamentUsageBlock>& filament_usage_blocks, const std::vector<ExtruderPreHeating::ExtruderUsageBlcok>& extruder_usage_blocks);
 
             PreCoolingInjector(
-                const std::vector<GCodeProcessorResult::MoveVertex>& moves_,
+                const GCodeProcessorResult::Moves& moves_,
                 const std::vector<std::string>& filament_types_,
                 const MultiNozzleUtils::LayeredNozzleGroupResult& nozzle_group_result_,
                 const std::vector<int>& filament_nozzle_temps_,
@@ -1049,7 +1109,7 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
 
         private:
             std::vector<ExtruderFreeBlock> m_extruder_free_blocks;
-            const std::vector<GCodeProcessorResult::MoveVertex>& moves;
+            const GCodeProcessorResult::Moves& moves;
             const std::vector<std::string>& filament_types;
             const MultiNozzleUtils::LayeredNozzleGroupResult& nozzle_group_result;
             const std::vector<int>& filament_nozzle_temps;
@@ -1126,6 +1186,8 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
 
             // The time pass inserts actual speed moves in front of the moves of its blocks, and the stored
             // vertex has no block of its own, so it shifts with every insertion made before it.
+            std::optional<size_t> move_id() const { return m_move_id; }
+            void remap_move_id(size_t id) { m_move_id = id; }
             void on_moves_inserted(const std::vector<std::pair<unsigned int, unsigned int>>& id_map) {
                 if (!m_move_id.has_value())
                     return;
@@ -1149,7 +1211,12 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
                 move.position = position;
                 move.height = height;
                 m_result.moves.erase(m_result.moves.begin() + erased);
+                if (m_result.has_joints()) {
+m_result.joints.push_back(m_result.joints[erased]);
+m_result.joints.erase(m_result.joints.begin() + erased);
+            }
                 m_result.custom_gcode_per_print_z[*m_custom_gcode_per_print_z_id].print_z = position.z();
+                const size_t removed = *m_move_id;
                 reset();
                 return erased;
             }
@@ -1250,6 +1317,37 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
         std::vector<Vec3f> m_extruder_offsets;
         GCodeFlavor m_flavor;
         std::vector<float> m_nozzle_volume;
+        std::unique_ptr<ToolKinematics> m_tool_kinematics;
+        JointPose                       m_joints;
+        unsigned char                   m_rotary_position_known_axes{ 0 };
+        bool                            m_inverse_time{ false };
+        JointPose                       m_joint_delta;
+        double                          m_joint_feed{ 0. };
+        std::array<float, 2>            m_rotary_acceleration{};
+        std::array<float, 2>            m_rotary_jerk{};
+        unsigned char                   m_nonplanar_patch_shell{ 0xFF };
+        short                           m_nonplanar_patch{ -1 };
+        int                             m_wave_object{ -1 };
+        signed char                     m_nonplanar_band{ -1 };
+        uint32_t                        m_native_road_id{ UINT32_MAX };
+        bool                            m_keep_tips{ false };
+        struct MoveStateHash
+        {
+            size_t operator()(const GCodeProcessorResult::MoveState &state) const
+            {
+                std::array<uint32_t, sizeof(GCodeProcessorResult::MoveState) / 4> words;
+                std::memcpy(words.data(), &state, sizeof(state));
+                size_t h = 0;
+                for (uint32_t w : words)
+                    h = (h ^ w) * 0x100000001b3ull;
+                return h;
+            }
+        };
+        std::unordered_map<GCodeProcessorResult::MoveState, unsigned int, MoveStateHash> m_move_state_ids;
+        std::array<unsigned int, 2> m_recent_move_states{ 0, 0 };
+        float                           m_nonplanar_feed_interval{ 0.f };
+        float                           m_klipper_min_cruise_ratio{ 0.5f };
+        bool                            m_arc_first_block{ false };
         AxisCoords m_start_position; // mm
         AxisCoords m_end_position; // mm
         AxisCoords m_origin; // mm
@@ -1421,6 +1519,7 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
 
         Print* m_print{ nullptr };
 
+        bool   m_marlin_junctions{ false };
         GCodeProcessorResult m_result;
         static unsigned int s_result_id;
 
@@ -1452,7 +1551,8 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
                                               const std::vector<std::set<int>>& unprintable_filament_types );
         void apply_config(const PrintConfig& config);
         void configure_exclusion_volume_path_check(const PrintConfig &config);
-        void set_print(Print* print) { m_print = print; }
+        void set_print(Print* print);
+        void set_keep_raw_positions(bool keep) { m_keep_tips = keep; }
         // Locates extrusions in the objects and bodies it numbers, those objects listed beforehand.
         void set_mass_locator(MassLocator locator, std::vector<GCodeProcessorResult::ObjectMass> objects)
         {
@@ -1529,6 +1629,9 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
         // Move
         void process_G0(const GCodeReader::GCodeLine& line);
         void process_G1(const GCodeReader::GCodeLine& line, const std::optional<unsigned int>& remaining_internal_g1_lines = std::nullopt);
+        void process_rotary_G1(const GCodeReader::GCodeLine& line);
+        void process_G93(const GCodeReader::GCodeLine&) { m_inverse_time = true; }
+        void process_G94(const GCodeReader::GCodeLine&) { m_inverse_time = false; }
         enum class G1DiscretizationOrigin {
             G1,
             G2G3,
@@ -1717,6 +1820,8 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
 
         //BBS: different path_type is only used for arc move
         void store_move_vertex(EMoveType type, EMovePathType path_type = EMovePathType::Noop_move, bool internal_only = false);
+        unsigned int intern_move_state(const GCodeProcessorResult::MoveState &state);
+        bool keep_joints() const { return m_tool_kinematics != nullptr || m_keep_tips; }
         void add_object_mass(int filament_id, float volume);
         void finalize_object_masses();
 
@@ -1745,7 +1850,8 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
         // and is therefore isotropic, unlike per axis jerk. Negative means classic jerk applies instead.
         float calc_vmax_junction_deviation(const TimeBlock& block, const TimeMachine::State& prev,
                                            const TimeMachine::State& curr, bool has_prev_move,
-                                           PrintEstimatedStatistics::ETimeMode mode) const;
+                                           PrintEstimatedStatistics::ETimeMode mode,
+                                           const TimeBlock* prev_block = nullptr) const;
         float get_axis_max_jerk(PrintEstimatedStatistics::ETimeMode mode, Axis axis) const;
         Vec3f get_xyz_max_jerk(PrintEstimatedStatistics::ETimeMode mode) const;
         float get_retract_acceleration(PrintEstimatedStatistics::ETimeMode mode) const;

@@ -9,6 +9,7 @@
 #include "Flow.hpp"
 #include "SurfaceCollection.hpp"
 #include "ExtrusionEntityCollection.hpp"
+#include "Nonplanar/CurvedTopsSurface.hpp"
 #include <vector>
 #include <cstddef>
 #include <algorithm>
@@ -44,6 +45,8 @@ namespace sla {
     class IndexedMesh;
 };
 
+class NonplanarProjectionIndex;
+class PrintRegionConfig;
 class LayerRegion
 {
 public:
@@ -97,6 +100,18 @@ public:
     void    prepare_fill_surfaces();
     //BBS
     void    make_perimeters(const SurfaceCollection &slices, const LayerRegionPtrs &compatible_regions, SurfaceCollection* fill_surfaces, ExPolygons* fill_no_overlap);
+    void    make_perimeters_generator(const SurfaceCollection &slices, const LayerRegionPtrs &compatible_regions, SurfaceCollection* fill_surfaces, ExPolygons* fill_no_overlap,
+                                      const PrintRegionConfig *config_override, bool planar_neighbours);
+
+    const NonplanarSurfaces& nonplanar_surfaces() const { return m_nonplanar_surfaces; }
+    void    append_nonplanar_surface(const NonplanarSurface& surface);
+    void    project_nonplanar_extrusion(ExtrusionEntityCollection* collection, const NonplanarProjectionIndex& index);
+    void    project_nonplanar_surfaces();
+    std::vector<ExtrusionPath> project_nonplanar_path(const ExtrusionPath& path, const NonplanarProjectionIndex& index);
+    void    remove_nonplanar_slices(SurfaceCollection topNonplanar);
+    void    clear_nonplanar_surfaces();
+    void    merge_nonplanar_shell_slices();
+    void    append_top_nonplanar_slices(SurfaceCollection topNonplanar);
     void    process_external_surfaces(const Layer *lower_layer, const Polygons *lower_layer_covered);
     double  infill_area_threshold() const;
     // Trim surfaces by trimming polygons. Used by the elephant foot compensation at the 1st layer.
@@ -132,6 +147,8 @@ protected:
 private:
     Layer             *m_layer;
     const PrintRegion *m_region;
+    NonplanarSurfaces  m_nonplanar_surfaces;
+    bool               m_nonplanar_perimeters_projected { false };
 };
 
 class Layer
@@ -146,6 +163,8 @@ public:
     Layer              *upper_layer;
     Layer              *lower_layer;
     bool                slicing_errors;
+    bool                top_textured = false;
+    ExPolygons          zaa_flat_tops;
     coordf_t            slice_z;       // Z used for slicing in unscaled coordinates
     coordf_t            print_z;       // Z used for printing in unscaled coordinates
     coordf_t            height;        // layer height in unscaled coordinates
@@ -173,11 +192,21 @@ public:
     // Orca: for separated infills / per-model centering / octree infills. Aligned with lslices: for each
     // island, the 3D connected body (across all layers) it belongs to, indexing
     // PrintObject::separated_body_bboxes(). Populated by PrintObject::prepare_infill() only when needed.
+    std::vector<ExPolygons>  region_slices_before_nonplanar;
+    ExPolygons               lslices_before_nonplanar;
     std::vector<size_t>      lslices_separated_component_ids;
 
     // BBS
     ExPolygons              loverhangs;
     BoundingBox             loverhangs_bbox;
+    std::vector<int>        conformal_patches_before;
+    std::vector<int>        conformal_patches_after;
+    bool                    conformal_covered { false };
+    Polygons                wave_overhang_floor_polygons;
+
+    Polygons                wave_overhang_covered_polygons;
+
+    Polygons                wave_overhang_shadow_polygons;
     size_t                  region_count() const { return m_regions.size(); }
     const LayerRegion*      get_region(int idx) const { return m_regions[idx]; }
     LayerRegion*            get_region(int idx) { return m_regions[idx]; }
@@ -228,7 +257,11 @@ public:
     void                    export_region_fill_surfaces_to_svg_debug(const char *name) const;
 
     // Is there any valid extrusion assigned to this LayerRegion?
-    virtual bool            has_extrusions() const { for (auto layerm : m_regions) if (layerm->has_extrusions()) return true; return false; }
+    virtual bool            has_extrusions() const {
+        if (!conformal_patches_before.empty() || !conformal_patches_after.empty()) return true;
+        for (auto layerm : m_regions) if (layerm->has_extrusions()) return true;
+        return false;
+    }
 
     //BBS
     void simplify_wall_extrusion_path() { for (auto layerm : m_regions) layerm->simplify_wall_extrusion_entity();}

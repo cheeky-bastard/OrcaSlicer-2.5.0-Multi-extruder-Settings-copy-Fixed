@@ -32,6 +32,7 @@
 #include <sstream>
 
 #include "PresetBundle.hpp"
+#include "Nonplanar/Enabled.hpp"
 #include "PrinterBedAssets.hpp"
 
 #include "Config.hpp"
@@ -577,10 +578,29 @@ PresetBundle::PresetBundle()
     this->project_config.apply_only(FullPrintConfig::defaults(), s_project_options);
 }
 
+bool PresetBundle::resolve_preset_config(DynamicPrintConfig &config, Preset::Type type, const std::string &source_file,
+                                         ForwardCompatibilitySubstitutionRule compatibility_rule, std::string &error,
+                                         bool allow_source_manifest)
+{
+    return resolve_preset_config(config, type, source_file, compatibility_rule, error, allow_source_manifest, nullptr);
+}
+
+bool PresetBundle::resolve_preset_config_type(DynamicPrintConfig &config, Preset::Type &type, const std::string &source_file,
+                                              ForwardCompatibilitySubstitutionRule compatibility_rule, std::string &error,
+                                              bool allow_source_manifest)
+{
+    return resolve_preset_config_type(config, type, source_file, compatibility_rule, error, allow_source_manifest, nullptr);
+}
+
+bool PresetBundle::resolve_system_preset(DynamicPrintConfig &config, Preset::Type type, const std::string &name,
+                                         ForwardCompatibilitySubstitutionRule compatibility_rule, std::string &error)
+{
+    return resolve_system_preset(config, type, name, compatibility_rule, error, nullptr);
+}
 bool PresetBundle::resolve_preset_config(DynamicPrintConfig &config, Preset::Type type,
                                          const std::string &source_file,
                                          ForwardCompatibilitySubstitutionRule compatibility_rule,
-                                         std::string &error, bool allow_source_manifest)
+                                         std::string &error, bool allow_source_manifest, std::string *filament_id)
 {
     if (compatibility_rule == ForwardCompatibilitySubstitutionRule::EnableSystemSilent)
         compatibility_rule = ForwardCompatibilitySubstitutionRule::EnableSilent;
@@ -625,6 +645,8 @@ bool PresetBundle::resolve_preset_config(DynamicPrintConfig &config, Preset::Typ
 
     if (const Preset *resolved = find_loaded(*this)) {
         config = resolved->config;
+            if (filament_id)
+                *filament_id = resolved->filament_id;
         error.clear();
         return true;
     }
@@ -663,6 +685,8 @@ bool PresetBundle::resolve_preset_config(DynamicPrintConfig &config, Preset::Typ
                 return false;
             }
             config = resolved->config;
+            if (filament_id)
+                *filament_id = resolved->filament_id;
             error.clear();
             return true;
         } catch (const std::exception &ex) {
@@ -715,7 +739,7 @@ const PresetBundle *PresetBundle::load_source_vendor(const boost::filesystem::pa
 bool PresetBundle::resolve_preset_config_type(DynamicPrintConfig &config, Preset::Type &type,
                                               const std::string &source_file,
                                               ForwardCompatibilitySubstitutionRule compatibility_rule,
-                                              std::string &error, bool allow_source_manifest)
+                                              std::string &error, bool allow_source_manifest, std::string *filament_id)
 {
     std::optional<std::pair<Preset::Type, DynamicPrintConfig>> resolved;
     for (Preset::Type candidate_type : types_list(ptFFF)) {
@@ -741,6 +765,8 @@ bool PresetBundle::resolve_preset_config_type(DynamicPrintConfig &config, Preset
         return false;
     }
 
+    if (filament_id && !resolve_preset_config(config, resolved->first, source_file, compatibility_rule, error, allow_source_manifest, filament_id))
+        return false;
     type   = resolved->first;
     config = std::move(resolved->second);
     error.clear();
@@ -748,7 +774,7 @@ bool PresetBundle::resolve_preset_config_type(DynamicPrintConfig &config, Preset
 }
 
 bool PresetBundle::resolve_system_preset(DynamicPrintConfig &config, Preset::Type type, const std::string &name,
-                                         ForwardCompatibilitySubstitutionRule compatibility_rule, std::string &error)
+                                         ForwardCompatibilitySubstitutionRule compatibility_rule, std::string &error, std::string *filament_id)
 {
     const std::string vendor_id = find_preset_vendor(name, type);
     if (vendor_id.empty()) {
@@ -776,6 +802,8 @@ bool PresetBundle::resolve_system_preset(DynamicPrintConfig &config, Preset::Typ
             return false;
         }
         config = preset->config;
+        if (filament_id)
+            *filament_id = preset->filament_id;
     } catch (const std::exception &ex) {
         error = ex.what();
         return false;
@@ -5507,7 +5535,7 @@ std::vector<std::vector<std::vector<float>>> PresetBundle::get_full_flush_matrix
 
     std::vector<std::vector<std::vector<float>>> matrix;
     for (size_t extruder_id = 0; extruder_id < extruder_nums; ++extruder_id) {
-        std::vector<float>              flush_matrix(cast<float>(get_flush_volumes_matrix(flush_volume_value, extruder_id, extruder_nums)));
+        std::vector<float>              flush_matrix(cast<float>(get_flush_volumes_matrix(flush_volume_value, extruder_id, extruder_nums, filament_nums)));
         std::vector<std::vector<float>> wipe_volumes;
         for (unsigned int i = 0; i < filament_nums; ++i)
             wipe_volumes.push_back(std::vector<float>(flush_matrix.begin() + i * filament_nums, flush_matrix.begin() + (i + 1) * filament_nums));
@@ -5556,6 +5584,14 @@ DynamicPrintConfig PresetBundle::full_fff_config(bool apply_extruder, std::optio
     // Add the default filament preset to have the "filament_preset_id" defined.
 	out.apply(this->filaments.default_preset().config);
 	out.apply(this->printers.get_edited_preset().config);
+    const auto &process = this->prints.get_edited_preset().config;
+    for (const std::string &key : process.keys()) {
+        if (!Nonplanar::is_setting(key))
+            continue;
+        if (key == "nonplanar_head" && process.opt_string(key).empty())
+            continue;
+        out.set_key_value(key, process.option(key)->clone());
+    }
     out.apply(this->project_config);
 
     // BBS
@@ -8151,6 +8187,9 @@ size_t PresetBundle::install_vendor(const std::string& path, const std::string& 
         VendorInstall install { path, vendor_name, vendor_profile, base_bundle, flags, presets, is_from_lib, &substitutions };
         install_vendor_entries(install, list, list_parsed);
         count += install.count;
+        if (flags.has(LoadConfigBundleAttribute::KeepBases))
+            for (const auto &[name, config] : install.config_maps)
+                base_configs.emplace(std::make_pair(presets->type(), name), config);
         return install;
     };
     install_collection(entries.process_entries, parsed ? &parsed->process_entries : nullptr, &this->prints, false);
@@ -8207,6 +8246,22 @@ PresetBundle::VendorRead PresetBundle::read_vendor(const std::string& dir, const
                 return read;
             }
         } else if (VendorCacheFile::load(read.cache_path, vendor_name, version, read.data)) {
+            if (!read.data.has_model_bed_defaults && has_profile) {
+                try {
+                    PresetBundle metadata;
+                    metadata.load_vendor_configs_from_json(dir, vendor_name, LoadConfigBundleAttribute::LoadVendorOnly,
+                                                           compatibility_rule, nullptr, false);
+                    const auto& models = metadata.vendors.at(vendor_name).models;
+                    for (auto& model : read.data.vendors.at(vendor_name).models)
+                        for (const auto& source : models)
+                            if (source.id == model.id) {
+                                model.default_bed_type = source.default_bed_type;
+                                break;
+                            }
+                } catch (const std::exception& e) {
+                    BOOST_LOG_TRIVIAL(warning) << "Cannot read model bed defaults for " << vendor_name << ": " << e.what();
+                }
+            }
             read.from_cache = true;
             if (filament_only) {
                 read.data.process_entries.clear();
@@ -8408,6 +8463,9 @@ void PresetBundle::parse_vendor_json(VendorRead& read)
                 }
                 else if (boost::iequals(it.key(), BBL_JSON_KEY_HOTEND_MODEL)) {
                     model.hotend_model = it.value();
+                }
+                else if (boost::iequals(it.key(), "default_bed_type")) {
+                    model.default_bed_type = it.value();
                 }
                 else if (boost::iequals(it.key(), BBL_JSON_KEY_DEFAULT_MATERIALS)) {
                     //get machine list

@@ -39,6 +39,7 @@ enum class PainterGizmoType {
     MM_SEGMENTATION,
     FUZZY_SKIN,
     TEXTURE_DISPLACEMENT,
+    NONPLANAR,
     PAINTED_MODIFIER
 };
 

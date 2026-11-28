@@ -1086,3 +1086,21 @@ TEST_CASE("A cube on the 64th nozzle of a 64-nozzle printer slices, and fails th
     REQUIRE(result.limit_filament_maps.size() == 1);
     CHECK(result.limit_filament_maps[0] == uint64_t(expected) << (nozzles - 1));
 }
+
+TEST_CASE("Custom G-code Z tracking respects relative moves and coordinate resets", "[GCodeProcessor][Regression]")
+{
+    struct Case { const char *gcode; double initial_z, expected_z; bool changed; };
+    const auto entry = GENERATE(values<Case>({
+        { "G91\nG1 Z1.5 F600\nG90\n", 1.9, 3.4, true },
+        { "G90\nG1 Z1.5\n", 1.9, 1.5, true },
+        { "G90\nG0 Z5\nG91\nG1 Z-0.5\nG90\n", 1.9, 4.5, true },
+        { "G92 Z10\nG91\nG1 Z0.2\n", 1.9, 10.2, true },
+        { "G20\nG1 Z0.1\nG21\nG91\nG1 Z0.4\n", 1.9, 2.94, true },
+        { "G91\nG1 Z0.5 ; Z99\nG3 X1 Z-0.25", 1.9, 2.15, true },
+        { "; G1 Z99\nG1 X1 ; Z99\n", 1.9, -123., false },
+    }));
+    CAPTURE(entry.gcode, entry.initial_z);
+    double z = -123.;
+    CHECK(GCodeProcessor::get_last_z_from_gcode(entry.gcode, z, entry.initial_z) == entry.changed);
+    CHECK_THAT(z, Catch::Matchers::WithinAbs(entry.expected_z, 1e-6));
+}

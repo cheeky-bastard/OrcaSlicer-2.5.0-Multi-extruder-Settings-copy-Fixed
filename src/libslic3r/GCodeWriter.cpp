@@ -1,5 +1,6 @@
 #include "GCodeWriter.hpp"
 #include "Config.hpp"
+#include "Exception.hpp"
 #include "Extruder.hpp"
 #include "Geometry.hpp"
 #include "I18N.hpp"
@@ -9,6 +10,7 @@
 #include "IMEXHelpers.hpp"
 #include "ClipperUtils.hpp"
 #include "Geometry/ArcWelder.hpp"
+#include "GCode/ToolKinematics.hpp"
 #include "Line.hpp"
 #include "LocalesUtils.hpp"
 #include "libslic3r.h"
@@ -50,6 +52,14 @@ bool GCodeWriter::full_gcode_comment = true;
 // mapping that must emit every axis. While the position is unknown that X/Y is
 // the uninitialised origin, which maps to a real but wrong machine point, so the
 // lift has to be skipped rather than commanded.
+namespace {
+double capped_xy_travel_speed(double speed, const Vec3d &limits)
+{
+    for (int axis = 0; axis < 2; ++axis)
+        if (limits[axis] > 0.) speed = std::min(speed, limits[axis]);
+    return speed;
+}
+}
 bool GCodeWriter::must_skip_lift_now() const
 {
     return m_kinematics->suppress_lift_at_unknown_position() && ! this->is_current_position_clear();
@@ -176,6 +186,11 @@ void GCodeWriter::apply_print_config(const PrintConfig &print_config)
     m_max_jerk_z = LIMITS(machine_max_jerk_z);
     m_max_jerk_e = LIMITS(machine_max_jerk_e);
     m_resolution = print_config.resolution.value;
+    for (int i = 0; i < 3; ++i) {
+        const std::vector<double> &v = i == 0 ? print_config.machine_max_speed_x.values :
+                                         i == 1 ? print_config.machine_max_speed_y.values : print_config.machine_max_speed_z.values;
+        m_max_joint_speed[i]        = v.empty() ? 0. : v.front();
+    }
 #undef LIMITS
 #undef LIMITS_UINT
     // Orca: capture the printable area(s) so a spiral lift can be skipped when its
@@ -889,6 +904,8 @@ std::string GCodeWriter::travel_to_xy(const Vec2d &point, const std::string &com
     }
     auto speed = this->point_on_first_layer(Vec3d(point_on_plate.x(), point_on_plate.y(), m_pos.z()))
         ? this->config.get_abs_value_at("initial_layer_travel_speed", m_cached_extruder_idx) : this->config.travel_speed.get_at(m_cached_extruder_idx);
+    if (m_z_travel_cap > 0.)
+        speed = capped_xy_travel_speed(speed, m_max_joint_speed);
     w.emit_f(speed * 60.0);
     //BBS
     w.emit_comment(GCodeWriter::full_gcode_comment, comment);
@@ -977,7 +994,7 @@ std::string GCodeWriter::eager_lift(const LiftType type) {
     return lift_move;
 }
 
-std::string GCodeWriter::travel_to_xyz(const Vec3d &point, const std::string &comment, bool force_z)
+std::string GCodeWriter::travel_to_xyz(const Vec3d &point, const std::string &comment, bool force_z, double max_speed_z, double max_speed)
 {
     // FIXME: This function was not being used when travel_speed_z was separated (bd6badf).
     // Calculation of feedrate was not updated accordingly. If you want to use
@@ -989,15 +1006,37 @@ std::string GCodeWriter::travel_to_xyz(const Vec3d &point, const std::string &co
         adjust the nominal Z by reducing the lift amount that will be
         used for unlift. */
         // BBS
+    double event_speed_z = m_limit_next_travel_z ? this->max_speed_z() : 0.;
+    if (m_limit_next_travel_z) {
+        const double configured = this->config.travel_speed_z.get_at(m_cached_extruder_idx);
+        if (configured > 0.)
+            event_speed_z = event_speed_z > 0. ? std::min(event_speed_z, configured) : configured;
+        if (event_speed_z > 0.)
+            max_speed_z = max_speed_z > 0. ? std::min(max_speed_z, event_speed_z) : event_speed_z;
+    }
+    const auto event_travel_speed = [event_speed_z](double speed) {
+        return event_speed_z > 0. ? std::min(speed, event_speed_z) : speed;
+    };
     Vec3d dest_point = point;
     auto travel_speed =
         this->point_on_first_layer(Vec3d(point.x() - m_x_offset, point.y() - m_y_offset, point.z())) ? this->config.get_abs_value_at("initial_layer_travel_speed", m_cached_extruder_idx) : this->config.travel_speed.get_at(m_cached_extruder_idx);
     // See uses_pointwise_travel_speed(): the historical path deliberately emits the
     // raw configured speed in the final branch below, ignoring travel_speed.
-    const double final_travel_speed = this->uses_pointwise_travel_speed()
+    double final_travel_speed = this->uses_pointwise_travel_speed()
         ? travel_speed
         : this->config.travel_speed.get_at(m_cached_extruder_idx);
     //BBS: a z_hop need to be handle when travel
+    if (m_z_travel_cap > 0.) {
+        travel_speed = capped_xy_travel_speed(travel_speed, m_max_joint_speed);
+        final_travel_speed = capped_xy_travel_speed(final_travel_speed, m_max_joint_speed);
+    }
+    if (const Vec3d delta = point - m_pos; max_speed_z > 0. && std::abs(delta.z()) > EPSILON)
+        final_travel_speed = std::min(final_travel_speed, max_speed_z * delta.norm() / std::abs(delta.z()));
+    if (max_speed > 0.)
+        final_travel_speed = std::min(final_travel_speed, max_speed);
+    if (const Vec3d delta = point - m_pos; m_z_travel_cap > 0. && std::abs(delta.z()) > EPSILON)
+        final_travel_speed = std::min(final_travel_speed, m_z_travel_cap * delta.norm() / std::abs(delta.z()));
+    final_travel_speed = event_travel_speed(final_travel_speed);
     if (std::abs(m_to_lift) > EPSILON) {
         assert(std::abs(m_lifted) < EPSILON);
         //BBS: don't need to do real lift if the current position is absolutely same with target.
@@ -1049,7 +1088,7 @@ std::string GCodeWriter::travel_to_xyz(const Vec3d &point, const std::string &co
                 // endpoint is exact. Route the destination through apply_axis_remap()
                 // when a remap is active (no-op at identity).
                 w0.emit_xyz(has_axis_remap() ? apply_axis_remap(slope_top_point) : slope_top_point);
-                w0.emit_f(travel_speed * 60.0);
+                w0.emit_f(event_travel_speed(travel_speed) * 60.0);
                 //BBS
                 w0.emit_comment(GCodeWriter::full_gcode_comment, comment);
                 slop_move = w0.string();
@@ -1072,13 +1111,13 @@ std::string GCodeWriter::travel_to_xyz(const Vec3d &point, const std::string &co
             if (has_axis_remap()) {
                 // Remap may couple XY with Z; emit full XYZ in machine coordinates.
                 w0.emit_xyz(apply_axis_remap(target));
-                w0.emit_f(travel_speed * 60.0);
+                w0.emit_f(event_travel_speed(travel_speed) * 60.0);
                 w0.emit_comment(GCodeWriter::full_gcode_comment, comment);
                 xy_z_move = w0.string();
             }
             else if (this->is_current_position_clear()) {
                 w0.emit_xyz(target);
-                w0.emit_f(travel_speed * 60.0);
+                w0.emit_f(event_travel_speed(travel_speed) * 60.0);
                 w0.emit_comment(GCodeWriter::full_gcode_comment, comment);
                 xy_z_move = w0.string();
             }
@@ -1160,7 +1199,7 @@ std::pair<double, double> GCodeWriter::planned_travel_z(const Vec3d &point, cons
     return { m_pos.z(), destination_z };
 }
 
-std::string GCodeWriter::travel_to_z(double z, const std::string &comment, bool force)
+std::string GCodeWriter::travel_to_z(double z, const std::string &comment, bool force, double max_speed)
 {
     /*  If target Z is lower than current Z but higher than nominal Z
         we don't perform the move but we only adjust the nominal Z by
@@ -1176,10 +1215,10 @@ std::string GCodeWriter::travel_to_z(double z, const std::string &comment, bool 
     /*  In all the other cases, we perform an actual Z move and cancel
         the lift. */
     m_lifted = 0;
-    return this->_travel_to_z(z, comment);
+    return this->_travel_to_z(z, comment, max_speed);
 }
 
-std::string GCodeWriter::_travel_to_z(double z, const std::string &comment)
+std::string GCodeWriter::_travel_to_z(double z, const std::string &comment, double max_speed)
 {
     m_pos(2) = z;
 
@@ -1190,6 +1229,14 @@ std::string GCodeWriter::_travel_to_z(double z, const std::string &comment)
                     : this->config.travel_speed.get_at(m_cached_extruder_idx);
     }
 
+    if (max_speed > 0.)
+        speed = std::min(speed, max_speed);
+    if (m_z_travel_cap > 0.)
+        speed = std::min(speed, m_z_travel_cap);
+    if (m_limit_next_travel_z && this->max_speed_z() > 0.)
+        speed = std::min(speed, this->max_speed_z());
+    if (this->tool_kinematics().rotary_count() > 0 && m_max_joint_speed[2] > 0.)
+        speed = std::min(speed, m_max_joint_speed[2]);
     GCodeG1Formatter w(config.high_precision_gcode.value);
     if (has_axis_remap()) {
         // Remap may couple Z with other axes; emit full XYZ.
@@ -1222,6 +1269,8 @@ std::string GCodeWriter::_spiral_travel_to_z(double z, const Vec2d &ij_offset, c
                                  : this->config.travel_speed.get_at(m_cached_extruder_idx);
     }
 
+    if (m_limit_next_travel_z && this->max_speed_z() > 0.)
+        speed = std::min(speed, this->max_speed_z());
     if (this->config.enable_arc_fitting.value == ArcFittingMode::Disabled) { // Orca: if arc fitting is disabled, approximate the arc with small linear segments
         const double z_start = m_pos(2); // starting Z height
 
@@ -1418,14 +1467,15 @@ void GCodeWriter::extrude_arc_to_xy(std::string &out, const Vec2d& point, const 
     w.append_to(out);
 }
 
-std::string GCodeWriter::extrude_to_xyz(const Vec3d &point, double dE, const std::string &comment, bool force_no_extrusion)
+std::string GCodeWriter::extrude_to_xyz(const Vec3d &point, double dE, const std::string &comment, bool force_no_extrusion, bool keep_tiny_e)
 {
     std::string gcode;
-    this->extrude_to_xyz(gcode, point, dE, comment, force_no_extrusion);
+    this->extrude_to_xyz(gcode, point, dE, comment, force_no_extrusion, keep_tiny_e);
     return gcode;
 }
 
-void GCodeWriter::extrude_to_xyz(std::string &out, const Vec3d &point, double dE, const std::string &comment, bool force_no_extrusion)
+void GCodeWriter::extrude_to_xyz(std::string &out, const Vec3d &point, double dE, const std::string &comment, bool force_no_extrusion,
+                                 bool keep_tiny_e)
 {
     // Check if Z actually changes (at export precision) before emitting it.
     // ZAA sloped extrusions call this for every segment, but many consecutive
@@ -1454,11 +1504,261 @@ void GCodeWriter::extrude_to_xyz(std::string &out, const Vec3d &point, double dE
     } else {
         w.emit_xy(Vec2d(point_on_plate.x(), point_on_plate.y()));
     }
-    if (!force_no_extrusion)
-        w.emit_e(filament()->E_to_emit(high_precision));
+    if (!force_no_extrusion) {
+const double e = filament()->E_to_emit(high_precision);
+if (keep_tiny_e && !high_precision && dE > 0. && e > 0. && GCodeFormatter::quantize_e(e) == 0.)
+            w.emit_axis('E', e, 7);
+        else
+            w.emit_e(e);
+    }
+    w.emit_comment(GCodeWriter::full_gcode_comment, comment);
+    w.append_to(out);
+    }
+void GCodeWriter::extrude_helix_to_xyz(std::string &out, const Vec3d &point, const Vec2d &center, double dE, bool is_ccw,
+                                       const std::string &comment)
+{
+    assert(m_kinematics->supports_arc_moves() && ! has_axis_remap());
+    const auto  printed = [](const Vec2d &p) { return Vec2d(GCodeFormatter::quantize_xyzf(p.x()), GCodeFormatter::quantize_xyzf(p.y())); };
+    const Vec2d offset(m_x_offset, m_y_offset);
+    const Vec2d a = printed(m_pos.head<2>() - offset), b = printed(point.head<2>() - offset);
+    const Vec2d mid = 0.5 * (a + b), normal = Vec2d(a.y() - b.y(), b.x() - a.x()).normalized();
+    const Vec2d c   = mid + normal * normal.dot(center - offset - mid);
+    const bool  z_changed = GCodeFormatter::quantize_xyzf(point.z()) != GCodeFormatter::quantize_xyzf(m_pos.z());
+    m_pos    = point;
+    m_lifted = 0;
+    GCodeG2G3Formatter w(is_ccw);
+    w.emit_xy(b);
+    if (z_changed)
+        w.emit_z(point.z());
+    w.emit_ij(c - a);
+    if (dE != 0.) {
+        filament()->extrude(dE);
+        w.emit_e(filament()->E());
+}
+    w.emit_comment(GCodeWriter::full_gcode_comment, comment);
+    w.append_to(out);
+    }
+const ToolKinematics &GCodeWriter::tool_kinematics() const
+{
+    static const ThreeAxisKinematics planar;
+    if (m_tool_kinematics)
+        return *m_tool_kinematics;
+    return planar;
+}
+void GCodeWriter::set_tool_kinematics(std::unique_ptr<ToolKinematics> kinematics)
+{
+    assert(kinematics);
+    m_tool_kinematics = std::move(kinematics);
+    m_joints_valid    = false;
+    m_rotary_written  = false;
+}
+JointPose GCodeWriter::get_joints() const
+{
+    const ToolPose pose { m_pos - Vec3d(m_x_offset, m_y_offset, 0.), m_tool_axis };
+    if (m_joints_valid && (this->tool_kinematics().forward(m_joints).tip - pose.tip).norm() < EPSILON)
+        return m_joints;
+    if (m_joints_valid && this->tool_kinematics().rotary_count() > 0) {
+        JointPose joints = m_joints;
+        joints.xyz       = this->apply_axis_remap(pose.tip);
+    return joints;
+    }
+    JointPose joints;
+    if (! this->tool_kinematics().inverse(pose, m_joints_valid ? &m_joints : nullptr, joints))
+        this->tool_kinematics().inverse({ pose.tip, Vec3d::UnitZ() }, nullptr, joints);
+    return joints;
+    }
+void GCodeWriter::set_joint_position(const JointPose &joints)
+{
+    const ToolPose pose = this->tool_kinematics().forward(joints);
+    m_joints = joints;
+    m_joints_valid = true;
+    m_rotary_written = false;
+    m_pos = pose.tip + Vec3d(m_x_offset, m_y_offset, 0.);
+    m_tool_axis = pose.axis;
+    m_lifted = m_to_lift = 0.;
+    this->set_current_position_clear(true);
+}
+std::string GCodeWriter::end_inverse_time()
+{
+    std::string out;
+    if (m_inverse_time) {
+        m_inverse_time = false;
+        out += "G94\n";
+}
+    if (m_joint_feed_written) {
+        m_joint_feed_written = false;
+            GCodeG1Formatter w;
+        w.emit_f(m_current_speed);
+            w.append_to(out);
+}
+    return out;
+        }
+void GCodeWriter::extrude_to_pose(std::string &out, const ToolPose &pose, double dE, const std::string &comment)
+{
+    this->pose_move(out, pose, dE, comment, false);
+        }
+std::string GCodeWriter::travel_to_pose(const ToolPose &pose, const std::string &comment, double speed)
+{
+    std::string out;
+    this->pose_move(out, pose, 0., comment, true, speed);
+    return out;
+        }
+void GCodeWriter::pose_move(std::string &out, const ToolPose &pose, double dE, const std::string &comment, bool travel, double speed)
+{
+    const ToolKinematics &kin = this->tool_kinematics();
+    if (kin.rotary_count() == 0) {
+        assert(pose.axis.z() > 1. - 1e-6);
+        double feed = travel ? (speed > 0. ? speed : this->config.travel_speed.get_at(m_cached_extruder_idx)) : m_current_speed / 60.;
+        if (travel || dE == 0.) {
+            if (m_is_bbl_printers)
+                for (int i = 0; i < 2; ++i)
+                    if (m_max_joint_speed[i] > 0.)
+                        feed = std::min(feed, m_max_joint_speed[i]);
+            Vec3d delta;
+            for (int i = 0; i < 3; ++i)
+                delta[i] = GCodeG1Formatter::quantize_xyzf(pose.tip[i]) - GCodeG1Formatter::quantize_xyzf(m_pos[i]);
+            const double length = delta.norm();
+            for (int i = 0; i < 3; ++i)
+                if (m_max_joint_speed[i] > 0. && std::abs(delta[i]) > EPSILON)
+                    feed = std::min(feed, m_max_joint_speed[i] * length / std::abs(delta[i]));
+    }
+        if (travel) {
+            GCodeG1Formatter w;
+            w.emit_xyz(apply_axis_remap(Vec3d(pose.tip.x() - m_x_offset, pose.tip.y() - m_y_offset, pose.tip.z())));
+            w.emit_f(feed * 60.);
     //BBS
     w.emit_comment(GCodeWriter::full_gcode_comment, comment);
     w.append_to(out);
+            m_pos    = pose.tip;
+            m_lifted = 0.;
+            this->set_current_position_clear(true);
+        } else {
+            if (dE == 0. && feed * 60. < m_current_speed)
+                this->set_speed(out, feed * 60.);
+            this->extrude_to_xyz(out, pose.tip, dE, comment, false, true);
+        }
+        return;
+    }
+
+    const Vec3d    offset(m_x_offset, m_y_offset, 0.);
+    m_joints       = this->get_joints();
+    m_joints_valid = true;
+    ToolPose       from { m_pos - offset, m_tool_axis };
+    if (const ToolPose held = kin.forward(m_joints); (held.tip - from.tip).norm() >= EPSILON)
+        from = held;
+    const ToolPose to { pose.tip - offset, pose.axis.normalized() };
+    std::vector<JointPose> joints;
+    kin.linearize(m_joints, from, to, max_tip_deviation, joints);
+
+    const double tip_speed = travel ? (speed > 0. ? speed : this->config.travel_speed.get_at(m_cached_extruder_idx)) : m_current_speed / 60.;
+    const double total     = (to.tip - from.tip).norm();
+    Vec3d        prev_tip  = from.tip;
+    for (const JointPose &j : joints) {
+        const Vec3d  tip = &j == &joints.back() ? to.tip : kin.forward(j).tip;
+        const double len = (tip - prev_tip).norm();
+        const double part = total > 0. ? dE * len / total : dE / double(joints.size());
+        this->write_joint_move(out, j, len, tip_speed, travel ? 0. : part, comment);
+        prev_tip = tip;
+    }
+    m_pos       = pose.tip;
+    m_tool_axis = to.axis;
+    m_lifted    = 0.;
+    this->set_current_position_clear(true);
+}
+
+void GCodeWriter::move_to_joints(std::string &out, const JointPose &joints, const std::string &comment)
+{
+    const ToolKinematics &kin = this->tool_kinematics();
+    assert(kin.rotary_count() > 0);
+    m_joints       = this->get_joints();
+    m_joints_valid = true;
+    const ToolPose from = kin.forward(m_joints);
+    const ToolPose to   = kin.forward(joints);
+    this->write_joint_move(out, joints, (to.tip - from.tip).norm(), this->config.travel_speed.get_at(m_cached_extruder_idx), 0., comment);
+    m_pos       = to.tip + Vec3d(m_x_offset, m_y_offset, 0.);
+    m_tool_axis = to.axis;
+    m_lifted    = 0.;
+    this->set_current_position_clear(true);
+}
+
+std::vector<std::array<double, 7>> *GCodeWriter::planned_moves = nullptr;
+
+void GCodeWriter::write_joint_move(std::string &out, const JointPose &joints, double tip_length, double tip_speed,
+                                   double dE, const std::string &comment)
+{
+    const ToolKinematics            &kin  = this->tool_kinematics();
+    const std::array<RotaryAxis, 2> &axes = kin.rotary_axes();
+    JointPose printed_from = m_joints, printed_to = joints;
+    for (int axis = 0; axis < 3; ++axis) {
+        printed_from.xyz[axis] = GCodeG1Formatter::quantize_xyzf(m_joints.xyz[axis]);
+        printed_to.xyz[axis] = GCodeG1Formatter::quantize_xyzf(joints.xyz[axis]);
+    }
+    for (int axis = 0; axis < 2; ++axis) {
+        printed_from.rot[axis] = GCodeFormatter::quantize(m_joints.rot[axis], 4);
+        printed_to.rot[axis] = GCodeFormatter::quantize(joints.rot[axis], 4);
+    }
+    if (tip_length > EPSILON) {
+        tip_length = 0.;
+        Vec3d previous = kin.forward(printed_from).tip;
+        for (int sample = 1; sample <= 16; ++sample) {
+            const Vec3d tip = kin.forward(lerp(printed_from, printed_to, sample / 16.)).tip;
+            tip_length += (tip - previous).norm();
+            previous = tip;
+        }
+    }
+    double       t      = tip_speed > 0. ? tip_length / tip_speed : 0.;
+    const Vec3d  dq     = printed_to.xyz - printed_from.xyz;
+    for (int i = 0; i < 3; ++i)
+        if (m_max_joint_speed[i] > 0.)
+            t = std::max(t, std::abs(dq[i]) / m_max_joint_speed[i]);
+    double rotary_travel = 0.;
+    for (int i = 0; i < 2; ++i) {
+        const double d = std::abs(printed_to.rot[i] - printed_from.rot[i]);
+        rotary_travel += d * d;
+        if (axes[i].max_speed_deg_s > 0.)
+            t = std::max(t, d / axes[i].max_speed_deg_s);
+    }
+    if (t <= 0. && dE != 0. && m_current_speed > 0.)
+        t = std::abs(dE) / (m_current_speed / 60.);
+    if (t > 0.)
+        t = std::max(t, m_min_joint_move_time);
+    if (t <= 0.) {
+        if (rotary_travel > 0.)
+            throw RuntimeError("Non-planar: an angular-only move needs a positive rotary axis speed limit.");
+        m_joints = joints;
+        return;
+    }
+    if (kin.inverse_time_feed() && ! m_inverse_time) {
+        out += "G93\n";
+        m_inverse_time = true;
+    }
+
+    GCodeG1Formatter w;
+    w.emit_xyz(joints.xyz);
+    static constexpr int ROTARY_DIGITS = 4;
+    for (int i = 0; i < 2; ++i)
+        if (! m_rotary_written || GCodeFormatter::quantize(joints.rot[i], ROTARY_DIGITS) != GCodeFormatter::quantize(m_joints.rot[i], ROTARY_DIGITS))
+            w.emit_axis(axes[i].letter, joints.rot[i], ROTARY_DIGITS);
+    m_rotary_written = true;
+    if (dE != 0.) {
+        this->filament()->extrude(dE);
+        w.emit_e(this->filament()->E());
+    }
+    double F;
+    if (kin.inverse_time_feed())
+        F = 60. / std::max(t, 1e-4);
+    else if (kin.firmware_rtcp() && tip_length > EPSILON)
+        F = 60. * tip_length / t;
+    else
+        F = 60. * (dq.norm() > EPSILON ? dq.norm() : std::sqrt(rotary_travel)) / t;
+    w.emit_f(F);
+    w.emit_comment(GCodeWriter::full_gcode_comment, comment);
+    w.append_to(out);
+    if (planned_moves != nullptr)
+        planned_moves->push_back({ printed_to.xyz.x(), printed_to.xyz.y(), printed_to.xyz.z(), printed_to.rot[0], printed_to.rot[1],
+                                   dE != 0. ? tip_speed : 0., t });
+    m_joints             = joints;
+    m_joint_feed_written = true;
 }
 
 std::string GCodeWriter::retract(bool before_wipe, double retract_length)
@@ -1491,10 +1791,11 @@ std::string GCodeWriter::_retract(double length, double restart_extra, const std
     if (this->config.use_firmware_retraction)
         length = 1;
 
-    std::string gcode;
+    std::string gcode = (m_inverse_time_retractions || this->tool_kinematics().rotary_count() > 0) ?
+                            this->end_inverse_time() : std::string();
     if (double dE = filament()->retract(length, restart_extra);  !is_zero(dE)) {
         if (this->config.use_firmware_retraction) {
-            gcode = FLAVOR_IS(gcfMachinekit) ? "G22 ; retract\n" : "G10 ; retract\n";
+            gcode += FLAVOR_IS(gcfMachinekit) ? "G22 ; retract\n" : "G10 ; retract\n";
         }
         else {
             // BBS
@@ -1504,7 +1805,7 @@ std::string GCodeWriter::_retract(double length, double restart_extra, const std
             w.emit_f(filament()->retract_speed() * 60.);
             // BBS
             w.emit_comment(GCodeWriter::full_gcode_comment, comment);
-            gcode = w.string();
+            gcode += w.string();
         }
     }
 
@@ -1516,10 +1817,11 @@ std::string GCodeWriter::_retract(double length, double restart_extra, const std
 
 std::string GCodeWriter::unretract(float extra_retract)
 {
-    std::string gcode;
+    std::string gcode = (m_inverse_time_retractions || this->tool_kinematics().rotary_count() > 0) ?
+                            this->end_inverse_time() : std::string();
 
     if (FLAVOR_IS(gcfMakerWare))
-        gcode = "M101 ; extruder on\n";
+        gcode += "M101 ; extruder on\n";
 
     if (double dE = filament()->unretract(); !is_zero(dE)) {
         if (this->config.use_firmware_retraction) {

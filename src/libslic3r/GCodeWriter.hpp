@@ -18,6 +18,7 @@
 #include "PrintConfig.hpp"
 #include "Config.hpp"
 #include "GCode/MachineKinematics.hpp"
+#include "GCode/ToolKinematics.hpp"
 #include <memory>
 
 namespace Slic3r {
@@ -50,6 +51,7 @@ public:
 
     void                 apply_print_config(const PrintConfig &print_config);
     // Extruders are expected to be sorted in an increasing order.
+    void                 set_inverse_time_retractions(bool enabled) { m_inverse_time_retractions = enabled; }
     void                 set_extruders(std::vector<unsigned int> extruder_ids);
     const std::vector<Extruder>& extruders() const { return m_filament_extruders; }
     std::vector<unsigned int> extruder_ids() const {
@@ -96,11 +98,15 @@ public:
     // SoftFever NOTE: the returned speed is mm/minute
     double      get_current_speed() const { return m_current_speed;}
     std::string travel_to_xy(const Vec2d &point, const std::string &comment = std::string());
-    std::string travel_to_xyz(const Vec3d &point, const std::string &comment = std::string(), bool force_z = false);
+    std::string travel_to_xyz(const Vec3d &point, const std::string &comment = std::string(), bool force_z = false, double max_speed_z = 0.,
+                              double max_speed = 0.);
+    std::string travel_to_z(double z, const std::string &comment = std::string(), bool force = false, double max_speed = 0.);
+    double      max_speed_z() const { return m_max_joint_speed.z(); }
+    void        set_z_travel_cap(double speed) { m_z_travel_cap = speed; }
+    void        limit_next_travel_z() { m_limit_next_travel_z = true; }
     // Physical Z range which travel_to_xyz() will emit without mutating writer state.
     // This includes an existing lift or a pending lazy lift.
     std::pair<double, double> planned_travel_z(const Vec3d &point, bool force_z = false) const;
-    std::string travel_to_z(double z, const std::string &comment = std::string(), bool force = false);
     bool        will_move_z(double z) const;
     std::string extrude_to_xy(const Vec2d &point, double dE, const std::string &comment = std::string(), bool force_no_extrusion = false);
     //BBS: generate G2 or G3 extrude which moves by arc
@@ -109,12 +115,16 @@ public:
     // express a G2/G3. Must be called before m_pos is updated: center_offset is
     // relative to the current position.
     void        extrude_arc_as_polyline(std::string &out, const Vec2d &point, const Vec2d &center_offset, double dE, const bool is_ccw, const std::string &comment = std::string(), bool force_no_extrusion = false);
-    std::string extrude_to_xyz(const Vec3d &point, double dE, const std::string &comment = std::string(), bool force_no_extrusion = false);
+    std::string extrude_to_xyz(const Vec3d &point, double dE, const std::string &comment = std::string(), bool force_no_extrusion = false,
+                               bool keep_tiny_e = false);
     // Each appends its line to `out`.
     void        set_speed(std::string &out, double F, const std::string &comment = std::string(), const std::string &cooling_marker = std::string());
     void        extrude_to_xy(std::string &out, const Vec2d &point, double dE, const std::string &comment = std::string(), bool force_no_extrusion = false);
     void        extrude_arc_to_xy(std::string &out, const Vec2d &point, const Vec2d &center_offset, double dE, const bool is_ccw, const std::string &comment = std::string(), bool force_no_extrusion = false);
-    void        extrude_to_xyz(std::string &out, const Vec3d &point, double dE, const std::string &comment = std::string(), bool force_no_extrusion = false);
+    void        extrude_to_xyz(std::string &out, const Vec3d &point, double dE, const std::string &comment = std::string(), bool force_no_extrusion = false,
+                               bool keep_tiny_e = false);
+    void        extrude_helix_to_xyz(std::string &out, const Vec3d &point, const Vec2d &center, double dE, bool is_ccw,
+                                     const std::string &comment = std::string());
     std::string retract(bool before_wipe = false, double retract_length = 0);
     std::string retract_for_toolchange(bool before_wipe = false, double retract_length = 0);
     // extra_retract adds a small over-extrusion to the deretract move (PETG pre-extrusion).
@@ -124,10 +134,12 @@ public:
     std::string eager_lift(const LiftType type);
     // record a lift request, do realy lift in next travel
     std::string lazy_lift(LiftType lift_type = LiftType::NormalLift, bool spiral_vase = false);
+    void        cancel_lazy_lift() { m_to_lift = 0.; m_lifted = 0.; }
     std::string unlift();
     const Vec3d& get_position() const { return m_pos; }
     Vec3d&       get_position() { return m_pos; }
     void        set_position(const Vec3d& in) { m_pos = in; }
+    void        set_position(const Vec3d& in, double z_hop) { m_pos = in; m_lifted = z_hop; m_to_lift = 0.; }
     double      get_zhop() const { return m_lifted; }
 
     //BBS: set offset for gcode writer
@@ -153,7 +165,11 @@ public:
     void add_object_change_labels(std::string& gcode);
 
     //BBS:
-    void set_current_position_clear(bool clear) { m_is_current_pos_clear = clear; };
+    void set_current_position_clear(bool clear) {
+        m_is_current_pos_clear = clear;
+        if (clear)
+            m_limit_next_travel_z = false;
+    };
     bool is_current_position_clear() const { return m_is_current_pos_clear; };
     //BBS:
     static bool full_gcode_comment;
@@ -198,6 +214,19 @@ public:
 
     // Returns whether this flavor supports separate print and travel acceleration.
     static bool supports_separate_travel_acceleration(GCodeFlavor flavor);
+    void                  set_tool_kinematics(std::unique_ptr<ToolKinematics> kinematics);
+    void                  set_min_joint_move_time(double seconds) { m_min_joint_move_time = seconds; }
+    const ToolKinematics &tool_kinematics() const;
+    void        extrude_to_pose(std::string &out, const ToolPose &pose, double dE, const std::string &comment = {});
+    std::string travel_to_pose(const ToolPose &pose, const std::string &comment = {}, double speed = 0.);
+    void        move_to_joints(std::string &out, const JointPose &joints, const std::string &comment = {});
+    void        set_pose_speed(double F) { m_current_speed = F; }
+    std::string end_inverse_time();
+    const Vec3d     &get_tool_axis() const { return m_tool_axis; }
+    JointPose        get_joints() const;
+    void             set_joint_position(const JointPose &joints);
+    static constexpr double max_tip_deviation = 0.02;
+    static std::vector<std::array<double, 7>> *planned_moves;
 protected:
     // Position/lift/offset state.
     Vec3d           m_pos = Vec3d::Zero();
@@ -210,7 +239,7 @@ protected:
     bool            m_is_current_pos_clear = false;
     double          m_current_speed;
 
-    std::string _travel_to_z(double z, const std::string &comment);
+    std::string _travel_to_z(double z, const std::string &comment, double max_speed = 0.);
 
     // Whether a destination gets first-layer treatment.  With a point test
     // installed it decides; otherwise the layer-coarse m_is_first_layer flag does.
@@ -241,6 +270,21 @@ protected:
 
     // Last configured remap / build volume, replayed onto a newly installed
     // kinematics so set_kinematics() and the setters are order-independent.
+    std::unique_ptr<ToolKinematics> m_tool_kinematics;
+    Vec3d                           m_tool_axis { Vec3d::UnitZ() };
+    JointPose                       m_joints;
+    bool                            m_joints_valid = false;
+    bool                            m_inverse_time = false;
+    bool                            m_inverse_time_retractions = false;
+    bool                            m_joint_feed_written = false;
+    bool                            m_rotary_written = false;
+    Vec3d                           m_max_joint_speed { Vec3d::Zero() };
+    double                          m_z_travel_cap { 0. };
+    bool                            m_limit_next_travel_z { false };
+    double                          m_min_joint_move_time = 0.;
+    void        write_joint_move(std::string &out, const JointPose &joints, double tip_length, double tip_speed,
+                                 double dE, const std::string &comment);
+    void        pose_move(std::string &out, const ToolPose &pose, double dE, const std::string &comment, bool travel, double speed = 0.);
     int             m_remap_x = 0;  // RemapAxis: 0=+X, 1=+Y, 2=+Z, 3=-X, etc.
     int             m_remap_y = 1;
     int             m_remap_z = 2;
@@ -317,7 +361,7 @@ private:
 
 class GCodeFormatter {
 public:
-    explicit GCodeFormatter(bool high_precision) : m_high_precision(high_precision) {
+    explicit GCodeFormatter(bool high_precision = false) : m_high_precision(high_precision) {
         this->buf_end = buf + buflen;
         this->ptr_err.ptr = this->buf;
     }
@@ -339,8 +383,10 @@ public:
 
     // Quantize doubles to a resolution of the G-code.
     static double quantize(double v, size_t ndigits) { return std::round(v * pow_10[ndigits]) * pow_10_inv[ndigits]; }
-    static double quantize_xyz(double v, bool high_precision) { return quantize(v, xyz_digits(high_precision)); }
-    static double quantize_e(double v, bool high_precision) { return quantize(v, e_digits(high_precision)); }
+    static double quantize_xyz(double v, bool high_precision = false) { return quantize(v, xyz_digits(high_precision)); }
+    static double quantize_e(double v, bool high_precision = false) { return quantize(v, e_digits(high_precision)); }
+
+    static float quantize_xyzf(double v) { return static_cast<float>(quantize_xyz(v, false)); }
 
     void emit_axis(const char axis, const double v, size_t digits);
 
@@ -405,7 +451,7 @@ protected:
 
 class GCodeG1Formatter : public GCodeFormatter {
 public:
-    explicit GCodeG1Formatter(bool high_precision) : GCodeFormatter(high_precision) {
+    explicit GCodeG1Formatter(bool high_precision = false) : GCodeFormatter(high_precision) {
         this->buf[0] = 'G';
         this->buf[1] = '1';
         this->buf_end = buf + buflen;
@@ -418,7 +464,7 @@ public:
 
 class GCodeG2G3Formatter : public GCodeFormatter {
 public:
-    GCodeG2G3Formatter(bool is_ccw, bool high_precision) : GCodeFormatter(high_precision) {
+    GCodeG2G3Formatter(bool is_ccw, bool high_precision = false) : GCodeFormatter(high_precision) {
         this->buf[0] = 'G';
         this->buf[1] = is_ccw ? '3' : '2';
         this->buf_end = buf + buflen;

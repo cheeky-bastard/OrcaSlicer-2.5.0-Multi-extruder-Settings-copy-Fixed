@@ -958,6 +958,7 @@ public:
     // not ModelVolume's -- so an array of FacetsAnnotation ends up with its default/copy
     // constructors implicitly deleted regardless of the friend declaration. Use
     // texture_displacement_facet(slot) below for array-like indexed access.
+    FacetsAnnotation    nonplanar_facets{-1};
     FacetsAnnotation texture_displacement_facets_0;
     FacetsAnnotation texture_displacement_facets_1;
     FacetsAnnotation texture_displacement_facets_2;
@@ -1198,9 +1199,10 @@ public:
     // Whether multi-material painting covers every facet.
     bool is_mm_painted_everywhere() const;
     bool is_fuzzy_skin_painted() const { return !this->fuzzy_skin_facets.empty(); }
+    bool is_nonplanar_painted() const { return !this->nonplanar_facets.empty(); }
     bool is_texture_displacement_painted() const { return !this->texture_displacement_facets_all_empty(); }
     bool is_any_painted() const {
-        return is_fdm_support_painted() || is_seam_painted() || is_mm_painted() || is_fuzzy_skin_painted() || is_texture_displacement_painted() ||
+        return is_fdm_support_painted() || is_seam_painted() || is_mm_painted() || is_fuzzy_skin_painted() || is_nonplanar_painted() || is_texture_displacement_painted() ||
                !this->painted_modifier_facets.empty();
     }
     
@@ -1301,7 +1303,7 @@ private:
         name(other.name), import_display_order(other.import_display_order), source(other.source), m_mesh(other.m_mesh), m_convex_hull(other.m_convex_hull),
         config(other.config), m_type(other.m_type), object(object), m_transformation(other.m_transformation),
         supported_facets(other.supported_facets), seam_facets(other.seam_facets), mmu_segmentation_facets(other.mmu_segmentation_facets),
-        fuzzy_skin_facets(other.fuzzy_skin_facets),
+        fuzzy_skin_facets(other.fuzzy_skin_facets), nonplanar_facets(other.nonplanar_facets),
         painted_modifier_facets(other.painted_modifier_facets), painted_modifier_depth(other.painted_modifier_depth), painted_modifier_host(other.painted_modifier_host),
         texture_displacement_facets_0(other.texture_displacement_facets_0), texture_displacement_facets_1(other.texture_displacement_facets_1),
         texture_displacement_facets_2(other.texture_displacement_facets_2), texture_displacement_facets_3(other.texture_displacement_facets_3),
@@ -1373,7 +1375,7 @@ private:
 	friend class cereal::access;
 	friend class UndoRedo::StackImpl;
 	// Used for deserialization, therefore no IDs are allocated.
-	ModelVolume() : ObjectBase(-1), config(-1), supported_facets(-1), seam_facets(-1), mmu_segmentation_facets(-1), fuzzy_skin_facets(-1), painted_modifier_facets(-1),
+	ModelVolume() : ObjectBase(-1), config(-1), supported_facets(-1), seam_facets(-1), mmu_segmentation_facets(-1), fuzzy_skin_facets(-1), nonplanar_facets(-1), painted_modifier_facets(-1),
 		texture_displacement_facets_0(-1), texture_displacement_facets_1(-1), texture_displacement_facets_2(-1), texture_displacement_facets_3(-1),
 		texture_displacement_facets_4(-1), texture_displacement_facets_5(-1), texture_displacement_facets_6(-1), texture_displacement_facets_7(-1),
 		object(nullptr) {
@@ -1401,8 +1403,12 @@ private:
         t = mmu_segmentation_facets.timestamp();
         cereal::load_by_value(ar, mmu_segmentation_facets);
         mesh_changed |= t != mmu_segmentation_facets.timestamp();
+        t = fuzzy_skin_facets.timestamp();
         cereal::load_by_value(ar, fuzzy_skin_facets);
         mesh_changed |= t != fuzzy_skin_facets.timestamp();
+        t = nonplanar_facets.timestamp();
+        ar(nonplanar_facets);
+        mesh_changed |= t != nonplanar_facets.timestamp();
         t = painted_modifier_facets.timestamp();
         cereal::load_by_value(ar, painted_modifier_facets);
         mesh_changed |= t != painted_modifier_facets.timestamp();
@@ -1435,6 +1441,7 @@ private:
         cereal::save_by_value(ar, seam_facets);
         cereal::save_by_value(ar, mmu_segmentation_facets);
         cereal::save_by_value(ar, fuzzy_skin_facets);
+        ar(nonplanar_facets);
         cereal::save_by_value(ar, painted_modifier_facets);
         ar(painted_modifier_depth, painted_modifier_host);
         for (int i = 0; i < int(TEXTURE_DISPLACEMENT_MAX_LAYERS); ++i)
@@ -1846,6 +1853,7 @@ public:
     static Polygon getBedPolygon() { return Model::printSpeedMap.bed_poly; }
     //BBS static functions that update extruder params and speed table
     static void setPrintSpeedTable(const DynamicPrintConfig& config, const PrintConfig& print_config);
+    static void setBedPolygon(const DynamicPrintConfig& config, const PrintConfig& print_config);
     static void setExtruderParams(const DynamicPrintConfig& config, int extruders_count);
 
     // BBS: backup
@@ -2005,6 +2013,7 @@ extern bool model_mmu_segmentation_data_changed(const ModelObject& mo, const Mod
 
 // Test whether the now ModelObject has newer fuzzy skin data than the old one.
 // The function assumes that volumes list is synchronized.
+extern bool model_nonplanar_data_changed(const ModelObject &model_object1, const ModelObject &model_object2);
 extern bool model_fuzzy_skin_data_changed(const ModelObject &mo, const ModelObject &mo_new);
 // Test whether the paint or the depth of painted modifiers differ.
 extern bool model_painted_modifier_data_changed(const ModelObject &mo, const ModelObject &mo_new);

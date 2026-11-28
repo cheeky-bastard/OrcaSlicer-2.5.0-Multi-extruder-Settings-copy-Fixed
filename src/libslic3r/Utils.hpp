@@ -26,7 +26,6 @@
 #include <boost/filesystem/directory.hpp>
 #include <boost/filesystem/path.hpp>
 
-#include <openssl/md5.h>
 #include <vector>
 
 #include "libslic3r.h"
@@ -110,6 +109,7 @@ extern void disable_multi_threading();
 extern size_t total_physical_memory();
 
 // Set a path with GUI resource files.
+extern double process_cpu_seconds();
 void set_var_dir(const std::string &path);
 // Return a full path to the GUI resource files.
 const std::string& var_dir();

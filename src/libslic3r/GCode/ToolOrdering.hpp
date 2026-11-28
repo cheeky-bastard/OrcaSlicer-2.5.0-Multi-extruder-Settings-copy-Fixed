@@ -290,6 +290,7 @@ public:
     void sort_and_build_data(const PrintObject &object, unsigned int first_extruder, bool prime_multi_material = false);
     void sort_and_build_data(const Print& print, unsigned int first_extruder, bool prime_multi_material = false);
 
+    void build_sequential_wipe_tower(const Print &print, bool prime_multi_material);
     void    clear() {
         m_layer_tools.clear();
         m_stats_by_single_extruder.clear();
@@ -391,6 +392,7 @@ private:
     void                enforce_mixed_component_order();
 
     // BBS
+    void                enforce_conformal_support_order();
     std::vector<unsigned int> generate_first_layer_tool_order(const Print& print);
     std::vector<unsigned int> generate_first_layer_tool_order(const PrintObject& object);
 

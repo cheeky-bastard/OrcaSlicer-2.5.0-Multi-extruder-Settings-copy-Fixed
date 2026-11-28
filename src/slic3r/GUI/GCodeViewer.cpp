@@ -3,6 +3,9 @@
 
 #include "libslic3r/BuildVolume.hpp"
 #include "libslic3r/Print.hpp"
+#include "libslic3r/PrintConfig.hpp"
+#include "libslic3r/Nonplanar/HeadEnvelope.hpp"
+#include "libslic3r/Nonplanar/HeadPreview.hpp"
 #include "libslic3r/calib.hpp"
 #include "libslic3r/Geometry.hpp"
 #include "libslic3r/TriangleMesh.hpp"
@@ -1801,6 +1804,11 @@ void GCodeViewer::load_as_gcode(const GCodeProcessorResult& gcode_result, const 
     m_last_result_id = gcode_result.id;
     m_last_belt_show_designed = m_belt_show_designed;
     m_gcode_result = &gcode_result;
+    if (!only_gcode && print.config().nonplanar_enabled.value &&
+        print.config().nonplanar_kinematics.value == RotaryLayout::None) {
+        m_nonplanar_sliced_head_key = print.config().nonplanar_head.value + '\n' + print.config().nonplanar_head_snapshot.value;
+        update_nonplanar_head();
+    }
     m_move_type_counts.fill(0);
     for (auto& move_type_times : m_move_type_times)
         move_type_times.fill(0.0f);
@@ -2028,6 +2036,10 @@ void GCodeViewer::reset_shell()
 
 void GCodeViewer::reset()
 {
+    m_nonplanar_head_model.reset();
+    m_nonplanar_head_name.clear();
+    m_nonplanar_head_key.clear();
+    m_nonplanar_sliced_head_key.clear();
     //BBS: should also reset the result id
     BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(": current result id %1% ")%m_last_result_id;
     m_last_result_id = -1;
@@ -2299,6 +2311,7 @@ void GCodeViewer::render_scene(int canvas_width, int canvas_height)
 
 void GCodeViewer::render_markers(int canvas_width, int canvas_height)
 {
+    update_nonplanar_head();
     auto current = m_viewer.get_view_visible_range();
     auto endpoints = m_viewer.get_view_full_range();
     m_sequential_view.m_show_marker = m_sequential_view.m_show_marker || (current.back() != endpoints.back() && !m_no_render_path);
@@ -2476,6 +2489,8 @@ void GCodeViewer::render_markers(int canvas_width, int canvas_height)
     }
     m_sequential_view.render_marker(!m_no_render_path, canvas_width, sequential_view_height(canvas_height), m_viewer.get_view_type());
 
+    render_nonplanar_head();
+
     // IDEX/IQEX: render toolhead footprint boxes for each active carriage.
     // Each box is imex_nozzle_clearance_x × imex_nozzle_clearance_y, sitting above the nozzle tip.
     // Hidden when the user toggles off "Show IDEX/IQEX Toolhead Boxes" in the View menu — gives
@@ -2525,6 +2540,71 @@ void GCodeViewer::render_markers(int canvas_width, int canvas_height)
             glsafe(::glDisable(GL_BLEND));
         }
     }
+}
+
+void GCodeViewer::update_nonplanar_head()
+{
+    if (m_nonplanar_sliced_head_key.empty() || !wxGetApp().preset_bundle)
+        return;
+    const auto &bundle = *wxGetApp().preset_bundle;
+    const auto &process = bundle.prints.get_edited_preset().config;
+    const auto *head_option = process.option<ConfigOptionString>("nonplanar_head");
+    const auto *snapshot_option = process.option<ConfigOptionString>("nonplanar_head_snapshot");
+    const std::string reference = head_option ? head_option->value : std::string{};
+    const std::string snapshot = snapshot_option ? snapshot_option->value : std::string{};
+    const std::string key = reference + '\n' + snapshot;
+    if (m_nonplanar_head_key == key)
+        return;
+    m_nonplanar_head_key = key;
+    m_nonplanar_head_model.reset();
+    m_nonplanar_head_name.clear();
+    PrintConfig config;
+    config.apply(bundle.printers.get_edited_preset().config, true);
+    config.apply(process, true);
+    const auto head = Nonplanar::resolve_full_head_envelope(config);
+    const auto outline = Nonplanar::head_preview_outline(head);
+    GLModel::Geometry geometry;
+    geometry.format = {GLModel::Geometry::EPrimitiveType::Lines, GLModel::Geometry::EVertexLayout::P3};
+    geometry.reserve_vertices(outline.size());
+    geometry.reserve_indices(outline.size());
+    for (const Vec3f &point : outline)
+        geometry.add_vertex(point);
+    for (size_t i = 0; i + 1 < outline.size(); i += 2)
+        geometry.add_line(unsigned(i), unsigned(i + 1));
+    if (!geometry.is_empty()) {
+        m_nonplanar_head_model.init_from(std::move(geometry));
+        m_nonplanar_head_model.set_color(ColorRGBA(0.40f, 0.85f, 1.0f, 0.85f));
+        m_nonplanar_head_name = head.name;
+    }
+}
+
+void GCodeViewer::render_nonplanar_head()
+{
+    if (m_no_render_path || !m_nonplanar_head_model.is_initialized() ||
+        wxGetApp().app_config->get("show_nonplanar_print_head") != "1")
+        return;
+    const Vec3d position = libvgcode::convert(m_viewer.get_current_vertex().position).cast<double>() + Vec3d(0., 0., m_z_offset);
+    if (!position.allFinite())
+        return;
+    GLShaderProgram *shader = wxGetApp().get_shader("flat");
+    if (!shader)
+        return;
+    const Camera &camera = wxGetApp().plater()->get_camera();
+    const Transform3d model = Geometry::translation_transform(position);
+    GLboolean depth_write;
+    glsafe(::glGetBooleanv(GL_DEPTH_WRITEMASK, &depth_write));
+    const bool blend = ::glIsEnabled(GL_BLEND) == GL_TRUE;
+    glsafe(::glEnable(GL_BLEND));
+    glsafe(::glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA));
+    glsafe(::glDepthMask(GL_FALSE));
+    shader->start_using();
+    shader->set_uniform("projection_matrix", camera.get_projection_matrix());
+    shader->set_uniform("view_model_matrix", camera.get_view_matrix() * model);
+    m_nonplanar_head_model.render();
+    shader->stop_using();
+    glsafe(::glDepthMask(depth_write));
+    if (!blend)
+        glsafe(::glDisable(GL_BLEND));
 }
 
 size_t GCodeViewer::shadow_casters_signature() const
@@ -6234,6 +6314,30 @@ void GCodeViewer::render_legend(float &legend_height, int canvas_width, int canv
     if (m_nozzle_nums > 1 && (m_viewer.get_view_type() == libvgcode::EViewType::Summary || m_viewer.get_view_type() == libvgcode::EViewType::ColorPrint)) // ORCA show only on summary and filament tab
         render_legend_color_arr_recommen(window_padding);
 
+
+    update_nonplanar_head();
+    if (m_nonplanar_head_model.is_initialized()) {
+        ImGui::Separator();
+        ImGui::Indent(window_padding);
+        bool show_head = wxGetApp().app_config->get("show_nonplanar_print_head") == "1";
+        if (imgui.checkbox(_u8L("Show non-planar print head"), show_head)) {
+            wxGetApp().app_config->set("show_nonplanar_print_head", show_head ? "1" : "0");
+            wxGetApp().plater()->get_current_canvas3D()->set_as_dirty();
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::BeginTooltip();
+            ImGui::TextUnformatted(m_nonplanar_head_name.c_str());
+            ImGui::TextUnformatted(_u8L("Show the selected print-head clearance outline. Move the bottom preview slider to position it.").c_str());
+            ImGui::EndTooltip();
+        }
+        ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + 300.0f * m_scale);
+        ImGui::TextUnformatted((format(_u8L("Head: %1%"), m_nonplanar_head_name)).c_str());
+        if (m_nonplanar_head_key != m_nonplanar_sliced_head_key)
+            ImGui::TextUnformatted(_u8L("Head changed; reslice to update clearance checks.").c_str());
+        ImGui::PopTextWrapPos();
+        ImGui::Unindent(window_padding);
+        ImGui::Spacing();
+    }
 
     legend_height = ImGui::GetCurrentWindow()->Size.y;
     imgui.end();

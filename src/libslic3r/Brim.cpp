@@ -5,6 +5,7 @@
 #include "ExclusionVolumeGeometry.hpp"
 #include "ExPolygon.hpp"
 #include "Flow.hpp"
+#include "I18N.hpp"
 #include "Geometry.hpp"
 #include "ExtrusionEntity.hpp"
 #include "Layer.hpp"
@@ -607,7 +608,7 @@ static ExPolygons make_brim_ears(const PrintObject* object)
 }
 
 //BBS: create all brims
-static ExPolygons outer_inner_brim_area(const Print& print,
+static ExPolygons outer_inner_brim_area(Print& print,
     const float no_brim_offset, std::map<ObjectInstanceID, ExPolygons>& brimAreaMap,
     std::vector<std::pair<ObjectID, unsigned int>>& objPrintVec,
     std::vector<unsigned int>& printExtruders)
@@ -1078,7 +1079,7 @@ ExtrusionEntityCollection makeBrimInfillFromPlateCoordinates(const ExPolygons& s
 }
 
 //BBS: an overload of the orignal brim generator that generates the brim by obj and by extruders
-void make_brim(const Print& print, PrintTryCancel try_cancel, Polygons& islands_area,
+void make_brim(Print& print, PrintTryCancel try_cancel, Polygons& islands_area,
     std::map<ObjectID, ExtrusionEntityCollection>& brimMap,
     std::map<ObjectInstanceID, ExtrusionEntityCollection>& brimMapByInstance,
     std::vector<std::pair<ObjectID, unsigned int>> &objPrintVec,

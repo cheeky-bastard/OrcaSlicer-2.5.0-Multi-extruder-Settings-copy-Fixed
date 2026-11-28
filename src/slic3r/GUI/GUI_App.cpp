@@ -438,6 +438,8 @@ std::string VersionInfo::convert_short_version(std::string full_version)
 #ifdef _WIN32
 bool is_associate_files(std::wstring extend)
 {
+    if (std::string(SLIC3R_APP_KEY) == "OrcaSlicerNonplanar")
+        return false;
     wchar_t app_path[MAX_PATH];
     ::GetModuleFileNameW(nullptr, app_path, sizeof(app_path));
 
@@ -8775,7 +8777,7 @@ bool GUI_App::load_language(wxString language, bool initial)
                     // There seems to be a support for that on Windows and OSX, while on Linuxes the code just returns wxLocale::GetSystemLanguage().
                     // The last parameter gets added to the list of detected dictionaries. This is a workaround
                     // for not having the English dictionary. Let's hope wxWidgets of various versions process this call the same way.
-                    wxString best_language = wxTranslations::Get()->GetBestTranslation(SLIC3R_APP_KEY, wxLANGUAGE_ENGLISH);
+                    wxString best_language = wxTranslations::Get()->GetBestTranslation("OrcaSlicer", wxLANGUAGE_ENGLISH);
                     if (!best_language.IsEmpty()) {
                         m_language_info_best = wxLocale::FindLanguageInfo(best_language);
                         BOOST_LOG_TRIVIAL(info) << boost::format("Best translation language detected (may be different from user locales): %1%") %
@@ -8958,7 +8960,8 @@ bool GUI_App::load_language(wxString language, bool initial)
     // to load possibly different dictionary, for example, load Czech dictionary for Slovak language.
     wxTranslations::Get()->SetLanguage(language_dict);
     wxTranslations::Get()->AddStdCatalog();
-    m_wxLocale->AddCatalog(SLIC3R_APP_KEY);
+    // The isolated app identity shares the standard Orca translation catalogs.
+    m_wxLocale->AddCatalog("OrcaSlicer");
     m_active_language_code = requested_language_code;
     m_imgui->set_language(into_u8(requested_language_code));
 
@@ -10495,6 +10498,9 @@ static bool del_win_registry(HKEY hkeyHive, const wchar_t *pszVar, const wchar_t
 
 void GUI_App::associate_files(std::wstring extend)
 {
+    // Keep the local fork from changing the installed Orca shell handlers.
+    if (std::string(SLIC3R_APP_KEY) == "OrcaSlicerNonplanar")
+        return;
 #ifdef WIN32
     // MSIX: shell integration is declared in the package manifest; registry
     // writes from a packaged process are virtualized and invisible to the shell.
@@ -10524,6 +10530,9 @@ void GUI_App::associate_files(std::wstring extend)
 
 void GUI_App::disassociate_files(std::wstring extend)
 {
+    // Keep the local fork from changing the installed Orca shell handlers.
+    if (std::string(SLIC3R_APP_KEY) == "OrcaSlicerNonplanar")
+        return;
 #ifdef WIN32
     if (is_running_in_msix())
         return;
@@ -10577,6 +10586,9 @@ bool GUI_App::check_url_association(std::wstring url_prefix, std::wstring& reg_b
 
 void GUI_App::associate_url(std::wstring url_prefix)
 {
+    // Keep the local fork from changing the installed Orca shell handlers.
+    if (std::string(SLIC3R_APP_KEY) == "OrcaSlicerNonplanar")
+        return;
 #ifdef WIN32
     if (is_running_in_msix())
         return;
@@ -10604,6 +10616,9 @@ void GUI_App::associate_url(std::wstring url_prefix)
 
 void GUI_App::disassociate_url(std::wstring url_prefix)
 {
+    // Keep the local fork from changing the installed Orca shell handlers.
+    if (std::string(SLIC3R_APP_KEY) == "OrcaSlicerNonplanar")
+        return;
 #ifdef WIN32
     if (is_running_in_msix())
         return;

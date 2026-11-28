@@ -90,6 +90,7 @@ public:
     const SurfaceCollection     *upper_slices_same_region;
     const ExPolygons            *lower_slices;
     double                       layer_height;
+    double                       top_width_scale = 1.;
     int                          layer_id;
     coordf_t                     slice_z;
     Flow                         perimeter_flow;
@@ -119,6 +120,10 @@ public:
     // Area resting on the layer below, where fuzzy skin is allowed. Unset means no restriction.
     std::optional<ExPolygons>                       fuzzy_supported_area;
     
+    Polygons                                        out_wave_overhang_floor_polygons;
+    bool                                            wave_overhangs { false };
+
+    Polygons                                        out_wave_overhang_covered_polygons;
     PerimeterGenerator(
         // Input:
         const SurfaceCollection*    slices,
@@ -170,7 +175,7 @@ public:
 private:
     std::vector<Polygons>     generate_lower_polygons_series(float width);
     void split_top_surfaces(const ExPolygons &orig_polygons, ExPolygons &top_fills, ExPolygons &non_top_polygons, ExPolygons &fill_clip) const;
-    void apply_extra_perimeters(ExPolygons& infill_area);
+    void apply_extra_perimeters(ExPolygons& infill_area, const ExPolygon& island_region);
     void process_no_bridge(Surfaces& all_surfaces, coord_t perimeter_spacing, coord_t ext_perimeter_width);
 
 private:
@@ -183,6 +188,7 @@ private:
     //BBS
     double      m_ext_mm3_per_mm_smaller_width;
     Polygons    m_lower_slices_polygons;
+    size_t      m_island_loops_begin = 0;
 };
 
 // ORCA: a brim against the outer walls makes the first layer print them first, whatever the wall sequence, so the

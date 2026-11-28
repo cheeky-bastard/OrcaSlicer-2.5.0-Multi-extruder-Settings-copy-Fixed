@@ -55,5 +55,26 @@ __pycache__/
 /.test/
 docs/superpowers/
 ctest_results.xml
+
+# Fork publication boundary
+/runtime-data/
+/publish/
+/upstream/
+/work/
+/source/
+/Test 3mf/
+/.codex/
+/.aws/
+/.ssh/
+/.env
+/.env.*
+/dist/
+/mac-bundles/
+/mac-bundle-*.tar.gz
+/release-assets/
+/project.json
+/VALIDATION.txt
+*.pfx
+*.p12
 .superpowers/
 docs/sf-plan/

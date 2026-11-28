@@ -1,3 +1,4 @@
+#include "libslic3r/Nonplanar/FeatureTools.hpp"
 #include "libslic3r/Exception.hpp"
 #include "libslic3r/CustomGCode.hpp"
 #include "libslic3r/Config.hpp"
@@ -5,7 +6,10 @@
 #include "libslic3r/ObjectID.hpp"
 #include "libslic3r/FilamentGroup.hpp"
 #include "Print.hpp"
+#include "libslic3r/GCode.hpp"
 #include "ToolOrdering.hpp"
+#include "libslic3r/Nonplanar/ConformalBottom.hpp"
+#include "libslic3r/Nonplanar/ConformalShells.hpp"
 #include "Layer.hpp"
 #include "ClipperUtils.hpp"
 #include "ParameterUtils.hpp"
@@ -21,6 +25,7 @@
 #include "../BeltBrim.hpp"
 
 #include <boost/log/trivial.hpp>
+#include <initializer_list>
 #include <vector>
 #include <string>
 #include <utility>
@@ -45,6 +50,7 @@
 #include <cassert>
 #include <cstdio>
 #include <limits>
+#include <iterator>
 #include <algorithm>
 #include <map>
 #include <numeric>
@@ -458,6 +464,7 @@ void ToolOrdering::sort_and_build_data(const Print& print, unsigned int first_ex
     this->resolve_mixed_filaments(print.config());
     reorder_extruders_for_minimum_flush_volume(reorder_first_layer);
     this->enforce_mixed_component_order();
+    this->enforce_conformal_support_order();
     m_sorted = true;
 
     double max_layer_height = 0.;
@@ -480,6 +487,7 @@ void ToolOrdering::sort_and_build_data(const Print& print, unsigned int first_ex
         // Orca reorders a second time here (BBS has no such path); re-enforce so the
         // mixed sub-layer component order survives the extra pass.
         this->enforce_mixed_component_order();
+    this->enforce_conformal_support_order();
         this->fill_wipe_tower_partitions(print.config(), object_bottom_z, max_layer_height);
     }
 
@@ -494,6 +502,7 @@ void ToolOrdering::sort_and_build_data(const PrintObject& object , unsigned int 
     this->resolve_mixed_filaments(object.print()->config());
     reorder_extruders_for_minimum_flush_volume(reorder_first_layer);
     this->enforce_mixed_component_order();
+        this->enforce_conformal_support_order();
     m_sorted = true;
 
     double max_layer_height = calc_max_layer_height(object.print()->config(), object.config().layer_height);
@@ -504,6 +513,7 @@ void ToolOrdering::sort_and_build_data(const PrintObject& object , unsigned int 
         // Orca reorders a second time here (BBS has no such path); re-enforce so the
         // mixed sub-layer component order survives the extra pass.
         this->enforce_mixed_component_order();
+        this->enforce_conformal_support_order();
         this->fill_wipe_tower_partitions(object.print()->config(), object.layers().front()->print_z - object.layers().front()->height, max_layer_height);
     }
 
@@ -564,6 +574,73 @@ ToolOrdering::ToolOrdering(const PrintObject &object, unsigned int first_extrude
 
 // For the use case when all objects are printed at once.
 // (print->config().print_sequence == PrintSequence::ByObject is false).
+void ToolOrdering::build_sequential_wipe_tower(const Print &print, bool prime_multi_material)
+{
+    std::vector<LayerTools> layers;
+    std::vector<std::vector<int>> nozzle_maps;
+    std::vector<std::vector<unsigned int>> sequences;
+    std::map<int, MultiNozzleUtils::NozzleInfo> nozzles;
+    double offset = 0., previous_z = 0.;
+    unsigned int previous_filament = (unsigned int)-1;
+    for (const PrintInstance *instance : sort_object_instances_by_model_order(print)) {
+        PrintObject &object = *const_cast<PrintObject *>(instance->print_object);
+        ToolOrdering phase(object, previous_filament);
+        phase.sort_and_build_data(object, previous_filament);
+        if (phase.empty())
+            continue;
+        for (const auto &nozzle : phase.m_nozzle_group_result.get_used_nozzles_in_extruder())
+            nozzles.emplace(nozzle.group_id, nozzle);
+        for (size_t i = 0; i < phase.m_layer_tools.size(); ++i) {
+            LayerTools &layer = phase.m_layer_tools[i];
+            if (!layer.has_object && !layer.has_support) {
+                auto &support = object.support_layers();
+                auto at = std::lower_bound(support.begin(), support.end(), layer.print_z,
+                    [](const SupportLayer *l, double z) { return l->print_z < z - EPSILON; });
+                if (at == support.end() || std::abs((*at)->print_z - layer.print_z) > EPSILON) {
+                    const double height = layer.print_z - (i == 0 ? 0. : previous_z - offset);
+                    object.insert_support_layer(at, -1, 0, height, layer.print_z, layer.print_z - 0.5 * height);
+                }
+                layer.has_support = true;
+            }
+            nozzle_maps.push_back(phase.m_nozzle_group_result.get_nozzle_map(int(i)));
+            sequences.push_back(layer.extruders);
+            layer.print_z += offset;
+            layer.wipe_tower_layer_height = layer.print_z - previous_z;
+            layer.has_wipe_tower = true;
+            layer.wipe_tower_partitions = std::max(size_t(1), layer.wipe_tower_partitions);
+            previous_z = layer.print_z;
+            layers.emplace_back(std::move(layer));
+        }
+        previous_filament = phase.last_extruder();
+        offset = previous_z;
+    }
+    unsigned int current = (unsigned int)-1;
+    for (LayerTools &layer : layers) {
+        layer.wipe_tower_partitions = layer.extruders.size();
+        if (!layer.extruders.empty()) {
+            if (current == (unsigned int)-1 || current == layer.extruders.front())
+                --layer.wipe_tower_partitions;
+            current = layer.extruders.back();
+        }
+        layer.wipe_tower_partitions = std::max(size_t(1), layer.wipe_tower_partitions);
+    }
+    for (size_t i = layers.size(); i > 1; --i)
+        layers[i - 2].wipe_tower_partitions = std::max(layers[i - 2].wipe_tower_partitions, layers[i - 1].wipe_tower_partitions);
+    m_layer_tools = std::move(layers);
+    this->collect_extruder_statistics(prime_multi_material);
+    if (m_all_printing_extruders.size() < 2 && print.config().timelapse_type != TimelapseType::tlSmooth &&
+        !print.config().enable_wrapping_detection)
+        for (LayerTools &layer : m_layer_tools) {
+            layer.has_wipe_tower = false;
+            layer.wipe_tower_partitions = 0;
+        }
+    std::vector<MultiNozzleUtils::NozzleInfo> nozzle_list;
+    for (const auto &entry : nozzles)
+        nozzle_list.push_back(entry.second);
+    if (auto groups = MultiNozzleUtils::LayeredNozzleGroupResult::create(nozzle_maps, nozzle_list, m_all_printing_extruders, sequences))
+        m_nozzle_group_result = std::move(*groups);
+    m_sorted = true;
+}
 ToolOrdering::ToolOrdering(const Print &print, unsigned int first_extruder, bool prime_multi_material)
 {
     m_print_full_config = &print.full_print_config();
@@ -907,6 +984,14 @@ void ToolOrdering::collect_extruders(const PrintObject &object, const std::vecto
         // Record mixed slot usage for this object at this layer.
         // All mixed slots are tracked (not just gradient) so that calc_slot_lh
         // can compute accurate layer heights even when a slot skips layers.
+        for (const std::vector<int> *patch_ids : { &layer->conformal_patches_before, &layer->conformal_patches_after })
+            for (int patch_id : *patch_ids) {
+                const Nonplanar::ConformalPatch &patch = object.conformal().patches[size_t(patch_id)];
+                if (!Nonplanar::patch_has_extrusions(patch))
+                    continue;
+                layer_tools.extruders.emplace_back(Nonplanar::patch_filament_id(object, patch));
+                layer_tools.has_object = true;
+            }
         if (!mixed_slots_1based.empty()) {
             size_t layer_idx = static_cast<size_t>(&layer_tools - m_layer_tools.data());
             std::set<unsigned int> seen;
@@ -983,7 +1068,7 @@ void ToolOrdering::collect_extruders(const PrintObject &object, const std::vecto
                 auto all_extruders     = object.print()->extruders();
                 auto get_next_extruder = [&](int current_extruder, const std::vector<unsigned int> &extruders) {
                     std::vector<float> flush_matrix(
-                        cast<float>(get_flush_volumes_matrix(object.print()->config().flush_volumes_matrix.values, 0, object.print()->config().nozzle_diameter.values.size())));
+                        cast<float>(get_flush_volumes_matrix(object.print()->config().flush_volumes_matrix.values, 0, object.print()->config().nozzle_diameter.values.size(), object.print()->config().filament_colour.values.size())));
                     const unsigned int number_of_extruders = (unsigned int) (sqrt(flush_matrix.size()) + EPSILON);
                     // Extract purging volumes for each extruder pair:
                     std::vector<std::vector<float>> wipe_volumes;
@@ -1530,7 +1615,7 @@ static std::vector<FlushMatrix> prepare_flush_matrices(const PrintConfig& print_
     size_t filament_nums = print_config.filament_colour.values.size();
     std::vector<FlushMatrix> nozzle_flush_mtx;
     for (size_t nozzle_id = 0; nozzle_id < extruder_nums; ++nozzle_id) {
-        std::vector<float> flush_matrix(cast<float>(get_flush_volumes_matrix(print_config.flush_volumes_matrix.values, nozzle_id, extruder_nums)));
+        std::vector<float> flush_matrix(cast<float>(get_flush_volumes_matrix(print_config.flush_volumes_matrix.values, nozzle_id, extruder_nums, filament_nums)));
         std::vector<std::vector<float>> wipe_volumes;
         for (unsigned int i = 0; i < filament_nums; ++i)
             wipe_volumes.push_back(std::vector<float>(flush_matrix.begin() + i * filament_nums, flush_matrix.begin() + (i + 1) * filament_nums));
@@ -2797,6 +2882,80 @@ void ToolOrdering::resolve_mixed_filaments(const PrintConfig &config)
     }
 }
 
+// Curved paths can lie below their logical layer's flat paths. Finish the
+// lower feature first, including when it uses a different physical head.
+static void enforce_curved_feature_order(ToolOrdering &ordering, const PrintObject &object)
+{
+    if (!Nonplanar::feature_tools_requested(object))
+        return;
+    for (const Layer *layer : object.layers()) {
+        std::map<unsigned int, double> lowest;
+        for (const LayerRegion *region : layer->regions()) {
+            const auto &cfg = region->region().config();
+            std::function<void(const ExtrusionEntity &)> visit = [&](const ExtrusionEntity &entity) {
+                if (const auto *collection = dynamic_cast<const ExtrusionEntityCollection *>(&entity)) {
+                    for (const auto *child : collection->entities) visit(*child);
+                } else if (const auto *loop = dynamic_cast<const ExtrusionLoop *>(&entity)) {
+                    for (const auto &path : loop->paths) visit(path);
+                } else if (const auto *multi = dynamic_cast<const ExtrusionMultiPath *>(&entity)) {
+                    for (const auto &path : multi->paths) visit(path);
+                } else if (const auto *path = dynamic_cast<const ExtrusionPath *>(&entity);
+                           path && (path->nonplanar_source || path->z_contoured)) {
+                    int filament = cfg.internal_solid_filament_id.value;
+                    switch (path->role()) {
+                    case erExternalPerimeter: filament = cfg.outer_wall_filament_id.value; break;
+                    case erPerimeter: filament = cfg.inner_wall_filament_id.value; break;
+                    case erOverhangPerimeter:
+                        filament = is_inner_wall(*path) ? cfg.inner_wall_filament_id.value : cfg.outer_wall_filament_id.value; break;
+                    case erInternalInfill: filament = cfg.sparse_infill_filament_id.value; break;
+                    case erTopSolidInfill: case erIroning: filament = cfg.top_surface_filament_id.value; break;
+                    case erBottomSurface: filament = cfg.bottom_surface_filament_id.value; break;
+                    default: break;
+                    }
+                    if (filament <= 0) return;
+                    double z = layer->print_z;
+                    for (const auto &p : path->polyline.points)
+                        z = std::min(z, layer->print_z + unscale<double>(p.z()));
+                    auto [it, inserted] = lowest.emplace(unsigned(filament - 1), z);
+                    if (!inserted) it->second = std::min(it->second, z);
+                }
+            };
+            visit(region->perimeters);
+            visit(region->fills);
+        }
+        if (lowest.empty()) continue;
+        auto &tools = ordering.tools_for_layer(layer->print_z).extruders;
+        const auto z = [&](unsigned int tool) {
+            const auto it = lowest.find(tool);
+            return it == lowest.end() ? layer->print_z : it->second;
+        };
+        std::stable_sort(tools.begin(), tools.end(), [&](unsigned int a, unsigned int b) { return z(a) < z(b); });
+    }
+}
+
+void ToolOrdering::enforce_conformal_support_order()
+{
+    if (m_print != nullptr)
+        for (const PrintObject *object : m_print->objects())
+            enforce_curved_feature_order(*this, *object);
+    if (m_print == nullptr)
+        return;
+    for (const PrintObject *object : m_print->objects()) {
+        if (!object->has_conformal_support())
+            continue;
+        for (const Layer *layer : object->layers())
+            for (int patch_id : layer->conformal_patches_before) {
+                const Nonplanar::ConformalPatch &patch = object->conformal().patches[size_t(patch_id)];
+                if (patch.kind != Nonplanar::PatchKind::SupportInterface)
+                    continue;
+                std::vector<unsigned int> &extruders = this->tools_for_layer(layer->print_z).extruders;
+                const auto it = std::find(extruders.begin(), extruders.end(), unsigned(Nonplanar::patch_filament_id(*object, patch) - 1));
+                if (it != extruders.end())
+                    std::rotate(extruders.begin(), it, it + 1);
+                break;
+            }
+    }
+}
 void ToolOrdering::enforce_mixed_component_order()
 {
     for (LayerTools &lt : m_layer_tools) {
@@ -2923,7 +3082,7 @@ void ToolOrdering::reorder_extruders_for_minimum_flush_volume(bool reorder_first
 
     std::vector<FlushMatrix> nozzle_flush_mtx;
     for (size_t nozzle_id = 0; nozzle_id < nozzle_nums; ++nozzle_id) {
-        std::vector<float> flush_matrix(cast<float>(get_flush_volumes_matrix(print_config->flush_volumes_matrix.values, nozzle_id, nozzle_nums)));
+        std::vector<float> flush_matrix(cast<float>(get_flush_volumes_matrix(print_config->flush_volumes_matrix.values, nozzle_id, nozzle_nums, number_of_extruders)));
         std::vector<std::vector<float>> wipe_volumes;
         if ((print_config->purge_in_prime_tower && print_config->single_extruder_multi_material) || wipe_tower_type == WipeTowerType::Type1) {
             for (unsigned int i = 0; i < number_of_extruders; ++i)
@@ -3372,6 +3531,13 @@ void ToolOrdering::assign_custom_gcodes(const Print &print)
 			++ custom_gcode_it;
 		}
 	}
+    for (auto it = m_layer_tools.begin(); it != m_layer_tools.end(); ++ it)
+        if (it->custom_gcode != nullptr && it->extruders.empty()) {
+            const auto next = std::find_if(std::next(it), m_layer_tools.end(), [](const LayerTools &lt) { return ! lt.extruders.empty(); });
+            if (next != m_layer_tools.end() && next->custom_gcode == nullptr)
+                next->custom_gcode = it->custom_gcode;
+            it->custom_gcode = nullptr;
+        }
 }
 
 const LayerTools& ToolOrdering::tools_for_layer(coordf_t print_z) const

@@ -658,6 +658,7 @@ set(SLIC3R_GUI_SOURCES
     GUI/Tabbook.hpp
     GUI/TabButton.cpp
     GUI/TabButton.hpp
+    GUI/ProcessSettingsSync.hpp
     GUI/Tab.cpp
     GUI/Tab.hpp
     GUI/TaskManager.cpp

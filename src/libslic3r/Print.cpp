@@ -67,6 +67,11 @@
 #include "Flow.hpp"
 #include "Geometry/ConvexHull.hpp"
 #include "I18N.hpp"
+#include "Nonplanar/Validate.hpp"
+#include "Nonplanar/ConformalShells.hpp"
+#include "Nonplanar/DeformSlice.hpp"
+#include "Nonplanar/OneShotField.hpp"
+#include "Nonplanar/PatchTools.hpp"
 #include "LifecycleEvents.hpp"
 #include "ParallelForFirstError.hpp"
 #include "ShortestPath.hpp"
@@ -76,9 +81,18 @@
 #include "BeltGCode.hpp"
 #include "BeltTransform.hpp"
 #include "GCode/WipeTower.hpp"
+#include "GCode/ClearanceRepair.hpp"
+#include "Nonplanar/StageCache.hpp"
+#include "Nonplanar/CurvedTopsAccess.hpp"
+#include "Nonplanar/CurvedTopsSchedule.hpp"
+#include "GCode/ClearanceVerifier.hpp"
+#include "Nonplanar/HeadEnvelope.hpp"
+#include "Nonplanar/Report.hpp"
 #include "GCode/WipeTower2.hpp"
 #include "GCode/WipeTowerEstimate.hpp"
 #include "Utils.hpp"
+#include "HeapTrim.hpp"
+#include "Support/SupportCommon.hpp"
 #include "PrintConfig.hpp"
 #include "MaterialType.hpp"
 #include "Model.hpp"
@@ -87,6 +101,7 @@
 #include <float.h>
 
 #include <algorithm>
+#include <new>
 #include <limits>
 #include <numeric>
 #include <optional>
@@ -264,19 +279,16 @@ bool Print::has_tpu_filament() const
 
 // Called by Print::apply().
 // This method only accepts PrintConfig option keys.
-bool Print::invalidate_state_by_config_options(const ConfigOptionResolver & /* new_config */, const std::vector<t_config_option_key> &opt_keys)
+const std::unordered_set<std::string> &Print::gcode_only_options()
 {
-    if (opt_keys.empty())
-        return false;
-
-    // Cache the plenty of parameters, which influence the G-code generator only,
-    // or they are only notes not influencing the generated G-code.
-    static std::unordered_set<std::string> steps_gcode = {
+    static const std::unordered_set<std::string> keys = {
         // Belt printer G-code axis remap (only affects G-code output, not slicing).
         "gcode_remap_x",
         "gcode_remap_y",
         "gcode_remap_z",
         // Machine-frame transform (derived from belt tilt; only affects G-code output).
+        "rotary_max_speed",
+        "rotary_firmware_rtcp", "rotary_inverse_time_feed", "nonplanar_collision_check", "nonplanar_repair_iterations", "nonplanar_road_cooling", "nonplanar_segment_rate", "rotary_linear_moves_table",
         "belt_frame_tilt_decouple", "belt_frame_tilt_angle",
         // Only inflates the GUI bed volume, like printable_area.
         "belt_printer_infinite_y",
@@ -433,6 +445,15 @@ bool Print::invalidate_state_by_config_options(const ConfigOptionResolver & /* n
         "use_3mf"
     };
 
+    return keys;
+}
+
+bool Print::invalidate_state_by_config_options(const ConfigOptionResolver & , const std::vector<t_config_option_key> &opt_keys)
+{
+    if (opt_keys.empty())
+        return false;
+
+    const std::unordered_set<std::string> &steps_gcode = gcode_only_options();
     static std::unordered_set<std::string> steps_ignore;
     static const std::unordered_set<std::string> steps_exclusion_geometry = {
         "bed_exclude_area",
@@ -446,7 +467,12 @@ bool Print::invalidate_state_by_config_options(const ConfigOptionResolver & /* n
     std::vector<PrintObjectStep> osteps;
     bool invalidated = false;
 
+    const bool layer_rules = std::any_of(m_objects.begin(), m_objects.end(), [](const PrintObject *object) {
+        return object->config().adaptive_layer_height_error.value > 0. || object->config().overhang_layer_contact.value > 0.;
+    });
     for (const t_config_option_key &opt_key : opt_keys) {
+        if (layer_rules && (opt_key == "enable_prime_tower" || opt_key == "filament_diameter"))
+            osteps.emplace_back(posSlice);
         if (steps_exclusion_geometry.find(opt_key) != steps_exclusion_geometry.end()) {
             // Exclusions are consumed while generating brims, support, tree
             // support and wipe-tower geometry, not only during final export.
@@ -636,6 +662,28 @@ bool Print::invalidate_state_by_config_options(const ConfigOptionResolver & /* n
             osteps.emplace_back(posSimplifySupportPath);
             steps.emplace_back(psSkirtBrim);
         }
+        else if (opt_key == "share_process_settings" || opt_key == "nonplanar_enabled") {
+            invalidated |= this->invalidate_all_steps();
+            for (PrintObject* object : m_objects)
+                invalidated |= object->invalidate_all_steps();
+        }
+        else if (
+               opt_key == "nonplanar_head"
+            || opt_key == "nonplanar_head_snapshot"
+            || opt_key == "nonplanar_kinematics"
+            || opt_key == "rotary_axis_limits"
+            || opt_key == "nonplanar_max_tilt"
+            || opt_key == "rotary_axis_home"
+            || opt_key == "rotary_axis_reversed"
+            || opt_key == "rotary_axis_continuous"
+            || opt_key == "rotary_pivot"
+            || opt_key == "rotary_tool_length"
+            || opt_key == "rotary_table_height"
+            || opt_key == "rotary_tool_mount"
+            || opt_key == "nonplanar_collision_tolerance"
+            || opt_key == "nonplanar_duct_graze_limit") {
+            osteps.emplace_back(posSlice);
+        }
         else if (opt_key == "z_hop_types") {
             osteps.emplace_back(posDetectOverhangsForLift);
         }
@@ -660,6 +708,32 @@ bool Print::invalidate_state_by_config_options(const ConfigOptionResolver & /* n
         for (PrintObject *object : m_objects)
             invalidated |= object->invalidate_step(ostep);
 
+    if (std::find(opt_keys.begin(), opt_keys.end(), "filament_type") != opt_keys.end())
+        for (PrintObject *object : m_objects)
+            if (!object->conformal().patches.empty()) {
+                invalidated |= object->invalidate_step(posPerimeters);
+                invalidated |= object->invalidate_step(posSupportMaterial);
+            }
+    static const std::set<std::string> deform_time_keys = {
+        "machine_max_acceleration_extruding", "machine_max_acceleration_travel", "machine_max_acceleration_x",
+        "machine_max_acceleration_y", "machine_max_acceleration_z", "machine_max_speed_x", "machine_max_speed_y",
+        "machine_max_speed_z", "machine_max_jerk_x", "machine_max_jerk_y", "machine_max_jerk_z",
+        "machine_max_junction_deviation", "nonplanar_segment_rate", "gcode_flavor", "travel_speed",
+        "accel_to_decel_enable", "accel_to_decel_factor", "retraction_length", "z_hop", "slow_down_layer_time" };
+    if (std::any_of(opt_keys.begin(), opt_keys.end(), [](const t_config_option_key &key) { return deform_time_keys.count(key) > 0; }))
+        for (PrintObject *object : m_objects)
+            if (Nonplanar::deform_slice_considered(*object))
+                invalidated |= object->invalidate_step(posPerimeters);
+    if (std::any_of(opt_keys.begin(), opt_keys.end(), [](const t_config_option_key &key) {
+            return key == "nonplanar_collision_check" || key == "nonplanar_repair_iterations"; }))
+        for (PrintObject *object : m_objects)
+            if (object->m_nonplanar_repair || !object->m_curved_planar_surfaces.empty() || object->m_curved_fallback_off ||
+                object->m_curved_fallback_zaa) {
+                object->m_nonplanar_repair.reset();
+                object->m_curved_planar_surfaces.clear();
+                object->m_curved_fallback_off = object->m_curved_fallback_zaa = false;
+                invalidated |= object->invalidate_step(posSlice);
+            }
     return invalidated;
 }
 
@@ -901,6 +975,113 @@ std::vector<size_t> Print::layers_sorted_for_object(float start, float end, std:
     return idx_of_object_sorted;
 };
 
+namespace {
+const std::string LidConflict = "extruder_clearance_height_to_lid";
+
+struct SequentialFootprint
+{
+    Polygon     hull;
+    double      top;
+    double      pad;
+    std::string name;
+};
+
+std::string sequential_head_conflict(const MaterialColumns::PreparedHead &prepared, const Nonplanar::HeadEnvelope &head,
+                                     const SequentialFootprint &a, const SequentialFootprint &b, double z0, double lid)
+{
+    if (a.top > lid)
+        return LidConflict;
+    const Polygons b_area = offset(b.hull, float(scale_(b.pad)));
+    const BoundingBox a_box = a.hull.bounding_box();
+    for (const MaterialColumns::PreparedBox &box : prepared.boxes) {
+        if (a.top <= z0 + box.min.z())
+            break;
+        bool hit = box.infinite_x && box.infinite_y;
+        if (!hit && (box.infinite_x || box.infinite_y)) {
+            const int axis = box.infinite_x ? 1 : 0;
+            const BoundingBox b_box = get_extents(b_area);
+            hit = b_box.min[axis] + scale_(box.min[axis]) < a_box.max[axis] && a_box.min[axis] < b_box.max[axis] + scale_(box.max[axis]);
+        } else if (!hit) {
+            Points swept;
+            for (const Polygon &poly : b_area)
+                for (const Point &p : poly.points)
+                    for (double x : { box.min.x(), box.max.x() })
+                        for (double y : { box.min.y(), box.max.y() })
+                            swept.emplace_back(p + Point(scale_(x), scale_(y)));
+            hit = !intersection(Geometry::convex_hull(swept), a.hull).empty();
+        }
+        if (hit)
+            return head.boxes[box.index].name;
+    }
+    return {};
+}
+}
+static std::string sequential_head_order(const Print &print, const std::vector<SequentialFootprint> &objects,
+                                         const std::optional<Polygon> &tower, std::vector<size_t> &order, std::pair<int, int> &pair)
+{
+    const Nonplanar::HeadEnvelope        head     = Nonplanar::resolve_head_envelope(print.config());
+    const MaterialColumns::PreparedHead prepared = MaterialColumns::prepare(head);
+    const double z0  = print.config().initial_layer_print_height.value;
+    const double lid = print.config().extruder_clearance_height_to_lid.value;
+    const size_t n   = objects.size();
+    std::vector<std::vector<std::string>> conflict(n, std::vector<std::string>(n));
+    for (size_t i = 0; i < n; ++i)
+        for (size_t j = 0; j < n; ++j)
+            if (i != j)
+                conflict[i][j] = sequential_head_conflict(prepared, head, objects[i], objects[j], z0, lid);
+    for (size_t i = 0; i < n; ++i)
+        for (size_t j = i + 1; j < n; ++j)
+            if (!conflict[i][j].empty() && !conflict[j][i].empty()) {
+                pair = { int(i), int(j) };
+                if (objects[i].top > lid && objects[j].top > lid)
+                    return (boost::format(L("%1% and %2% are both taller than your gantry clearance (%3% mm), and only one tall part can go last.")) %
+                            objects[i].name % objects[j].name % lid).str();
+                const std::string &box = conflict[i][j] == LidConflict ? conflict[j][i] : conflict[i][j];
+                return (boost::format(L("%1% and %2% cannot print one after the other in either order: the print head's %3% would hit the finished part.")) %
+                        objects[i].name % objects[j].name % box).str();
+            }
+    std::vector<bool> done(n, false);
+    order.clear();
+    while (order.size() < n) {
+        size_t next = n;
+        for (size_t j = 0; j < n && next == n; ++j) {
+            if (done[j])
+                continue;
+            bool free = true;
+            for (size_t i = 0; i < n && free; ++i)
+                free = done[i] || i == j || conflict[j][i].empty();
+            if (free)
+                next = j;
+        }
+        if (next == n) {
+            size_t a = 0;
+            while (done[a]) ++a;
+            size_t b = 0;
+            while (done[b] || b == a || conflict[a][b].empty()) ++b;
+            pair = { int(a), int(b) };
+            return (boost::format(L("No sequential print order works without a collision: %1% needs to go before %2%, and %2% needs to go before %1%. Spread them further apart.")) %
+                    objects[b].name % objects[a].name).str();
+        }
+        done[next] = true;
+        order.push_back(next);
+    }
+    if (tower) {
+        const SequentialFootprint tower_object { *tower, 0., 0., L("Prime tower") };
+        double height = 0.;
+        for (size_t k : order) {
+            SequentialFootprint standing = tower_object;
+            standing.top = height;
+            if (const std::string box = sequential_head_conflict(prepared, head, standing, objects[k], z0, std::numeric_limits<double>::infinity());
+                !box.empty()) {
+                pair = { int(k), -1 };
+                return (boost::format(L("The printhead's %1% would smack into the prime tower (%2% mm tall) while printing %3%. Move the prime tower further away.")) %
+                        box % (std::round(height * 10.) / 10.) % objects[k].name).str();
+            }
+            height += objects[k].top;
+        }
+    }
+    return {};
+}
 StringObjectException Print::sequential_print_clearance_valid(const Print &print, Polygons *polygons, std::vector<std::pair<Polygon, float>>* height_polygons, StringObjectException *warning)
 {
     StringObjectException single_object_exception;
@@ -913,6 +1094,7 @@ StringObjectException Print::sequential_print_clearance_valid(const Print &print
         const PrintInstance *print_instance;
         BoundingBox    bounding_box;
         Polygon        hull_polygon;
+        Polygon        footprint;
         // Place of the instance in print.model()'s object and instance lists. Copies of one object get
         // one PrintObject per distinct transformation, so print.objects() does not list them in order.
         std::pair<int, int>  model_position;
@@ -995,6 +1177,7 @@ StringObjectException Print::sequential_print_clearance_valid(const Print &print
     };
 
     auto [object_skirt_offset, _] = print.object_skirt_offset();
+    const bool head_rule = Nonplanar::requests_conformal_shells(print);
     std::vector<struct print_instance_info> print_instance_with_bounding_box;
     {
         // sequential_print_horizontal_clearance_valid
@@ -1005,7 +1188,7 @@ StringObjectException Print::sequential_print_clearance_valid(const Print &print
 
         // Shrink the extruder_clearance_radius a tiny bit, so that if the object arrangement algorithm placed the objects
         // exactly by satisfying the extruder_clearance_radius, this test will not trigger collision.
-        float obj_distance = print.is_all_objects_are_short() ? scale_(std::max(0.5f * MAX_OUTER_NOZZLE_DIAMETER, object_skirt_offset) - 0.1) : scale_(0.5 * print.config().extruder_clearance_radius.value + object_skirt_offset - 0.1);
+        float obj_distance = print.is_all_objects_are_short() || head_rule ? scale_(std::max(0.5f * MAX_OUTER_NOZZLE_DIAMETER, object_skirt_offset) - 0.1) : scale_(0.5 * print.config().extruder_clearance_radius.value + object_skirt_offset - 0.1);
 
         for (const PrintObject *print_object : print.objects()) {
             assert(! print_object->model_object()->instances.empty());
@@ -1074,7 +1257,7 @@ StringObjectException Print::sequential_print_clearance_valid(const Print &print
                         if (has_exception) break;
                     }
                 }
-                struct print_instance_info print_info {&instance, convex_hull.bounding_box(), convex_hull};
+                struct print_instance_info print_info {&instance, convex_hull.bounding_box(), convex_hull, convex_hull_no_offset};
                 print_info.height = instance.print_object->print_z_max();
                 print_info.model_position = model_position_of(print.model(), instance.model_instance);
                 print_info.has_above_rod = above_rod_y_range(instance, print_info.rod_min_y, print_info.rod_max_y);
@@ -1217,7 +1400,7 @@ StringObjectException Print::sequential_print_clearance_valid(const Print &print
         // In By Object mode the object list is the print order the user set, so say when the print
         // differs from it, naming the instances held back to clear the rod: those printed later than
         // their place in the list. The first of them is the jump target.
-        if (warning != nullptr && solved && solved_order != fallback_order) {
+        if (!head_rule && warning != nullptr && solved && solved_order != fallback_order) {
             for (size_t k = 0; k < n; ++k) {
                 if (k <= list_position[solved_order[k]])
                     continue;
@@ -1249,6 +1432,50 @@ StringObjectException Print::sequential_print_clearance_valid(const Print &print
                                      << (solved ? " [reordered for clearance]" : " [object-list order]");
     }
     // sequential_print_vertical_clearance_valid
+    auto finished_z = [](const PrintInstance *inst) {
+        double z = inst->print_object->max_z();
+        for (const auto &patch : inst->print_object->conformal().patches)
+            z = std::max(z, double(scale_(patch.z_max)));
+        return z;
+    };
+    if (head_rule && print_instance_with_bounding_box.size() > 1) {
+        const PrintConfig &config = print.config();
+        const double skirt = config.skirt_loops.value > 0 && config.skirt_type.value == stPerObject ?
+                                 config.skirt_distance.value + config.skirt_loops.value * print.skirt_flow().spacing() : 0.;
+        std::vector<SequentialFootprint> footprints;
+        for (const print_instance_info &info : print_instance_with_bounding_box) {
+            const PrintObjectConfig &object_config = info.print_instance->print_object->config();
+            const double brim = object_config.brim_type.value == btNoBrim ? 0. : object_config.brim_width.value;
+            footprints.push_back({ info.footprint, unscale<double>(finished_z(info.print_instance)), brim + skirt,
+                                   info.print_instance->model_instance->get_object()->name });
+        }
+        std::optional<Polygon> tower;
+        if (Nonplanar::sequential_shell_tower(print)) {
+            const int            plate  = print.get_plate_index();
+            const Vec3d          origin = print.get_plate_origin();
+            const double         x = config.wipe_tower_x.get_at(plate) + origin.x(), y = config.wipe_tower_y.get_at(plate) + origin.y();
+            const WipeTowerData &data = print.wipe_tower_data(print.extruders(true).size());
+            Polygon rect({ Point::new_scale(x, y), Point::new_scale(x + data.width, y), Point::new_scale(x + data.width, y + data.depth),
+                           Point::new_scale(x, y + data.depth) });
+            rect.rotate(Geometry::deg2rad(config.wipe_tower_rotation_angle.value), Point::new_scale(x, y));
+            tower = offset(rect, float(scale_(std::max(0.f, data.brim_width)))).front();
+        }
+        std::vector<size_t>  order;
+        std::pair<int, int>  pair;
+        if (std::string error = sequential_head_order(print, footprints, tower, order, pair); !error.empty()) {
+            single_object_exception.string += (single_object_exception.string.empty() ? "" : "\n") + error;
+            single_object_exception.object = print_instance_with_bounding_box[pair.first].print_instance->model_instance;
+            if (polygons)
+                for (int k : { pair.first, pair.second })
+                    if (k >= 0)
+                        polygons->push_back(print_instance_with_bounding_box[k].hull_polygon);
+        } else {
+            std::vector<print_instance_info> ordered;
+            for (size_t k : order)
+                ordered.push_back(print_instance_with_bounding_box[k]);
+            print_instance_with_bounding_box = std::move(ordered);
+        }
+    }
     {
         // if objects are not overlapped on y-axis, they will not collide even if they are taller than extruder_clearance_height_to_rod
         int print_instance_count = print_instance_with_bounding_box.size();
@@ -1278,7 +1505,7 @@ StringObjectException Print::sequential_print_clearance_valid(const Print &print
                     break;
                 }
             }
-            if (height < info_k.height)
+            if (!head_rule && height < info_k.height)
                 too_tall_instances[inst] = std::make_pair(print_instance_with_bounding_box[k].hull_polygon, unscaled<double>(height));
         }
 
@@ -1795,8 +2022,11 @@ static StringObjectException layered_print_cleareance_valid(const Print &print, 
     Polygons tower_polys_estimated;
     if (!exact_footprint && !convex_hulls_temp.empty()) {
         double max_height = 0.;
-        for (const PrintObject *object : print.objects())
-            max_height = std::max(max_height, unscale_(object->size().z()));
+        const bool sequential_tower = Nonplanar::sequential_shell_tower(print);
+        for (const PrintObject *object : print.objects()) {
+            const double height = unscale_(object->size().z());
+            max_height = sequential_tower ? max_height + height * object->instances().size() : std::max(max_height, height);
+        }
         Polygon base = estimate_wipe_tower_first_layer_outline(config, print.wipe_tower_type(), width, depth, max_height);
         base.rotate(Geometry::deg2rad(a));
         base.translate(Point(scale_(x), scale_(y)));
@@ -2404,7 +2634,7 @@ StringObjectException Print::validate(std::vector<StringObjectException> *warnin
 
             if (! this->has_tilted_belt()) {
                 if (std::abs(m_config.belt_slice_rotation_angle.value) > BELT_BRIM_MAX_TILT_DEG)
-                    warn(L("The belt is too steep for a brim, so no brim will be generated."),
+                    warn(L("The belt angle is too steep for a brim. No brim printed."),
                          "brim_width", object->model_object());
                 else
                     warn(L("A brim is only generated when the belt is tilted. Set a belt tilt angle, "
@@ -2447,7 +2677,7 @@ StringObjectException Print::validate(std::vector<StringObjectException> *warnin
         const auto &gradient = m_config.filament_mixed_gradient.values;
         if (std::any_of(extruders.begin(), extruders.end(), [&](unsigned int e) {
                 return e < is_mixed.size() && is_mixed[e] && e < gradient.size() && gradient[e]; }))
-            warn(L("A gradient mixed filament is used, but 'Mixed color sublayer' is disabled. The gradient will not be printed."),
+            warn(L("Gradient filament with 'Mixed color sublayer' off: the gradient will not show."),
                  "enable_mixed_color_sublayer");
     }
 
@@ -2546,15 +2776,17 @@ StringObjectException Print::validate(std::vector<StringObjectException> *warnin
     else if (m_config.enable_prime_tower) {
         for (const PrintObject* object : m_objects) {
             if (object->config().precise_z_height.value) {
-                warn(L("Enabling both precise Z height and the prime tower may cause slicing errors."), "precise_z_height");
+                warn(L("Using Precise Z Height and a Prime Tower together can cause slicing hiccups."), "precise_z_height");
                 break;
             }
         }
     } else {
         if (m_config.enable_wrapping_detection)
-            warn(L("A prime tower is required for clumping detection; otherwise, there may be flaws on the model."), "enable_prime_tower");
+            warn(L("Clumping detection needs a prime tower. Without one, blobs can form on the print."), "enable_prime_tower");
     }
 
+    if (StringObjectException err = Nonplanar::validate(*this, warnings); !err.string.empty())
+        return err;
     if (m_config.spiral_mode) {
         size_t total_copies_count = 0;
         for (const PrintObject* object : m_objects)
@@ -2650,6 +2882,7 @@ StringObjectException Print::validate(std::vector<StringObjectException> *warnin
     // G-code, not how much room there is under the gantry.
     const bool belt_printer = this->config().belt_printer.value;
     const double shrinkage_compensation_z = this->shrinkage_compensation().z();
+    double sequential_tower_height = 0.;
     for (size_t print_object_idx = 0; print_object_idx < m_objects.size(); ++ print_object_idx) {
         const PrintObject &print_object = *m_objects[print_object_idx];
 
@@ -2678,6 +2911,7 @@ StringObjectException Print::validate(std::vector<StringObjectException> *warnin
             continue;
 
         // The layers of a regular printer already carry the Z shrinkage compensation, the belt height does not.
+        sequential_tower_height += effective_max_z * print_object.instances().size();
         const double compensated_max_z   = belt_printer ? effective_max_z * shrinkage_compensation_z : effective_max_z;
         const double uncompensated_max_z = belt_printer ? effective_max_z : print_object.slicing_parameters().object_print_z_uncompensated_max;
         if (shrinkage_compensation_z != 1. && compensated_max_z > this->config().printable_height + EPSILON &&
@@ -2686,7 +2920,8 @@ StringObjectException Print::validate(std::vector<StringObjectException> *warnin
             return StringObjectException{
                 Slic3r::format(_u8L("While the object %1% itself fits the build volume, it exceeds the maximum build volume height because of material shrinkage compensation."), print_object.model_object()->name),
                 print_object.model_object(),
-                ""
+                "", STRING_EXCEPT_NOT_DEFINED, false, {},
+                { "outside_print_volume", warning_object(print_object.model_object()->name), R"({"axis":"z","cause":"shrinkage"})" }
             };
         } else if (compensated_max_z > this->config().printable_height + EPSILON) {
             return StringObjectException{
@@ -2695,17 +2930,25 @@ StringObjectException Print::validate(std::vector<StringObjectException> *warnin
                 " " + _u8L("You might want to reduce the size of your model or change current print settings and retry.") :
                 Slic3r::format(_u8L("The object %1% exceeds the maximum build volume height."), print_object.model_object()->name),
                 print_object.model_object(),
-                ""
+                "", STRING_EXCEPT_NOT_DEFINED, false, {},
+                { "outside_print_volume", warning_object(print_object.model_object()->name), R"({"axis":"z"})" }
             };
         }
     }
 
     // Custom layering is not allowed for tree supports as of now.
+    if (Nonplanar::sequential_shell_tower(*this) && !wipe_tower_sparse_layers_skipped(m_config) &&
+        sequential_tower_height > this->config().printable_height + EPSILON)
+        return { L("The sequential prime tower exceeds the maximum build volume height. Reduce the number of objects or disable the prime tower."), nullptr, "enable_prime_tower" };
+
+    bool has_custom_layering = std::find_if(m_objects.begin(), m_objects.end(), 
+        [](const PrintObject *object) { return object->model_object()->has_custom_layering(); }) 
+        != m_objects.end();
     for (size_t print_object_idx = 0; print_object_idx < m_objects.size(); ++ print_object_idx)
         if (const PrintObject &print_object = *m_objects[print_object_idx];
             print_object.has_support_material() && is_tree(print_object.config().support_type.value) && (print_object.config().support_style.value == smsTreeOrganic || 
                 // Orca: use organic as default
-                print_object.config().support_style.value == smsDefault) &&
+                (print_object.config().support_style.value == smsDefault && print_object.tree_default_style() == smsTreeOrganic)) &&
             print_object.model_object()->has_custom_layering()) {
             if (const std::vector<coordf_t> &layers = layer_height_profile(print_object_idx); ! layers.empty())
                 if (! check_object_layers_fixed(print_object.slicing_parameters(), layers))
@@ -2740,7 +2983,7 @@ StringObjectException Print::validate(std::vector<StringObjectException> *warnin
             if (nozzle_diam - EPSILON > first_nozzle_diam || nozzle_diam + EPSILON < first_nozzle_diam
                 || std::abs((filament_diam - first_filament_diam) / first_filament_diam) > 0.1) {
                 // return { L("Different nozzle diameters and different filament diameters may not work well when prime tower is enabled. It's very experimental, please proceed with caucious.") };
-                    warn(L("Different nozzle diameters and different filament diameters may not work well when the prime tower is enabled. It's very experimental, so please proceed with caution."), "nozzle_diameter");
+                    warn(L("A prime tower with mixed nozzle or filament sizes is experimental. Check the first layers."), "nozzle_diameter");
                     break;
                 }
         }
@@ -2784,7 +3027,7 @@ StringObjectException Print::validate(std::vector<StringObjectException> *warnin
 
         // Orca: the objects only have to share their layers when the tower is printed. When that depends on
         // the support slicing generates, _make_wipe_tower() checks it once the tool changes are known.
-        if (m_objects.size() > 1 && (this->has_belt_purge_tower() || this->wipe_tower_certain_before_slicing()))
+if (m_objects.size() > 1 && !Nonplanar::sequential_shell_tower(*this) && (this->has_belt_purge_tower() || this->wipe_tower_certain_before_slicing()))
             if (StringObjectException error = this->validate_wipe_tower_layering(); ! error.string.empty())
                 return error;
     }
@@ -2849,17 +3092,17 @@ StringObjectException Print::validate(std::vector<StringObjectException> *warnin
                 if (is_tree(object->config().support_type.value)) {
                     if (object->config().support_style == smsTreeOrganic ||
                         // Orca: use organic as default
-                        object->config().support_style == smsDefault) {
+                        (object->config().support_style == smsDefault && object->tree_default_style() == smsTreeOrganic)) {
 
                         // Orca: check the support wall count and the base pattern
                         if (object->config().tree_support_wall_count > 1 &&
                             object->config().support_base_pattern != SupportMaterialPattern::smpNone &&
                             object->config().support_base_pattern != SupportMaterialPattern::smpDefault)
-                            warn(L("For Organic supports, two walls are supported only with the Hollow/Default base pattern."), "support_base_pattern");
+                            warn(L("Organic supports only allow two walls when the base pattern is set to Hollow or Default."), "support_base_pattern");
 
                         // Orca: check if the Lightning base pattern selected
                         if (object->config().support_base_pattern == SupportMaterialPattern::smpLightning)
-                            warn(L("The Lightning base pattern is not supported by this support type; Rectilinear will be used instead."), "support_base_pattern");
+                    warn(L("This support style does not work with a Lightning base. Using Rectilinear."), "support_base_pattern");
 
                         float extrusion_width = std::min(
                             support_material_flow(object).width(),
@@ -2873,10 +3116,10 @@ StringObjectException Print::validate(std::vector<StringObjectException> *warnin
                     }
                 } else if (object->config().support_base_pattern == SupportMaterialPattern::smpLightning) {
                     // Orca: check if the Lightning base pattern selected
-                    warn(L("The Lightning base pattern is not supported by this support type; Rectilinear will be used instead."), "support_base_pattern");
+                    warn(L("This support style does not work with a Lightning base. Using Rectilinear."), "support_base_pattern");
                 } else if (object->config().support_base_pattern == SupportMaterialPattern::smpNone) {
                     // Orca: check if the Hollow base pattern selected
-                    warn(L("The Hollow base pattern is not supported by this support type; Rectilinear will be used instead."), "support_base_pattern");
+                    warn(L("This support style does not work with a Hollow base. Using Rectilinear."), "support_base_pattern");
                 }
             }
 
@@ -2887,7 +3130,7 @@ StringObjectException Print::validate(std::vector<StringObjectException> *warnin
                     bool has_enforcers = mv->is_support_enforcer() ||
                         (mv->is_model_part() && mv->supported_facets.has_facets(*mv, EnforcerBlockerType::ENFORCER));
                     if (has_enforcers) {
-                        warn(L("Support enforcers are used but support is not enabled. Please enable support."), "", object);
+                        warn(L("You placed support enforcers, but supports are turned off. Enable supports so they print."), "", object);
                         break;
                     }
                 }
@@ -3063,6 +3306,10 @@ StringObjectException Print::validate(std::vector<StringObjectException> *warnin
                     }
                     return warning_key;
                 };
+                auto capped = [&](const char *code, const std::string &key, double limit) {
+                    return WarningCode{ code, {}, nlohmann::json{ { "option", key }, { "requested", m_default_object_config.get_abs_value_at(key, extruder_id) },
+                                                                  { "limit", limit } }.dump() };
+                };
                 auto check_motion_ability_region_setting = [&](const std::vector<std::string>& keys_to_check, double limit) -> std::string {
                     std::string warning_key;
                     for (const auto& key : keys_to_check) {
@@ -3082,7 +3329,7 @@ StringObjectException Print::validate(std::vector<StringObjectException> *warnin
                 if (!ignore_jerk_validation) {
                     if (m_default_object_config.default_jerk.get_at(extruder_id) == 1 || m_default_object_config.outer_wall_jerk.get_at(extruder_id) == 1 ||
                         m_default_object_config.inner_wall_jerk.get_at(extruder_id) == 1) {
-                       motion_warning.string = L("Setting the jerk speed too low could lead to artifacts on curved surfaces");
+                       motion_warning.string = L("Setting jerk too low can leave ripples or blobs on curved walls.");
                        if (m_default_object_config.outer_wall_jerk.get_at(extruder_id) == 1)
                             warning_key = "outer_wall_jerk";
                        else if (m_default_object_config.inner_wall_jerk.get_at(extruder_id) == 1)
@@ -3091,6 +3338,7 @@ StringObjectException Print::validate(std::vector<StringObjectException> *warnin
                             warning_key = "default_jerk";
 
                        motion_warning.opt_key = warning_key;
+                       motion_warning.code    = { "jerk_low", {}, nlohmann::json{ { "option", warning_key } }.dump() };
                     }
 
                     if (warning_key.empty() && m_default_object_config.default_jerk.get_at(extruder_id) > 0) {
@@ -3105,6 +3353,7 @@ StringObjectException Print::validate(std::vector<StringObjectException> *warnin
                                 "Orca will automatically cap the jerk speed to ensure it doesn't surpass the printer's capabilities.\n"
                                 "You can adjust the maximum jerk setting in your printer's configuration to get higher speeds.");
                             motion_warning.opt_key = warning_key;
+                            motion_warning.code    = capped("jerk_capped", warning_key, max_jerk);
                        }
                     }
                 }
@@ -3117,6 +3366,7 @@ StringObjectException Print::validate(std::vector<StringObjectException> *warnin
                                           "Orca will automatically cap the junction deviation to ensure it doesn't surpass the printer's capabilities.\n"
                                           "You can adjust the machine_max_junction_deviation value in your printer's configuration to get higher limits.");
                     motion_warning.opt_key = "default_junction_deviation";
+                    motion_warning.code    = capped("junction_deviation_capped", "default_junction_deviation", max_junction_deviation);
                 }
                 
                 // check acceleration
@@ -3136,6 +3386,7 @@ StringObjectException Print::validate(std::vector<StringObjectException> *warnin
                             "sparse_infill_acceleration",
                             "internal_solid_infill_acceleration",
                             "top_surface_acceleration",
+                            "nonplanar_fallback_top_acceleration",
                             "travel_acceleration",
                         };
                    else
@@ -3148,6 +3399,7 @@ StringObjectException Print::validate(std::vector<StringObjectException> *warnin
                             "sparse_infill_acceleration",
                             "internal_solid_infill_acceleration",
                             "top_surface_acceleration",
+                            "nonplanar_fallback_top_acceleration",
                         };
                    warning_key = check_motion_ability_object_setting(accel_to_check, max_accel);
                    if (!warning_key.empty()) {
@@ -3157,6 +3409,7 @@ StringObjectException Print::validate(std::vector<StringObjectException> *warnin
                                               "capabilities.\nYou can adjust the "
                                               "machine_max_acceleration_extruding value in your printer's configuration to get higher speeds.");
                         motion_warning.opt_key = warning_key;
+                        motion_warning.code    = capped("acceleration_capped", warning_key, max_accel);
                    }
                    if (support_travel_acc) {
                         const auto max_travel = m_config.machine_max_acceleration_travel.values[0];
@@ -3173,6 +3426,7 @@ StringObjectException Print::validate(std::vector<StringObjectException> *warnin
                                     "capabilities.\nYou can adjust the "
                                     "machine_max_acceleration_travel value in your printer's configuration to get higher speeds.");
                                 motion_warning.opt_key = warning_key;
+                                motion_warning.code    = capped("acceleration_capped", warning_key, max_travel);
                             }
                         }
                    }
@@ -3201,7 +3455,7 @@ StringObjectException Print::validate(std::vector<StringObjectException> *warnin
 
             // check wall sequence and precise outer wall
             if (m_default_region_config.precise_outer_wall && m_default_region_config.wall_sequence != WallSequence::InnerOuter)
-                warn(L("The precise wall option will be ignored for outer-inner or inner-outer-inner wall sequences."), "precise_outer_wall");
+                warn(L("Precise Wall is skipped when wall order is set to Outer/Inner or Inner/Outer/Inner."), "precise_outer_wall");
 
             // check adaptive pressure advance model of every extruder variant column of the used filaments
             const std::vector<int> &self_index = m_config.filament_self_index.values;
@@ -3507,6 +3761,9 @@ std::map<ObjectID, unsigned int> getObjectExtruderMap(const Print& print) {
 // Slicing process, running at a background thread.
 void Print::process(long long *time_cost_with_cache, bool use_cache)
 {
+    for (;;) {
+        try {
+            [&]() {
     long long start_time = 0, end_time = 0;
     if (time_cost_with_cache)
         *time_cost_with_cache = 0;
@@ -3536,9 +3793,14 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
     // invalidation also invalidates psWipeTower, so "psWipeTower not done" is
     // exactly "some object step may rerun" -- and when it IS done nothing below
     // regenerates, and the plan's edits have to stay.
+    Nonplanar::report_head(*this);
+    Nonplanar::stage_cache_prime(*this);
     if (!this->is_step_done(psWipeTower))
         for (PrintObject *obj : m_objects)
             obj->belt_undo_purge_plan();
+    for (PrintObject *obj : m_objects)
+        if (!obj->is_step_done(posNonplanar))
+            obj->restore_nonplanar_feature_layers();
 
     {
         LifecycleEventContext ctx;
@@ -3588,6 +3850,8 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
             if (!model_volume1.seam_facets.equals(model_volume2.seam_facets))
                 return false;
             if (!model_volume1.mmu_segmentation_facets.equals(model_volume2.mmu_segmentation_facets))
+                return false;
+            if (!model_volume1.nonplanar_facets.equals(model_volume2.nonplanar_facets))
                 return false;
             if (!model_volume1.fuzzy_skin_facets.equals(model_volume2.fuzzy_skin_facets))
                 return false;
@@ -3765,6 +4029,24 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
 
         // Z-Contouring
         for (PrintObject *obj : m_objects) {
+            if (need_slicing_objects.count(obj) != 0)
+                obj->nonplanar_shells();
+            else if (obj->set_started(posNonplanar))
+                obj->set_done(posNonplanar);
+        }
+        for (PrintObject *obj : m_objects)
+            if (need_slicing_objects.count(obj) != 0 && obj->auto_planar_pass()) {
+                obj->invalidate_step(posSlice);
+                obj->slice();
+                obj->make_perimeters();
+                obj->prepare_infill();
+                obj->infill();
+                obj->ironing();
+                obj->nonplanar_shells();
+            }
+        trim_free_memory();
+
+        for (PrintObject *obj : m_objects) {
             bool need_contouring = need_slicing_objects.count(obj) != 0 && obj->need_z_contouring();
             if (need_contouring) {
                 const bool was_done = obj->is_step_done(posContouring);
@@ -3778,18 +4060,22 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
 
         // SlicingPipeline: support runs in the parallel block below; the hook must fire in a
         // sequential loop afterward. Snapshot per-object done-state just before the parallel_for.
+        for (PrintObject *obj : m_objects)
+            if (need_slicing_objects.count(obj) != 0)
+                obj->plan_wide_tops();
         std::vector<char> sup_was_done(m_objects.size(), 1);
         if (m_pipeline_plugin_active)
             for (size_t i = 0; i < m_objects.size(); ++i)
                 sup_was_done[i] = m_objects[i]->is_step_done(posSupportMaterial) ? 1 : 0;
 
+        const SupportNeighborFootprints support_neighbors(m_objects);
         tbb::parallel_for(tbb::blocked_range<int>(0, int(m_objects.size())),
-            [this, need_slicing_objects](const tbb::blocked_range<int>& range) {
+            [this, &support_neighbors, need_slicing_objects](const tbb::blocked_range<int>& range) {
                 for (int i = range.begin(); i < range.end(); i++) {
                     PrintObject* obj = m_objects[i];
                     if (need_slicing_objects.count(obj) != 0) {
                         // The belt brim follows sequentially below.
-                        obj->generate_support_material(false);
+                        obj->generate_support_material(false, &support_neighbors);
                     }
                     else {
                         if (obj->set_started(posSupportMaterial))
@@ -3800,6 +4086,37 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
         );
         // The belt brim keeps clear of every object's layers and support layers,
         // so it runs once no support step is rebuilding them any more.
+        for (PrintObject *obj : m_objects)
+            if (need_slicing_objects.count(obj) != 0 && (obj->auto_floating_demoted() || obj->auto_band_demoted())) {
+                obj->m_auto_kept_warning = obj->auto_floating_demoted() ? _u8L("its curved layers may leave some road in the air; check the preview") :
+                                                                          _u8L("its layer steps may show as bands on the walls");
+                obj->m_auto_floating_demoted = false;
+                obj->m_auto_band_demoted     = false;
+            }
+        for (PrintObject *obj : m_objects)
+            if (need_slicing_objects.count(obj) != 0 && (obj->auto_floating_demoted() || obj->auto_band_demoted())) {
+                obj->m_auto_planar_exact     = true;
+                obj->m_nonplanar_repair.reset();
+                obj->note_auto_fallback(obj->auto_floating_demoted() ? _u8L("curved layers would leave road in the air") :
+                                                                       _u8L("layer steps would band the walls"));
+                obj->m_auto_floating_demoted = false;
+                obj->m_auto_band_demoted     = false;
+                obj->m_auto_floating_planar  = true;
+                obj->m_auto_planar_pass      = true;
+                obj->invalidate_step(posSlice);
+                obj->slice();
+                obj->make_perimeters();
+                obj->prepare_infill();
+                obj->infill();
+                obj->ironing();
+                obj->nonplanar_shells();
+                if (obj->need_z_contouring())
+                    obj->contour_z();
+                else if (obj->set_started(posContouring))
+                    obj->set_done(posContouring);
+                const SupportNeighborFootprints updated_neighbors(m_objects);
+                obj->generate_support_material(false, &updated_neighbors);
+            }
         for (PrintObject *obj : m_objects)
             obj->generate_belt_brim();
 
@@ -3831,6 +4148,8 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
                     obj->set_done(posInfill);
                 if (obj->set_started(posIroning))
                     obj->set_done(posIroning);
+                if (obj->set_started(posNonplanar))
+                    obj->set_done(posNonplanar);
                 if (obj->set_started(posContouring))
                     obj->set_done(posContouring);
                 if (obj->set_started(posSupportMaterial))
@@ -3842,10 +4161,17 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
                 obj->make_perimeters();
                 obj->infill();
                 obj->ironing();
-                obj->generate_support_material();
+                obj->nonplanar_shells();
+            }
+        }
+        const SupportNeighborFootprints support_neighbors(m_objects);
+        for (PrintObject *obj : m_objects) {
+            if (re_slicing_objects.count(obj) != 0) {
+                obj->generate_support_material(true, &support_neighbors);
                 obj->detect_overhangs_for_lift();
                 obj->estimate_curled_extrusions();
-            }
+            } else if (!obj->get_shared_object())
+                obj->trim_support_paths_by_neighbors(support_neighbors);
         }
     }
 
@@ -4214,7 +4540,8 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
         auto            startTime   = Clock::now();
         std::optional<const FakeWipeTower *> wipe_tower_opt = {};
         // Orca: only a tower that is printed can collide with the objects.
-        if (this->has_wipe_tower() && m_wipe_tower_data.tool_ordering.has_wipe_tower()) {
+if (Nonplanar::sequential_shell_tower(*this)) {
+                } else {
             m_fake_wipe_tower.set_pos({m_config.wipe_tower_x.get_at(m_plate_index), m_config.wipe_tower_y.get_at(m_plate_index)});
             wipe_tower_opt = std::make_optional<const FakeWipeTower *>(&m_fake_wipe_tower);
         }
@@ -4229,6 +4556,7 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
         }
     }
 
+    trim_free_memory();
     BOOST_LOG_TRIVIAL(info) << "Slicing process finished." << log_memory_info();
 
     {
@@ -4239,13 +4567,83 @@ void Print::process(long long *time_cost_with_cache, bool use_cache)
         ctx.cancellation_check = [this]() { return canceled(); };
         fire_lifecycle_event(LifecycleEvent::SliceGeometryFinished, ctx);
     }
+            }();
+            return;
+        } catch (const Nonplanar::CurvedSurfacesRetry &retry) {
+            PrintObject *object = nullptr;
+            for (PrintObject *o : m_objects)
+                if (o->id().id == retry.object_id) object = o;
+            if (object == nullptr)
+                throw;
+            bool dropped = false;
+            for (const NonplanarSurface &surface : object->m_nonplanar_surfaces)
+                if (retry.surfaces.empty() || std::find(retry.surfaces.begin(), retry.surfaces.end(), surface.stable_id) != retry.surfaces.end())
+                    dropped |= object->m_curved_planar_surfaces.insert(surface.stable_id).second;
+            if (!dropped)
+                throw;
+            BOOST_LOG_TRIVIAL(warning) << object->model_object()->name << ": curved top surfaces print planar where no road or collision-free order exists";
+            object->drop_curved_planar_surfaces();
+            object->invalidate_step(posPerimeters);
+        }
+    }
+}
+
+bool Print::drop_unreachable_curved_tops(const CurvedTopsAccessError &error, std::map<size_t, std::vector<std::string>> &warnings)
+{
+    bool changed = false;
+    for (PrintObject *object : m_objects) {
+        if (object->id().id != error.objectId() || !curved_tops_mode(object->config().nonplanar_mode.value))
+            continue;
+        std::vector<int> surfaces = error.surfaces;
+        if (surfaces.empty())
+            for (const NonplanarSurface &surface : object->m_nonplanar_surfaces)
+                surfaces.push_back(surface.stable_id);
+        for (int surface : surfaces)
+            if (object->m_curved_planar_surfaces.insert(surface).second) {
+                const std::string warning = object->model_object()->name + ": curved top surface " +
+                    std::to_string(surface) + " prints planar because no collision-free deposition order exists beside the body.";
+                warnings[object->id().id].push_back(warning);
+                BOOST_LOG_TRIVIAL(warning) << warning;
+                changed = true;
+            }
+        if (changed) {
+            object->drop_curved_planar_surfaces();
+            object->invalidate_step(posPerimeters);
+        }
+    }
+    return changed;
+}
+
+void Print::plan_curved_tops()
+{
+    std::map<size_t, std::vector<std::string>> warnings;
+    for (bool changed = true; changed;) {
+        this->process();
+        changed = false;
+        for (PrintObject *object : m_objects) {
+            if (!curved_tops_mode(object->config().nonplanar_mode.value))
+                continue;
+            size_t       planned_paths = 0;
+            const size_t paths         = nonplanar_plan_fingerprint(*object);
+            if (object->wide_tops_plan(planned_paths) != nullptr && planned_paths == paths)
+                continue;
+            try {
+                plan_nonplanar_deferral_reusing(*object, NonplanarClearanceModel::for_object(*object, object->config().layer_height.value), paths);
+            } catch (const CurvedTopsAccessError &error) {
+                if (!this->drop_unreachable_curved_tops(error, warnings))
+                    throw;
+                changed = true;
+                break;
+            }
+        }
+    }
 }
 
 // G-code export process, running at a background thread.
 // The export_gcode may die for various reasons (fails to process filename_format,
 // write error into the G-code, cannot execute post-processing scripts).
 // It is up to the caller to show an error message.
-std::string Print::export_gcode(const std::string& path_template, GCodeProcessorResult* result, ThumbnailsGeneratorCallback thumbnail_cb)
+std::string Print::export_gcode(const std::string& path_template, GCodeProcessorResult* result, ThumbnailsGeneratorCallback thumbnail_cb, bool retain_raw_positions)
 {
     // output everything to a G-code file
     // The following call may die if the filename_format template substitution fails.
@@ -4262,7 +4660,19 @@ std::string Print::export_gcode(const std::string& path_template, GCodeProcessor
 
     // The following line may die for multiple reasons.
     // Factory: use BeltGCode for belt printers, plain GCode otherwise.
+    Nonplanar::ClearanceRepair repair(*this);
+    std::map<size_t, std::vector<std::string>> curved_access_warnings;
+    for (const PrintObject *object : m_objects)
+        if (std::vector<std::string> cached = Nonplanar::stage_cache_access_warnings(object->id().id); !cached.empty())
+            curved_access_warnings[object->id().id] = std::move(cached);
     std::unique_ptr<GCode> gcode;
+    int exports = 0;
+    for (;;) {
+        if (repair.restore_planar_remainders()) {
+            repair.apply();
+            this->process();
+            continue;
+        }
     if (m_config.belt_printer.value)
         gcode = std::make_unique<BeltGCode>();
     else
@@ -4279,7 +4689,42 @@ std::string Print::export_gcode(const std::string& path_template, GCodeProcessor
     this->update_imex_slice_offset();
     const Vec2d imex_off = this->get_imex_slice_offset();
     gcode->set_gcode_offset_with_imex_shift(origin(0), origin(1), imex_off.x(), imex_off.y());
-    gcode->do_export(this, path.c_str(), result, thumbnail_cb);
+        if (++exports > 1)
+            this->set_status(80 + 19 * (exports - 1) / exports, message);
+        try {
+            gcode->do_export(this, path.c_str(), result, thumbnail_cb, retain_raw_positions);
+        } catch (const CurvedTopsAccessError &error) {
+            if (!this->drop_unreachable_curved_tops(error, curved_access_warnings))
+                throw;
+            this->process();
+            continue;
+        } catch (const std::bad_alloc &) {
+            if (std::none_of(m_objects.begin(), m_objects.end(), [](const PrintObject *object) { return Nonplanar::oneshot_requested(*object); }))
+                throw;
+            throw Slic3r::SlicingError(_u8L("One-shot field: out of memory exporting the field."));
+        }
+        if (result != nullptr && repair.step_down_morph_direction(*result)) {
+            this->process();
+            continue;
+        }
+        if (result != nullptr && repair.refuse_struck_morph(*result)) {
+            this->process();
+            continue;
+        }
+        if (result != nullptr && repair.step_down_conformal(*result)) {
+            this->process();
+            continue;
+        }
+        if (result != nullptr && repair.step_down_slant(*result)) {
+            this->process();
+            continue;
+        }
+        if (!repair.apply())
+            break;
+        this->process();
+    }
+    Nonplanar::stage_cache_converged(*this, result != nullptr && result->clearance_report.hit_moves == 0, curved_access_warnings);
+    Nonplanar::stage_cache_record(*this);
     gcode->export_layer_filaments(result);
     //BBS
     if (result != nullptr) {
@@ -4289,6 +4734,14 @@ std::string Print::export_gcode(const std::string& path_template, GCodeProcessor
         // null for single-nozzle prints where nothing computes it. It is assigned after g-code
         // generation and read by no emitter, so it does not affect the emitted g-code.
         result->nozzle_group_result = this->get_layered_nozzle_group_result();
+        result->nonplanar_report = Nonplanar::make_report(*this, *result);
+        for (size_t i = 0; i < m_objects.size() && i < result->nonplanar_report.objects.size(); ++i) {
+            const auto warnings = curved_access_warnings.find(m_objects[i]->id().id);
+            if (warnings != curved_access_warnings.end())
+                for (const std::string &warning : warnings->second)
+                    result->nonplanar_report.objects[i].warnings.push_back(
+                        { { "curved_top_unreachable", warning_object(m_objects[i]->model_object()->name) }, warning });
+        }
     }
     return path.c_str();
 }
@@ -4975,7 +5428,8 @@ void Print::update_filament_maps_to_config(std::vector<int> f_maps, std::vector<
         // is skipped when the maps are unchanged, in which case the stored map may be shorter than
         // the filament count.
         auto* ori_volume_map = m_ori_full_print_config.option<ConfigOptionInts>("filament_volume_map", true);
-        for (int index = 0; opt_extruder_type && opt_nozzle_volume_type && index < f_maps.size(); index++)
+        for (int index = 0; opt_extruder_type && !opt_extruder_type->values.empty() &&
+                            opt_nozzle_volume_type && !opt_nozzle_volume_type->values.empty() && index < f_maps.size(); index++)
         {
             ExtruderType extruder_type = (ExtruderType)(opt_extruder_type->get_at(f_maps[index] - 1));
             NozzleVolumeType nozzle_volume_type = (NozzleVolumeType)(opt_nozzle_volume_type->get_at(f_maps[index] - 1));
@@ -5473,7 +5927,8 @@ bool Print::has_wipe_tower() const
         if (enable_timelapse_print())
             return true;
 
-        return !m_config.spiral_mode.value && m_config.filament_diameter.values.size() > 1;
+        return (!m_config.spiral_mode.value || Nonplanar::requests_conformal_shells(*this)) &&
+               m_config.filament_diameter.values.size() > 1;
     }
     return false;
 }
@@ -5488,8 +5943,10 @@ const WipeTowerData &Print::wipe_tower_data(size_t filaments_cnt) const
 
     double max_height   = 0.;
     double layer_height = std::numeric_limits<double>::max();
+    const bool sequential_tower = Nonplanar::sequential_shell_tower(*this);
     for (const PrintObject *object : m_objects) {
-        max_height   = std::max(max_height, unscale_(double(object->size().z())));
+        const double height = unscale_(double(object->size().z()));
+        max_height   = sequential_tower ? max_height + height * object->instances().size() : std::max(max_height, height);
         layer_height = std::min(layer_height, object->config().layer_height.value);
     }
     if (max_height < EPSILON)
@@ -5519,18 +5976,27 @@ void Print::_make_wipe_tower()
     // BBS
     const unsigned int number_of_extruders = (unsigned int)(m_config.filament_colour.values.size());
 
+    const bool sequential_shells = Nonplanar::sequential_shell_tower(*this);
+    if (sequential_shells && m_config.nozzle_diameter.size() == 1) {
+        auto volumes = m_config.filament_volume_map.values;
+        volumes.resize(number_of_extruders, int(nvtStandard));
+        update_filament_maps_to_config(std::vector<int>(number_of_extruders, 1), volumes,
+                                       std::vector<int>(number_of_extruders, 0));
+    }
     const bool is_wipe_tower_type2 = this->wipe_tower_type() == WipeTowerType::Type2;
     // Let the ToolOrdering class know there will be initial priming extrusions at the start of the print.
     m_wipe_tower_data.tool_ordering = ToolOrdering(*this, (unsigned int) -1, is_wipe_tower_type2);
     m_wipe_tower_data.tool_ordering.sort_and_build_data(*this, (unsigned int)-1, is_wipe_tower_type2);
 
+    if (sequential_shells)
+        m_wipe_tower_data.tool_ordering.build_sequential_wipe_tower(*this, is_wipe_tower_type2);
     if (!m_wipe_tower_data.tool_ordering.has_wipe_tower())
         // Don't generate any wipe tower.
         return;
 
     // Orca: validate() leaves the layering unchecked when only the support could change filaments, since
     // it cannot know before slicing whether there is any support. Now that there are tool changes, check it.
-    if (! this->wipe_tower_certain_before_slicing())
+if (!sequential_shells && ! this->wipe_tower_certain_before_slicing())
         if (StringObjectException error = this->validate_wipe_tower_layering(); ! error.string.empty())
             throw Slic3r::SlicingError(error.string, error.object ? error.object->id().id : 0);
 
@@ -5545,7 +6011,7 @@ void Print::_make_wipe_tower()
     //     neither object nor support (continuity fill in ToolOrdering::fill_wipe_tower_partitions).
     // The previous implementation only handled the first contiguous run starting at the first
     // virtual layer, which made the second scenario silently produce empty wipe-tower layers.
-    {
+    if (!sequential_shells) {
         auto &support_layers = m_objects.front()->support_layers();
         auto it_layer = support_layers.begin();
         const size_t idx_end = m_wipe_tower_data.tool_ordering.layer_tools().size();
@@ -5627,7 +6093,7 @@ void Print::_make_wipe_tower()
         using FlushMatrix = std::vector<std::vector<float>>;
         std::vector<FlushMatrix> multi_extruder_flush;
         for (size_t nozzle_id = 0; nozzle_id < nozzle_nums; ++nozzle_id) {
-            std::vector<float> flush_matrix(cast<float>(get_flush_volumes_matrix(m_config.flush_volumes_matrix.values, nozzle_id, nozzle_nums)));
+            std::vector<float> flush_matrix(cast<float>(get_flush_volumes_matrix(m_config.flush_volumes_matrix.values, nozzle_id, nozzle_nums, number_of_extruders)));
             std::vector<std::vector<float>> wipe_volumes;
             for (unsigned int i = 0; i < number_of_extruders; ++i)
                 wipe_volumes.push_back(std::vector<float>(flush_matrix.begin() + i * number_of_extruders, flush_matrix.begin() + (i + 1) * number_of_extruders));
@@ -5681,7 +6147,7 @@ void Print::_make_wipe_tower()
                                 ? m_config.flush_multiplier_fast.get_at(extruder_id)
                                 : m_config.flush_multiplier.get_at(extruder_id);
                             volume_to_purge *= flush_multiplier;
-                            volume_to_purge = layer_tools.wiping_extrusions().mark_wiping_extrusions(
+                            volume_to_purge = sequential_shells ? volume_to_purge : layer_tools.wiping_extrusions().mark_wiping_extrusions(
                                 *this, current_filament_id, filament_id, volume_to_purge);
                         }
                         nozzle_recorder.set_nozzle_status(nozzle_id, filament_id, extruder_id);
@@ -5736,6 +6202,8 @@ void Print::_make_wipe_tower()
         wipe_tower.generate_new(m_wipe_tower_data.tool_changes);
         m_wipe_tower_data.depth      = wipe_tower.get_depth();
         m_wipe_tower_data.width      = wipe_tower.width();
+        if (sequential_shells)
+            m_wipe_tower_data.height = wipe_tower.get_height();
         m_wipe_tower_data.brim_width = wipe_tower.get_brim_width();
         m_wipe_tower_data.bbx = wipe_tower.get_bbx();
         m_wipe_tower_data.rib_offset = wipe_tower.get_rib_offset();
@@ -5826,7 +6294,7 @@ void Print::_make_wipe_tower()
                             volume_to_wipe -= (float) m_config.filament_minimal_purge_on_wipe_tower.get_at(extruder_id);
 
                             // try to assign some infills/objects for the wiping:
-                            volume_to_wipe = layer_tools.wiping_extrusions().mark_wiping_extrusions(*this, current_extruder_id, extruder_id,
+                            volume_to_wipe = sequential_shells ? volume_to_wipe : layer_tools.wiping_extrusions().mark_wiping_extrusions(*this, current_extruder_id, extruder_id,
                                                                                                     volume_to_wipe);
 
                             // add back the minimal amount toforce on the wipe tower:
@@ -5910,6 +6378,16 @@ void Print::_make_wipe_tower()
     // The clamps and checks above work from estimates; re-test the exact generated footprint
     // so an off-plate tower fails with a clear error instead of exporting unprintable G-code
     // (validate() only sees the mesh on its next run).
+    if (sequential_shells) {
+        double height = m_wipe_tower_data.height;
+        if (wipe_tower_sparse_layers_skipped(m_config)) {
+            const auto compacted_z = compute_compacted_wipe_tower_z(m_wipe_tower_data.tool_changes);
+            height = compacted_z.empty() ? 0. : compacted_z.back();
+        }
+        if (height > m_config.printable_height + EPSILON)
+            throw Slic3r::SlicingError(L("The sequential prime tower exceeds the maximum build volume height. Reduce the number of objects or disable the prime tower."),
+                                       "outside_print_volume", "", R"({"axis":"z","part":"prime_tower"})");
+    }
     if (m_wipe_tower_data.wipe_tower_mesh_data) {
         Polygon footprint = m_wipe_tower_data.wipe_tower_mesh_data->bottom; // includes brim and rib offset
         footprint.rotate(Geometry::deg2rad(m_config.wipe_tower_rotation_angle.value));
@@ -6080,8 +6558,11 @@ void Print::reload_gcode_moves(GCodeProcessorResult* result) const
 
     GCodeProcessorResult& reloaded = processor.result();
     std::lock_guard<std::mutex> lock(result->result_mutex);
-    result->moves      = std::move(reloaded.moves);
-    result->lines_ends = std::move(reloaded.lines_ends);
+    result->moves               = std::move(reloaded.moves);
+    result->move_states         = std::move(reloaded.move_states);
+    result->joints              = std::move(reloaded.joints);
+    result->move_type_distances = reloaded.move_type_distances;
+    result->lines_ends          = std::move(reloaded.lines_ends);
 }
 
 std::tuple<float, float> Print::object_skirt_offset(double margin_height) const

@@ -433,6 +433,7 @@ public:
         TriangleSplittingData seam;
         TriangleSplittingData mmu;
         TriangleSplittingData fuzzy;
+        TriangleSplittingData nonplanar;
         TriangleSplittingData painted_modifier;
     };
 

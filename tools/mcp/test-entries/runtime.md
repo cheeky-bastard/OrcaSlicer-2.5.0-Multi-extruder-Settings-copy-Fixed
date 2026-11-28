@@ -63,6 +63,8 @@ The design of this area's sweep tests. The rules every entry follows and the gra
 ## `test_orca_mcp_attach`
 `test_orca_mcp_attach.py` · Python, assert-based: stops at the first failure
 
+For the Nonplanar fork, the platform fallback directory is `OrcaSlicerNonplanar`, matching the compiled app key. Fresh and reused configuration fixtures use `OrcaSlicerNonplanar.conf`. The harness's default session belongs under `~/.cache/orca-nonplanar-mcp/`; an explicit `ORCA_MCP_SESSION` still takes precedence. Portable-directory lookup and explicit data directories keep their existing behavior. These identity adaptations keep the harness from attaching to a stock OrcaSlicer session by default.
+
 **Tests:** The harness client in `orca_mcp.py`, without the app (`launch: none`). It covers `default_datadir()` (a portable `data_dir`, the per-OS configuration folder, a symlinked binary), the refusals of `OrcaMcp.from_datadir()`, `call_command()` against a stubbed `call()`, the line `ORCA_MCP_CALL_LOG` gets per call, how `reply_budget_s()` reads its variable, the conf `seed_datadir()` writes, its default printer included, and whether it says it seeded; and the baseline file `launch` records in a data folder it seeds, which `checks.start()` resets the preferences to.
 
 **Starts from:** No app and no data folder of a job: scratch folders under a temporary root of its own, and stub servers on loopback ports the system gives out.

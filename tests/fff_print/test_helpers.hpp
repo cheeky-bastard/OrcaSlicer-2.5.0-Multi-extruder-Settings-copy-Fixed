@@ -14,6 +14,7 @@
 #include <initializer_list>
 #include <set>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -123,6 +124,9 @@ std::string slice_two_cubes_apart(double gap, std::initializer_list<Slic3r::Conf
 // Place two instances of one 20mm cube `gap` mm apart edge-to-edge.
 void place_two_cube_instances_apart(double gap, std::initializer_list<Slic3r::ConfigBase::SetDeserializeItem> config_items,
     Slic3r::Print &print, Slic3r::Model &model);
+
+// Zero-based filament slots extruding the named TYPE feature; excludes stationary purges.
+std::set<int> tools_for_feature(const std::string &gcode, std::string_view feature);
 
 // Distinct layer Z heights carrying an extrusion of the given `role` (e.g. "skirt").
 std::set<double> layers_with_role(const std::string &gcode, const std::string &role);

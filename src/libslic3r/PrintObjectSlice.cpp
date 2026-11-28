@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <boost/format.hpp>
 #include <boost/log/trivial.hpp>
 #include <limits>
 
@@ -7,13 +8,16 @@
 #include <cassert>
 #include <cstdlib>
 #include <memory>
+#include <string>
 #include <math.h>
 #include <cmath>
 #include <iterator>
 #include <tbb/parallel_for.h>
+#include <tbb/parallel_reduce.h>
 #include <vector>
 #include <utility>
 
+#include "Nonplanar/CurvedTopsSurface.hpp"
 #include "BoundingBox.hpp"
 #include "ClipperUtils.hpp"
 #include "ElephantFootCompensation.hpp"
@@ -23,6 +27,22 @@
 #include "I18N.hpp"
 #include "Layer.hpp"
 #include "Model.hpp"
+#include "GCode/ClearanceRepair.hpp"
+#include "Nonplanar/HeadEnvelope.hpp"
+#include "Nonplanar/NativePrint.hpp"
+#include "Nonplanar/Wave.hpp"
+#include "Nonplanar/ConformalShells.hpp"
+#include "Nonplanar/FieldOrder.hpp"
+#include "Nonplanar/AutoMode.hpp"
+#include "Nonplanar/HeightField.hpp"
+#include "Nonplanar/PatchTools.hpp"
+#include "Nonplanar/LayerSchedule.hpp"
+#include "Nonplanar/Multiplanar.hpp"
+#include "Nonplanar/Slant.hpp"
+#include "Nonplanar/MultiplanarConfirm.hpp"
+#include "Nonplanar/NpField.hpp"
+#include "Nonplanar/OneShotField.hpp"
+#include "Nonplanar/OrientationField.hpp"
 #include "MultiMaterialSegmentation.hpp"
 #include "ObjectID.hpp"
 #include "Point.hpp"
@@ -35,6 +55,7 @@
 #include "PrintConfig.hpp"
 #include "PrintBase.hpp"
 #include "ShortestPath.hpp"
+#include "AABBMesh.hpp"
 #include "libslic3r.h"
 #include "TriangleMeshSlicer.hpp"
 #include "TriangleMesh.hpp"
@@ -61,9 +82,12 @@ static coordf_t compute_slice_z(PrintObject* print_object, size_t i_layer, coord
     size_t num_regions = print_object->num_printing_regions();
     for (size_t rid = 0; rid < num_regions; ++rid) {
         const auto& rcfg = print_object->printing_region(rid).config();
-        if (rcfg.zaa_enabled) {
-            if (!zaa_active || rcfg.zaa_min_z < z_offset)
-                z_offset = rcfg.zaa_min_z;
+        if (((rcfg.zaa_enabled && rcfg.zaa_mid_layer_slice) || print_object->curved_fallback_zaa()) && !print_object->auto_z_contouring())
+            continue;
+        if (rcfg.zaa_enabled || print_object->auto_z_contouring()) {
+            const double min_z = rcfg.zaa_enabled ? rcfg.zaa_min_z.value : PrintRegionConfig::defaults().zaa_min_z.value;
+            if (!zaa_active || min_z < z_offset)
+                z_offset = min_z;
             zaa_active = true;
         }
     }
@@ -890,14 +914,184 @@ void groupingVolumesForBrim(PrintObject* object, LayerPtrs& layers, int firstLay
 // 5) Applies size compensation (offsets the slices in XY plane)
 // 6) Replaces bad slices by the slices reconstructed from the upper/lower layer
 // Resulting expolygons of layer regions are marked as Internal.
+static double floating_seed_area(const PrintObject &object)
+{
+    constexpr double MaxSeedDrop = 1.;
+    double           largest     = 0.;
+    for (size_t i = 1; i < object.layer_count(); ++i) {
+        const Layer *layer  = object.get_layer(int(i));
+        const double bottom = layer->print_z - layer->height;
+        ExPolygons   below;
+        for (size_t j = i; j-- > 0 && object.get_layer(int(j))->print_z >= bottom - MaxSeedDrop;)
+            append(below, object.get_layer(int(j))->lslices);
+        const BoundingBox box_below = get_extents(below);
+        for (const ExPolygon &island : layer->lslices)
+            if (!get_extents(island).overlap(box_below) || intersection_ex(ExPolygons{ island }, below).empty())
+                largest = std::max(largest, island.area() * SCALING_FACTOR * SCALING_FACTOR);
+    }
+    return largest;
+}
+
+static std::pair<double, double> curved_top_band(PrintObject &object, const SlicingParameters &params, std::vector<coordf_t> &profile)
+{
+    constexpr double BandHeight = 0.2;
+    const PrintObjectConfig &config = object.config();
+    if (!curved_tops_mode(config.nonplanar_mode.value))
+        return {};
+    const std::vector<coordf_t> layers = generate_object_layers(params, profile, config.precise_z_height.value);
+    double coarsest = 0.;
+    for (size_t i = 2; i + 1 < layers.size(); i += 2)
+        coarsest = std::max(coarsest, layers[i + 1] - layers[i]);
+    if (coarsest <= BandHeight + EPSILON)
+        return {};
+    const double cos_low = std::cos(Geometry::deg2rad(1.)), cos_high = std::cos(Geometry::deg2rad(config.nonplanar_curved_max_angle.value));
+    const indexed_triangle_set mesh = Nonplanar::slicing_frame_mesh(object);
+    double lo = std::numeric_limits<double>::max(), hi = std::numeric_limits<double>::lowest();
+    for (const stl_triangle_vertex_indices &f : mesh.indices) {
+        const Vec3d a = mesh.vertices[f[0]].cast<double>(), b = mesh.vertices[f[1]].cast<double>(), c = mesh.vertices[f[2]].cast<double>();
+        const Vec3d n = (b - a).cross(c - a);
+        const double length = n.norm();
+        if (length < 0.02 || n.z() <= 0.)
+            continue;
+        const double nz = n.z() / length;
+        if (nz >= cos_low || nz < cos_high)
+            continue;
+        lo = std::min({ lo, a.z(), b.z(), c.z() });
+        hi = std::max({ hi, a.z(), b.z(), c.z() });
+    }
+    if (lo > hi)
+        return {};
+    const int shells = curved_top_layers(object);
+    lo -= (shells + 1) * coarsest;
+    std::vector<double> banded;
+    bool changed = false;
+    for (size_t i = 0; i + 1 < layers.size(); i += 2) {
+        double h = layers[i + 1] - layers[i];
+        if (i > 0 && layers[i + 1] >= lo && layers[i] <= hi && h > BandHeight + EPSILON) {
+            h = BandHeight;
+            changed = true;
+        }
+        banded.push_back(layers[i]);
+        banded.push_back(h);
+    }
+    if (!changed)
+        return {};
+    profile = smooth_height_profile(banded, params, HeightProfileSmoothingParams(5, true));
+    BOOST_LOG_TRIVIAL(info) << object.model_object()->name << ": curved top band " << lo << "-" << hi << " mm at " << BandHeight << " mm layers";
+    return { std::max(0., lo), hi };
+}
 void PrintObject::slice()
 {
     if (! this->set_started(posSlice))
         return;
     //BBS: add flag to reload scene for shell rendering
+    const NonplanarMode previous_mode = m_config.nonplanar_mode.value;
+    if (m_auto_planar_pass) {
+        m_config.nonplanar_mode.value = NonplanarMode::Off;
+        m_auto_planar_top_acceleration = m_config.top_surface_acceleration.values;
+        for (size_t i = 0; i < m_config.top_surface_acceleration.values.size() && !m_auto_planar_exact; ++i)
+            if (const double fallback = m_config.nonplanar_fallback_top_acceleration.get_at(i);
+                fallback > 0. && m_config.top_surface_acceleration.values[i] == m_config.nonplanar_raised_top_acceleration.get_at(i))
+                m_config.top_surface_acceleration.values[i] = fallback;
+        m_auto_planar_pass            = false;
+        m_auto_planar                 = true;
+    } else if (m_auto_planar) {
+        m_auto_floating_planar        = false;
+        m_auto_plain_reason.clear();
+        m_auto_planar_exact           = false;
+        m_config.nonplanar_mode.value = NonplanarMode::Auto;
+        m_config.top_surface_acceleration.values = m_auto_planar_top_acceleration;
+        m_auto_planar                 = false;
+    }
+    m_requested_nonplanar_mode = m_auto_planar ? NonplanarMode::Auto : m_config.nonplanar_mode.value;
+    if (m_config.nonplanar_mode.value == NonplanarMode::Off && !m_auto_floating_planar && Nonplanar::auto_rotary_requested(*this))
+        m_config.nonplanar_mode.value = NonplanarMode::Auto;
+    if (m_auto_support_applied) {
+        m_config.enable_support.value = false;
+        m_config.support_type.value   = m_auto_support_type;
+        m_config.support_style.value  = m_auto_support_style;
+        m_config.support_critical_regions_only.value = m_auto_support_critical;
+        m_auto_support_applied        = false;
+    }
+    m_auto_support = false;
+    m_auto_support_need = NoNeedSupp;
+    if (const std::string why = Nonplanar::auto_rotary_planar(*this); !why.empty()) {
+        m_config.nonplanar_mode.value = NonplanarMode::Off;
+        this->active_step_add_warning(PrintStateBase::WarningLevel::NON_CRITICAL, WarningCode{ "rotary_planar", warning_object(this->model_object()->name) }, why);
+    }
+    if (Nonplanar::wave_enabled(*this))
+        m_config.nonplanar_mode.value = NonplanarMode::Off;
+    bool oneshot = !Nonplanar::wave_enabled(*this) && Nonplanar::oneshot_requested(*this);
+    const int raft_before = m_config.raft_layers.value;
+    if (m_oneshot && m_oneshot->plinth_applied) {
+        m_config.raft_layers.value                = m_oneshot->plinth_user_layers;
+        m_config.raft_expansion.value             = m_oneshot->plinth_user_expansion;
+        m_config.raft_first_layer_expansion.value = m_oneshot->plinth_user_first_expansion;
+        m_oneshot->plinth_applied                 = false;
+    }
+    if (oneshot)
+        Nonplanar::solve_oneshot(*this);
+    if (oneshot && m_oneshot->offer != Nonplanar::OneShotState::Offer::Auto) {
+        m_config.nonplanar_mode.value = this->oneshot_state().field_path() ? NonplanarMode::OneShot : NonplanarMode::Off;
+        if (this->oneshot_state().field_path() && m_config.raft_layers.value > 0)
+            throw Slic3r::SlicingError(L("Rotary curved layers cannot be printed on a raft."));
+        if (Nonplanar::OneShotState &state = this->oneshot_state();
+            state.route != nullptr && state.plinth_layers > 0 && state.offer != Nonplanar::OneShotState::Offer::Control) {
+            state.plinth_user_layers          = m_config.raft_layers.value;
+            state.plinth_user_expansion       = m_config.raft_expansion.value;
+            state.plinth_user_first_expansion = m_config.raft_first_layer_expansion.value;
+            state.plinth_applied              = true;
+            for (const auto &[key, value] : Nonplanar::plinth_overrides(state.plinth_layers))
+                m_config.set_deserialize_strict(key, value);
+        }
+    } else if (m_oneshot && m_oneshot->offer == Nonplanar::OneShotState::Offer::Planar) {
+        m_config.nonplanar_mode.value = NonplanarMode::Off;
+    } else if (m_oneshot && m_oneshot->offer == Nonplanar::OneShotState::Offer::Auto && !m_auto_planar) {
+        oneshot = false;
+        m_config.nonplanar_mode.value = NonplanarMode::Auto;
+    }
+    std::shared_ptr<const Nonplanar::NpField> zonly_field;
+    m_field_zonly = false;
+    if (m_config.nonplanar_mode.value == NonplanarMode::Field && !m_config.nonplanar_field_file.value.empty() &&
+        m_config.nonplanar_atom_toolpath.value.empty()) {
+        BoundingBoxf3 box;
+        for (const stl_vertex &v : Nonplanar::slicing_frame_mesh(*this).vertices)
+            box.merge(v.cast<double>());
+        try {
+            auto f = std::make_shared<const Nonplanar::NpField>(
+                Nonplanar::load_npfield_for(m_config.nonplanar_field_file.value, box, Nonplanar::plate_offset(*this)));
+            if (Nonplanar::in_plane_spread(*f) < Nonplanar::OneShotState::ZOnlySpread) {
+                zonly_field                   = std::move(f);
+                m_field_zonly                 = true;
+                m_config.nonplanar_mode.value = NonplanarMode::Off;
+            }
+        } catch (const RuntimeError &ex) {
+            throw Slic3r::SlicingError(ex.what());
+        }
+    }
+    if (m_config.nonplanar_mode.value != previous_mode || m_config.raft_layers.value != raft_before) {
+        m_slicing_params.valid = false;
+        this->update_slicing_parameters();
+    }
     m_print->set_status(5, L("Slicing mesh"), PrintBase::SlicingStatus::RELOAD_SCENE);
     std::vector<coordf_t> layer_height_profile;
     this->update_layer_height_profile(*this->model_object(), m_slicing_params, layer_height_profile);
+    if (oneshot && this->oneshot_state().field() && this->oneshot_state().z_only)
+        layer_height_profile = Nonplanar::layer_profile(*this->oneshot_state().solved, m_slicing_params.first_object_layer_height,
+                                                        m_slicing_params.object_print_z_height(), m_slicing_params.min_layer_height,
+                                                        m_slicing_params.max_layer_height);
+    else if (zonly_field) {
+        const int threshold = m_config.support_threshold_angle.value > 0 ? m_config.support_threshold_angle.value : 30;
+        layer_height_profile = Nonplanar::layer_profile(
+            *zonly_field, m_slicing_params.first_object_layer_height, m_slicing_params.object_print_z_height(),
+            m_slicing_params.min_layer_height, m_slicing_params.max_layer_height,
+            Nonplanar::supported_underside_bands(Nonplanar::slicing_frame_mesh(*this), threshold, 2. * m_config.layer_height.value),
+            m_config.layer_height.value);
+    }
+    else if (Nonplanar::field_layers_considered(*this, m_auto_planar && !m_auto_planar_exact))
+        if (std::vector<coordf_t> field = Nonplanar::field_layer_profile(*this); !field.empty())
+            layer_height_profile = std::move(field);
+    m_curved_band = curved_top_band(*this, m_slicing_params, layer_height_profile);
     m_print->throw_if_canceled();
     m_typed_slices = false;
     // The belt state below is only written while belt mode is on (and the min-Z
@@ -909,7 +1103,9 @@ void PrintObject::slice()
     m_belt_min_z              = 0.;
     m_belt_global_z_offset    = 0.;
     this->clear_layers();
-    m_layers = new_layers(this, generate_object_layers(m_slicing_params, layer_height_profile, this->precise_z_height()));
+    const auto object_layers = generate_object_layers(m_slicing_params, layer_height_profile, this->precise_z_height());
+    m_auto_z_contouring = Nonplanar::auto_z_contouring(*this, object_layers);
+    m_layers = new_layers(this, object_layers);
     this->slice_volumes();
     m_print->throw_if_canceled();
 
@@ -919,6 +1115,11 @@ void PrintObject::slice()
     // Z-shift it is the plane Z_belt = shear_factor * from_axis + z_shift_val in
     // slicer space, with z_shift_val = max(0, -m_belt_min_z), the lift that starts
     // the slicing frame at the belt below the footprint.
+    if (const RepairedMeshErrors repaired = this->model_object()->get_object_stl_stats().repaired_errors; repaired.repaired()) {
+        const std::string message = (boost::format(_u8L("%1%: mesh repaired on load: %2%.")) % this->model_object()->name % repaired.summary()).str();
+        BOOST_LOG_TRIVIAL(warning) << message;
+        this->active_step_add_warning(PrintStateBase::WarningLevel::NON_CRITICAL, WarningCode{ "mesh_repaired", warning_object(this->model_object()->name) }, message);
+    }
     if (std::abs(m_slicing_params.belt_floor_shear_factor) > EPSILON) {
         double z_shift_val = (m_belt_min_z < 0.) ? -m_belt_min_z : 0.;
         // The belt surface is at Z=0 in centered slicer space and bb.min.z() is
@@ -926,6 +1127,8 @@ void PrintObject::slice()
         m_slicing_params.belt_floor_z_shift = z_shift_val;
     }
 
+    this->find_nonplanar_surfaces();
+    m_print->throw_if_canceled();
     int firstLayerReplacedBy = 0;
 
 #if 0
@@ -962,7 +1165,7 @@ void PrintObject::slice()
             }
         });
     if (m_layers.empty())
-        throw Slic3r::SlicingError(L("No layers were detected. You might want to repair the model or check its size or thickness and retry.\n"));
+throw Slic3r::SlicingError(L("No layers were detected. You might want to repair the model or check its size or thickness and retry.\n"), "no_printable_layers", warning_object(this->model_object()->name));
 
     // Belt printer: offset all layer Z values so objects at different positions
     // along the belt print at different heights on the tilted belt.  This is a
@@ -1064,9 +1267,192 @@ void PrintObject::slice()
     }
 
     // BBS
+    const bool oneshot_support = oneshot || m_field_zonly;
+    if (!m_config.enable_support.value && m_config.nonplanar_auto_support.value && !m_layers.empty() && !Nonplanar::rotary_auto_measurement() &&
+        (m_config.nonplanar_mode.value == NonplanarMode::Auto || m_auto_planar || Nonplanar::auto_rotary_requested(*this) || oneshot_support)) {
+        m_auto_support_need = this->is_support_necessary();
+        constexpr double MinFloatingSeed = 30.;
+        const double     seed            = m_auto_support_need == SharpTail ? floating_seed_area(*this) : 0.;
+        m_auto_support = !m_auto_floating_planar && seed >= MinFloatingSeed;
+        BOOST_LOG_TRIVIAL(info) << "Support guard " << this->model_object()->name << ": Orca's check " << int(m_auto_support_need)
+                                << ", largest region starting in the air " << seed << " mm2" << (m_auto_support ? ", supported" : "");
+    } else if (oneshot_support && !m_layers.empty())
+        m_auto_support_need = this->is_support_necessary();
     this->set_done(posSlice);
 }
 
+static bool smoothest_tops_head_known(const PrintConfig &config)
+{
+    std::string warning;
+    Nonplanar::resolve_head_envelope(config, &warning);
+    return warning.empty();
+}
+
+static void note_curved_drop(std::vector<CurvedSurfaceDrop> &drops, const NonplanarSurface &surface, const char *reason)
+{
+    CurvedSurfaceDrop &dropped = drops.emplace_back();
+    dropped.volume = surface.volume;
+    dropped.reason = reason;
+    for (const auto &facet : surface.mesh)
+        dropped.facets.push_back(facet.first);
+}
+
+void PrintObject::drop_curved_planar_surfaces()
+{
+    const auto planar = [this](const NonplanarSurface &surface) { return m_curved_planar_surfaces.count(surface.stable_id) != 0; };
+    for (const NonplanarSurface &surface : m_nonplanar_surfaces)
+        if (planar(surface))
+            note_curved_drop(m_curved_dropped, surface, "access");
+    m_nonplanar_surfaces.erase(std::remove_if(m_nonplanar_surfaces.begin(), m_nonplanar_surfaces.end(), planar), m_nonplanar_surfaces.end());
+}
+
+void
+PrintObject::find_nonplanar_surfaces()
+{
+    m_curved_dropped.clear();
+    if(!curved_tops_mode(m_config.nonplanar_mode.value)) {
+        BOOST_LOG_TRIVIAL(debug) << "Find nonplanar surfaces - disabled";
+        return;
+    }
+    if (m_print->config().nonplanar_kinematics.value != RotaryLayout::None || m_print->config().belt_printer.value)
+        throw Slic3r::SlicingError("Curved tops (3-axis) requires a fixed print head and a horizontal bed.");
+    for (size_t region_id = 0; region_id < this->num_printing_regions(); ++ region_id)
+        if (this->printing_region(region_id).config().zaa_enabled.value)
+            throw Slic3r::SlicingError(_u8L("Nonplanar layers and Z contouring cannot be used together. "
+                                            "Disable one of them for this object."));
+
+    BOOST_LOG_TRIVIAL(info) << "Find nonplanar surfaces - start";
+
+    if (curved_tops_mode(m_config.nonplanar_mode.value) && !smoothest_tops_head_known(m_print->config())) {
+        m_nonplanar_surfaces.clear();
+        m_curved_upward_area = 0.;
+        CurvedSurfaceRejections rejections;
+        rejections.head_unknown = true;
+        note_curved_surface_rejections(*this, rejections);
+        BOOST_LOG_TRIVIAL(warning) << this->model_object()->name << ": no print head model for this printer; Curved tops prints flat tops";
+        return;
+    }
+
+    m_nonplanar_surfaces.clear();
+    m_curved_upward_area = 0.;
+    CurvedSurfaceRejections rejections;
+
+    const ModelVolumePtrs volumes = this->model_object()->volumes;
+    for (ModelVolumePtrs::const_iterator it = volumes.begin(); it != volumes.end(); ++ it) {
+        if (! (*it)->is_modifier()) {
+            const int volume = int(it - volumes.begin());
+            TriangleMesh tmesh = (*it)->mesh();
+            tmesh.transform(this->trafo_centered() * (*it)->get_matrix(), true);
+            AABBMesh mesh(tmesh, true);
+            std::map<int, NonplanarFacet> facets;
+
+            for (int face_id = 0; face_id < mesh.indices().size(); ++ face_id) {
+                auto &face = mesh.indices(face_id);
+                Vec3d normal = mesh.normal_by_face_id(face_id);
+
+                if (normal.z() > 0.) {
+                    const its_triangle triangle = its_triangle_vertices(*mesh.get_triangle_mesh(), face_id);
+                    const Vec3d a = triangle[0].cast<double>(), b = triangle[1].cast<double>(), c = triangle[2].cast<double>();
+                    m_curved_upward_area += 0.5 * std::abs((b - a).cross(c - a).z());
+                }
+                if (normal.z() >= std::cos(m_config.nonplanar_curved_max_angle.value * 3.14159265/180.0)) {
+                    NonplanarFacet new_facet;
+                    new_facet.normal.x = normal.x();
+                    new_facet.normal.y = normal.y();
+                    new_facet.normal.z = normal.z();
+
+                    Vec3i32 neighbor = mesh.face_neighbor_index()[face_id];
+                    its_triangle vertex = its_triangle_vertices(*mesh.get_triangle_mesh(), face_id);
+                    for (int j=0; j<=2 ;j++) {
+                        new_facet.vertex[j].x = vertex[j].x();
+                        new_facet.vertex[j].y = vertex[j].y();
+                        new_facet.vertex[j].z = vertex[j].z();
+                        new_facet.neighbor[j] = neighbor[j];
+                    }
+                    new_facet.calculate_stats();
+                    facets[face_id] = new_facet;
+                }
+            }
+
+            NonplanarSurface nf = NonplanarSurface(facets);
+
+            NonplanarSurfaces volume_surfaces = nf.group_surfaces();
+            for (NonplanarSurface &surface : volume_surfaces)
+                surface.volume = volume;
+
+#ifdef SLIC3R_DEBUG_SLICE_PROCESSING
+            for (size_t id = 0; id < volume_surfaces.size(); ++ id) {
+                auto& surface = volume_surfaces[id];
+                Surfaces surfaces;
+                surfaces_append(surfaces, surface.horizontal_projection(), SurfaceType::stTopNonplanar);
+                SurfaceCollection c(surfaces);
+                c.export_to_svg(debug_out_path("0_find_nonplanar_surface-%d-initial_layer%.2f.svg", id, surface.stats.min.z).c_str(), true);
+            }
+#endif
+
+            for (NonplanarSurfaces::iterator it = volume_surfaces.begin(); it!=volume_surfaces.end();) {
+                if((*it).stats.max.z - (*it).stats.min.z < 0.03f) {
+                    BOOST_LOG_TRIVIAL(trace) << "Find nonplanar surfaces - deleted one surface below 0.03 mm height variation";
+                    note_curved_drop(m_curved_dropped, *it, "flat");
+                    it = volume_surfaces.erase(it);
+                } else {
+                    it++;
+                }
+            }
+
+            for (NonplanarSurfaces::iterator it = volume_surfaces.begin(); it!=volume_surfaces.end();) {
+                if((*it).check_surface_area(float(m_config.nonplanar_curved_min_area.value))) {
+                    BOOST_LOG_TRIVIAL(trace) << "Find nonplanar surfaces - deleted one surface due to print area too small";
+                    ++rejections.area;
+                    note_curved_drop(m_curved_dropped, *it, "area");
+                    it = volume_surfaces.erase(it);
+                }else {
+                    it++;
+                }
+            }
+
+            for (NonplanarSurfaces::iterator it = volume_surfaces.begin(); it!=volume_surfaces.end();) {
+                if(check_nonplanar_collisions((*it))) {
+                    BOOST_LOG_TRIVIAL(trace) << "Find nonplanar surfaces - deleted one surface due to collision";
+                    ++rejections.collision;
+                    note_curved_drop(m_curved_dropped, *it, "access");
+                    it = volume_surfaces.erase(it);
+                } else {
+                    it++;
+                }
+            }
+
+            BOOST_LOG_TRIVIAL(info) << "Find nonplanar surfaces - found " << volume_surfaces.size() << " in " << (*it)->name;
+            note_curved_surface_rejections(*this, rejections);
+            m_nonplanar_surfaces.insert(m_nonplanar_surfaces.end(), volume_surfaces.begin(), volume_surfaces.end());
+
+            for (size_t id = 0; id < m_nonplanar_surfaces.size(); ++ id) {
+                auto& surface = m_nonplanar_surfaces[id];
+                BOOST_LOG_TRIVIAL(debug) << "Find nonplanar surfaces - surface" << id << " at Z [min=" << surface.stats.min.z << ", max=" << surface.stats.max.z << "]";
+
+#ifdef SLIC3R_DEBUG_SLICE_PROCESSING
+                Surfaces surfaces;
+                surfaces_append(surfaces, surface.horizontal_projection(), SurfaceType::stTopNonplanar);
+                SurfaceCollection c(surfaces);
+                c.export_to_svg(debug_out_path("0_find_nonplanar_surface-%d-final_layer%.2f.svg", id, surface.stats.min.z).c_str(), true);
+#endif
+            }
+        }
+    }
+
+    m_curved_candidates = m_nonplanar_surfaces.size();
+    for (size_t i = 0; i < m_nonplanar_surfaces.size(); ++i)
+        m_nonplanar_surfaces[i].stable_id = int(i);
+    this->drop_curved_planar_surfaces();
+    if (curved_tops_mode(m_config.nonplanar_mode.value) && m_curved_candidates == 0 && !m_curved_fallback_off &&
+        smoothest_tops_head_known(m_print->config())) {
+        bool walls = false;
+        for (size_t region_id = 0; region_id < this->num_printing_regions(); ++region_id)
+            walls |= this->printing_region(region_id).config().nonplanar_sublayer_walls.value;
+        m_curved_fallback_zaa = !walls;
+    }
+    BOOST_LOG_TRIVIAL(info) << "Find nonplanar surfaces - end";
+}
 template<typename ThrowOnCancel>
 static inline void apply_mm_segmentation(PrintObject &print_object, ThrowOnCancel throw_on_cancel)
 {
@@ -1389,6 +1775,112 @@ void PrintObject::slice_volumes()
         slices_to_regions(print->config(), *this, this->model_object()->volumes, *m_shared_regions, slice_zs,
                           std::move(objSliceByVolume), PrintObject::clip_multipart_objects, throw_on_cancel_callback);
 
+    if (!slice_zs.empty()) {
+        std::vector<float>  low_zs = slice_zs;
+        std::vector<double> radius(m_layers.size(), 0.);
+        bool                any    = false;
+        for (size_t i = 1; i < m_layers.size(); ++i)
+            if ((radius[i] = Nonplanar::low_plane_top_radius(*this, m_layers[i]->height)) > 0.) {
+                low_zs[i] = float(m_layers[i]->slice_z - 0.5 * m_layers[i]->height + PrintRegionConfig::defaults().zaa_min_z.value);
+                any       = true;
+            }
+        if (any) {
+            std::vector<std::vector<ExPolygons>> low = slices_to_regions(print->config(), *this, this->model_object()->volumes,
+                *m_shared_regions, low_zs, slice_volumes_inner(print->config(), this->config(), this->trafo_centered(),
+                    this->model_object()->volumes, m_shared_regions->layer_ranges, low_zs, throw_on_cancel_callback),
+                PrintObject::clip_multipart_objects, throw_on_cancel_callback);
+            Nonplanar::HeightField planar_surface;
+            Nonplanar::Mask planar_nodes;
+            if (config().nonplanar_mode.value == NonplanarMode::Auto && !print->config().spiral_mode.value) {
+                const Nonplanar::ObjectMesh mesh(*this);
+                const auto bbox = mesh.mesh.bounding_box();
+                const double pitch = std::max(0.05, config().nonplanar_surface_resolution.value);
+                const BoundingBoxf bounds((bbox.min.head<2>().array() / pitch).floor().matrix() * pitch - Vec2d::Constant(pitch),
+                                          (bbox.max.head<2>().array() / pitch).ceil().matrix() * pitch + Vec2d::Constant(pitch));
+                const Nonplanar::HeightField grid(bounds, pitch);
+                planar_surface = Nonplanar::sample_top_surface(mesh.imesh, bbox.max.z() + 1.,
+                    slicing_parameters().object_print_z_min, grid, throw_on_cancel_callback);
+                Nonplanar::Mask candidate(planar_surface.data().size(), 0);
+                for (size_t j = 0; j < candidate.size(); ++j)
+                    candidate[j] = std::isfinite(planar_surface.data()[j]);
+                const double h = config().layer_height.value;
+                double width = 0.;
+                for (size_t rid = 0; rid < num_printing_regions(); ++rid)
+                    width = std::max(width, double(printing_region(rid).flow(*this, frTopSolidInfill, h).width()));
+                const double r = Nonplanar::low_plane_top_radius(*this, h);
+                if (r > 0.)
+                    planar_nodes = Nonplanar::auto_planar_nodes(planar_surface, candidate, h, width,
+                        0.5 * (0.5 * h - PrintRegionConfig::defaults().zaa_min_z.value) / r);
+            }
+            Polygons outline;
+            for (const std::vector<ExPolygons> &by_layer : low)
+                for (const ExPolygons &slice : by_layer)
+                    polygons_append(outline, to_polygons(slice));
+            ExPolygons outline_ex;
+            if (count_points(outline) < Nonplanar::TreeUnionPoints)
+                outline_ex = union_ex(outline);
+            else {
+                std::vector<ExPolygons> per_layer(m_layers.size());
+                for (const std::vector<ExPolygons> &by_layer : low)
+                    for (size_t i = 0; i < by_layer.size() && i < per_layer.size(); ++i)
+                        expolygons_append(per_layer[i], by_layer[i]);
+                outline_ex = tbb::parallel_reduce(
+                    tbb::blocked_range<size_t>(0, per_layer.size(), 8), ExPolygons(),
+                    [&per_layer](const tbb::blocked_range<size_t> &range, ExPolygons acc) {
+                        for (size_t i = range.begin(); i < range.end(); ++i)
+                            acc = union_ex(acc, per_layer[i]);
+                        return acc;
+                    },
+                    [](const ExPolygons &a, const ExPolygons &b) { return union_ex(a, b); });
+            }
+            ExPolygons silhouette;
+            for (ExPolygon &island : outline_ex)
+                silhouette.emplace_back(std::move(island.contour));
+            const ExPolygons rim        = diff_ex(silhouette, offset_ex(silhouette, -float(scale_(Nonplanar::low_plane_rim(*this)))));
+            std::vector<Polygons> mid_all;
+            if (region_slices.size() > 1) {
+                mid_all.assign(m_layers.size(), Polygons());
+                for (size_t i = 1; i < m_layers.size(); ++i)
+                    if (radius[i] > 0.)
+                        for (const std::vector<ExPolygons> &by_layer : region_slices)
+                            polygons_append(mid_all[i], to_polygons(by_layer[i]));
+            }
+            for (size_t region_id = 0; region_id < region_slices.size(); ++region_id)
+                tbb::parallel_for(size_t(1), region_slices[region_id].size(), [&](size_t i) {
+                    if (radius[i] <= 0.)
+                        return;
+                    const ExPolygons &below = low[region_id][i];
+                    ExPolygons       &mid   = region_slices[region_id][i];
+                    ExPolygons        wide  = intersection_ex(opening_ex(mid_all.empty() ? diff_ex(below, mid) : diff_ex(below, mid_all[i]),
+                                                                         float(scale_(radius[i]))), below);
+                    if (wide.empty())
+                        return;
+                    const BoundingBox reach = get_extents(wide);
+                    ExPolygons        keep  = intersection_ex(wide, rim);
+                    if (!planar_nodes.empty()) {
+                        Nonplanar::Mask active(planar_nodes.size(), 0);
+                        const double margin = planar_surface.pitch();
+                        const double lo = m_layers[i]->bottom_z() + PrintRegionConfig::defaults().zaa_min_z.value - margin;
+                        const double hi = m_layers[i]->print_z - 0.5 * m_layers[i]->height + margin;
+                        for (size_t j = 0; j < active.size(); ++j)
+                            active[j] = planar_nodes[j] && planar_surface.data()[j] >= lo && planar_surface.data()[j] <= hi;
+                        append(keep, intersection_ex(wide, Nonplanar::mask_to_expolygons(active, planar_surface)));
+                    }
+                    for (const ExPolygon &island : below)
+                        if (get_extents(island).overlap(reach) && !intersection_ex(ExPolygons{ island }, wide).empty() &&
+                            (offset_ex(island, -float(scale_(1.))).empty() ||
+                             area(intersection_ex(ExPolygons{ island }, mid)) < 0.5 * island.area()))
+                            append(keep, intersection_ex(wide, ExPolygons{ island }));
+                    wide = union_ex(keep);
+                    if (!wide.empty())
+                        mid = union_ex(mid, offset_ex(wide, float(scale_(0.01))));
+                });
+        }
+    }
+    if (const std::vector<ExPolygons> *native = Nonplanar::NativeSliceOverride::find(this->model_object()->name);
+        native != nullptr && region_slices.size() == 1)
+        for (size_t layer_id = 0; layer_id < region_slices.front().size(); ++layer_id)
+            region_slices.front()[layer_id] = layer_id < native->size() ? (*native)[layer_id] : ExPolygons();
     for (size_t region_id = 0; region_id < region_slices.size(); ++ region_id) {
         std::vector<ExPolygons> &by_layer = region_slices[region_id];
         for (size_t layer_id = 0; layer_id < by_layer.size(); ++ layer_id)
@@ -1396,8 +1888,42 @@ void PrintObject::slice_volumes()
     }
     region_slices.clear();
 
+    m_multiplanar = Nonplanar::clip_multiplanar_slices(*this);
+    m_planar_floating_mm = m_field_floating_mm = -1.;
+    if (m_config.nonplanar_mode.value == NonplanarMode::Field && m_config.nonplanar_atom_toolpath.value.empty() && !m_layers.empty()) {
+        m_auto_support_need = this->is_support_necessary();
+        std::vector<ExPolygons> slices(m_layers.size());
+        std::vector<double>     heights(m_layers.size());
+        for (size_t i = 0; i < m_layers.size(); ++i) {
+            for (const LayerRegion *region : m_layers[i]->regions())
+                append(slices[i], to_expolygons(region->slices.surfaces));
+            slices[i]  = union_ex(slices[i]);
+            heights[i] = m_layers[i]->height;
+        }
+        m_planar_floating_mm = Nonplanar::wall_floating_mm(slices, heights, this->printing_region(0).config().wall_loops.value,
+                                                           m_config.line_width.get_abs_value(m_print->config().nozzle_diameter.get_at(0)));
+    }
+    m_native_summary.clear();
+    if (!m_multiplanar && m_config.nonplanar_mode.value == NonplanarMode::ConformalLayers)
+        Nonplanar::conformal_ladder_slice(*this->model_object());
+    m_slant.reset();
+    if (m_config.nonplanar_mode.value == NonplanarMode::Slant && !m_multiplanar && m_config.nonplanar_atom_toolpath.value.empty()) {
+        Nonplanar::slant_ladder_slice(*this->model_object());
+        Nonplanar::SlantChoice choice;
+        m_native_field = Nonplanar::slant_field(*this, choice);
+        m_slant        = choice;
+        if (!choice.planar_limit.empty())
+            this->active_step_add_warning(PrintStateBase::WarningLevel::NON_CRITICAL, WarningCode{ "slant_flat", warning_object(this->model_object()->name) },
+                                          (boost::format(_u8L("Slant prints %1% in flat layers: %2%.")) % m_model_object->name % choice.reason).str());
+    } else
+        m_native_field = !m_multiplanar && (Nonplanar::native_requested() || m_config.nonplanar_mode.value == NonplanarMode::ConformalLayers) ?
+                             Nonplanar::native_field(*this) : nullptr;
+    m_field        = m_multiplanar || m_native_field ? nullptr : Nonplanar::clip_field_slices(*this);
+    if (m_multiplanar && !m_multiplanar->auto_reason.empty())
+        this->active_step_add_warning(PrintStateBase::WarningLevel::NON_CRITICAL, WarningCode{ "multiplanar_auto", warning_object(this->model_object()->name) }, m_multiplanar->auto_reason);
     BOOST_LOG_TRIVIAL(debug) << "Slicing volumes - removing top empty layers";
-    while (! m_layers.empty()) {
+    const bool grounded = m_multiplanar != nullptr && !Nonplanar::grounded_route_slices(*this).empty();
+    while (! m_layers.empty() && ! grounded) {
         const Layer *layer = m_layers.back();
         if (! layer->empty())
             break;
@@ -1419,7 +1945,7 @@ void PrintObject::slice_volumes()
         // would not be used because the object is multi-material painted.
         if (m_config.xy_hole_compensation.value != 0.f || m_config.xy_contour_compensation.value != 0.f) {
             this->active_step_add_warning(
-                PrintStateBase::WarningLevel::CRITICAL,
+                PrintStateBase::WarningLevel::CRITICAL, WarningCode{ "xy_compensation_ignored_color", warning_object(this->model_object()->name) },
                 L("An object's XY size compensation will not be used because it is also color-painted.\nXY Size "
                   "compensation cannot be combined with color-painting."));
             BOOST_LOG_TRIVIAL(info) << "xy compensation will not work for object " << this->model_object()->name << " for multi filament.";
@@ -1435,7 +1961,7 @@ void PrintObject::slice_volumes()
         // would not be used because the object has custom fuzzy skin painted.
         if (m_config.xy_hole_compensation.value != 0.f || m_config.xy_contour_compensation.value != 0.f) {
             this->active_step_add_warning(
-                PrintStateBase::WarningLevel::CRITICAL,
+                PrintStateBase::WarningLevel::CRITICAL, WarningCode{ "xy_compensation_ignored_fuzzy", warning_object(this->model_object()->name) },
                 _u8L("An object has enabled XY Size compensation which will not be used because it is also fuzzy skin painted.\nXY Size "
                      "compensation cannot be combined with fuzzy skin painting.") +
                     "\n" + (_u8L("Object name")) + ": " + this->model_object()->name);

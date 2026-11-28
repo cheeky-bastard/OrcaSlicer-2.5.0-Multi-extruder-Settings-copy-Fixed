@@ -4,6 +4,7 @@
 #include "TriangleMesh.hpp"
 #include "Point.hpp"
 #include "PrintConfig.hpp"
+#include "Nonplanar/AutoOrient.hpp"
 #include <string>
 #include <functional>
 #include <Eigen/Core>
@@ -47,6 +48,9 @@ struct OrientMesh {
     Vec3d cooling_direction = {0, 0, 0};
     bool has_cooling_fan{false};
 
+    bool nonplanar{false};
+    Nonplanar::OrientParams nonplanar_params;
+    std::string nonplanar_decision;
     std::string name;
 
     /// Optional setter function which can store arbitrary data in its closure
@@ -122,6 +126,19 @@ void orient(ModelObject* obj);
 void orient(ModelInstance* instance);
 
 // rotate z axis for cooling
+struct CandidateScore {
+    Vec3d  up{0, 0, 1};
+    bool   original{false};
+    bool   best{false};
+    float  unprintability{0};
+    float  support_area{0};
+    float  bottom_area{0};
+    double float_area{0};
+    double float_volume{0};
+    Vec3d  size{0, 0, 0};
+};
+
+std::vector<CandidateScore> score_candidates(const TriangleMesh &mesh, double overhang_angle);
 void orient_for_cooling(TriangleMesh& mesh, const FanDirection& fan_dir);
 
 }} // namespace Slic3r::orientment

@@ -240,6 +240,22 @@ Model::~Model()
         Slic3r::remove_backup(*this, true);
 }
 
+static void repair_meshes_on_load(Model &model)
+{
+    for (ModelObject *o : model.objects) {
+        for (ModelVolume *v : o->volumes) {
+            indexed_triangle_set     its    = v->mesh().its;
+            const RepairedMeshErrors errors = its_repair_on_load(its);
+            if (! errors.repaired())
+                continue;
+            BOOST_LOG_TRIVIAL(warning) << "Mesh repaired on load: " << o->name << ": " << errors.summary();
+            v->set_mesh(TriangleMesh(std::move(its), errors));
+            v->calculate_convex_hull();
+            v->invalidate_convex_hull_2d();
+        }
+        o->invalidate_bounding_box();
+    }
+}
 Model Model::read_from_step(const std::string&                                      input_file,
                             LoadStrategy                                            options,
                             ImportStepProgressFn                                    stepFn,
@@ -292,6 +308,7 @@ _finished:
     for (ModelObject *o : model.objects)
         o->input_file = input_file;
 
+    repair_meshes_on_load(model);
     if (options & LoadStrategy::AddDefaultInstances)
         model.add_default_instances();
 
@@ -357,10 +374,11 @@ Model Model::read_from_file(const std::string&                                  
     bool result = false;
     bool is_cb_cancel = false;
     std::string message;
+    bool stl_mesh = false;
     if (boost::algorithm::iends_with(input_file, ".stl"))
-        result = load_stl(input_file.c_str(), &model, nullptr, stlFn);
+        result = stl_mesh = load_stl(input_file.c_str(), &model, nullptr, stlFn);
     else if (boost::algorithm::iends_with(input_file, ".oltp"))
-        result = load_stl(input_file.c_str(), &model, nullptr, stlFn,256);
+        result = stl_mesh = load_stl(input_file.c_str(), &model, nullptr, stlFn,256);
     else if (boost::algorithm::iends_with(input_file, ".obj")) {
         ObjInfo                 obj_info;
         ObjParser::MtlData      mtl_data;
@@ -485,7 +503,7 @@ Model Model::read_from_file(const std::string&                                  
         if (temp_stl.empty()) {
             throw Slic3r::RuntimeError(_L("Failed to convert asset to STL via ModelIO."));
         }
-        result = load_stl(temp_stl.c_str(), &model);
+        result = stl_mesh = load_stl(temp_stl.c_str(), &model);
         delete_temp_file(temp_stl);
     }
 #endif
@@ -510,6 +528,8 @@ Model Model::read_from_file(const std::string&                                  
     for (ModelObject *o : model.objects)
         o->input_file = input_file;
 
+    if (! stl_mesh && ! boost::algorithm::iends_with(input_file, ".3mf") && ! boost::algorithm::iends_with(input_file, ".amf"))
+        repair_meshes_on_load(model);
     if (options & LoadStrategy::AddDefaultInstances)
         model.add_default_instances();
 
@@ -2264,6 +2284,7 @@ void ModelObject::convert_units(ModelObjectPtrs& new_objects, ConversionType con
 
             // Perform conversion only if the target "imperial" state is different from the current one.
             // This check supports conversion of "mixed" set of volumes, each with different "imperial" state.
+            vol->nonplanar_facets.assign(volume->nonplanar_facets);
             if (//vol->source.is_converted_from_inches != from_imperial &&
                 (volume_idxs.empty() ||
                  std::find(volume_idxs.begin(), volume_idxs.end(), vol_idx) != volume_idxs.end())) {
@@ -2382,6 +2403,7 @@ void ModelVolume::reset_extra_facets()
     // Texture-displacement paint data has no remap-across-topology-change support yet (see
     // build_texture_displacement()'s documented limitation), so it must be dropped here rather
     // than left referring to a mesh that no longer matches it.
+    this->nonplanar_facets.reset();
     for (int i = 0; i < int(TEXTURE_DISPLACEMENT_MAX_LAYERS); ++i)
         this->texture_displacement_facet(i).reset();
     // Same reasoning for the model's own UV channel: it is indexed by triangle, so against a mesh
@@ -2400,6 +2422,7 @@ std::optional<TriangleSelector::SavedPainting> ModelVolume::save_painting() cons
         sp.mmu              = mmu_segmentation_facets.get_data();
         sp.fuzzy            = fuzzy_skin_facets.get_data();
         sp.painted_modifier = painted_modifier_facets.get_data();
+        sp.nonplanar        = nonplanar_facets.get_data();
         return sp;
     }
 
@@ -2432,6 +2455,7 @@ void ModelVolume::restore_painting(const std::optional<TriangleSelector::SavedPa
     remap_one(saved->seam,      seam_facets);
     remap_one(saved->mmu,       mmu_segmentation_facets);
     remap_one(saved->fuzzy,     fuzzy_skin_facets);
+    remap_one(saved->nonplanar, nonplanar_facets);
     remap_one(saved->painted_modifier, painted_modifier_facets);
 }
 
@@ -2545,6 +2569,7 @@ void ModelObject::split(ModelObjectPtrs* new_objects, const bool remap_paint)
                 COPY_FACETS(seam_facets);
                 COPY_FACETS(mmu_segmentation_facets);
                 COPY_FACETS(fuzzy_skin_facets);
+                COPY_FACETS(nonplanar_facets);
             } else if (saved_painting) {
                 // Geometry changed, attempt to remap them to the new mesh
                 new_vol->restore_painting(saved_painting);
@@ -2824,6 +2849,14 @@ void ModelObject::print_info() const
             cout << "facets_reversed = "    << stats.facets_reversed   << endl;
         if (stats.backwards_edges > 0)
             cout << "backwards_edges = "    << stats.backwards_edges   << endl;
+        if (stats.duplicate_facets > 0)
+            cout << "duplicate_facets = "   << stats.duplicate_facets  << endl;
+        if (stats.nonmanifold_edges > 0)
+            cout << "nonmanifold_edges = "  << stats.nonmanifold_edges << endl;
+        if (stats.holes_filled > 0)
+            cout << "holes_filled = "       << stats.holes_filled      << endl;
+        if (stats.facets_added > 0)
+            cout << "facets_added = "       << stats.facets_added      << endl;
     }
     cout << "number_of_parts =  " << mesh.stats().number_of_parts << endl;
     cout << "volume = "           << mesh.volume()                << endl;
@@ -2879,10 +2912,7 @@ int ModelObject::get_repaired_errors_count(const int vol_idx /*= -1*/) const
     if (vol_idx >= 0)
         return this->volumes[vol_idx]->get_repaired_errors_count();
 
-    const RepairedMeshErrors& stats = get_object_stl_stats().repaired_errors;
-
-    return  stats.degenerate_facets + stats.edges_fixed     + stats.facets_removed +
-            stats.facets_reversed + stats.backwards_edges;
+    return get_object_stl_stats().repaired_errors.count();
 }
 
 bool ModelObject::has_solid_mesh() const
@@ -3123,10 +3153,7 @@ const Polygon& ModelVolume::get_convex_hull_2d(const Transform3d &trafo_instance
 
 int ModelVolume::get_repaired_errors_count() const
 {
-    const RepairedMeshErrors &stats = this->mesh().stats().repaired_errors;
-
-    return  stats.degenerate_facets + stats.edges_fixed     + stats.facets_removed +
-            stats.facets_reversed + stats.backwards_edges;
+    return this->mesh().stats().repaired_errors.count();
 }
 
 const TriangleMesh& ModelVolume::get_convex_hull() const
@@ -3484,6 +3511,10 @@ void Model::setPrintSpeedTable(const DynamicPrintConfig& config, const PrintConf
     //auto& print = wxGetApp().plater()->get_partplate_list().get_current_fff_print();
     //auto print_config = print.config();
     //printSpeedMap.bed_poly.points = get_bed_shape(*(wxGetApp().plater()->config()));
+    setBedPolygon(config, print_config);
+}
+
+void Model::setBedPolygon(const DynamicPrintConfig& config, const PrintConfig& print_config) {
     printSpeedMap.bed_poly.points = get_bed_shape(config);
     // Collision volumes are additive to the legacy bed keep-out. Preserve the
     // established printable-bed polygon so bed-edge and legacy-area brim
@@ -4537,6 +4568,12 @@ bool model_fuzzy_skin_data_changed(const ModelObject &mo, const ModelObject &mo_
         [](const ModelVolume &mv_old, const ModelVolume &mv_new){ return mv_old.fuzzy_skin_facets.timestamp_matches(mv_new.fuzzy_skin_facets); });
 }
 
+bool model_nonplanar_data_changed(const ModelObject &mo, const ModelObject &mo_new)
+{
+    return model_property_changed(mo, mo_new,
+        [](const ModelVolumeType t) { return t == ModelVolumeType::MODEL_PART; },
+        [](const ModelVolume &mv_old, const ModelVolume &mv_new){ return mv_old.nonplanar_facets.timestamp_matches(mv_new.nonplanar_facets); });
+}
 bool model_painted_modifier_data_changed(const ModelObject &mo, const ModelObject &mo_new)
 {
     return model_property_changed(mo, mo_new,

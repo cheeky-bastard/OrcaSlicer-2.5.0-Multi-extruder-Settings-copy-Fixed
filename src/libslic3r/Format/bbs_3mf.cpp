@@ -9,12 +9,14 @@
 #include "../GCode.hpp"
 #include "../Geometry.hpp"
 #include "../GCode/ThumbnailData.hpp"
+#include "../PNGReadWrite.hpp"
 #include "../Semver.hpp"
 
 #include "../I18N.hpp"
 #include "libslic3r/Point.hpp"
 #include "libslic3r/GCode/GCodeProcessor.hpp"
 #include "libslic3r/PrintConfig.hpp"
+#include "libslic3r/Nonplanar/HeadEnvelope.hpp"
 #include "libslic3r/MultiNozzleUtils.hpp"
 #include "libslic3r/TriangleMesh.hpp"
 #include "libslic3r/ObjectID.hpp"
@@ -27,8 +29,15 @@
 
 #include "bbs_3mf.hpp"
 
+#include <atomic>
+#include <filesystem>
+#include <sys/stat.h>
+#ifdef _WIN32
+#include <io.h>
+#endif
 #include <boost/assert/source_location.hpp>
 #include <ios>
+#include <iterator>
 #include <cstring>
 #include <boost/spirit/home/qi/parse.hpp>
 #include <boost/spirit/home/qi/numeric/int.hpp>
@@ -81,6 +90,7 @@
 #include <boost/algorithm/string/predicate.hpp>
 #include <boost/algorithm/string/replace.hpp>
 #include <boost/filesystem/operations.hpp>
+#include <boost/filesystem/path.hpp>
 #include <boost/lexical_cast.hpp>
 #include <boost/nowide/fstream.hpp>
 #include <boost/nowide/cstdio.hpp>
@@ -95,7 +105,6 @@
 #include <boost/thread/mutex.hpp>
 #include <boost/thread/thread.hpp>
 #include <boost/format.hpp>
-#include <openssl/md5.h>
 #include <string>
 #include <vector>
 #include <utility>
@@ -232,6 +241,7 @@ const std::string _3MF_COVER_FILE = "/Auxiliaries/.thumbnails/thumbnail_3mf.png"
 //const std::string MODEL_CONFIG_FILE = "Metadata/Slic3r_PE_model.config";
 const std::string BBS_PRINT_CONFIG_FILE = "Metadata/print_profile.config";
 const std::string BBS_PROJECT_CONFIG_FILE = "Metadata/project_settings.config";
+const std::string NONPLANAR_HEAD_FILE = "Metadata/nonplanar_head.json";
 const std::string BBS_MODEL_CONFIG_FILE = "Metadata/model_settings.config";
 const std::string BBS_MODEL_CONFIG_RELS_FILE = "Metadata/_rels/model_settings.config.rels";
 const std::string SLICE_INFO_CONFIG_FILE = "Metadata/slice_info.config";
@@ -359,6 +369,7 @@ static constexpr const char* IMPORTED_PARTS_HIDDEN_KEY = "orca:imported_parts_hi
 static constexpr const char* INSTANCESCOUNT_ATTR = "instances_count";
 static constexpr const char* CUSTOM_SUPPORTS_ATTR = "paint_supports";
 static constexpr const char* CUSTOM_FUZZY_SKIN_ATTR  = "paint_fuzzy_skin";
+static constexpr const char* NONPLANAR_ATTR  = "paint_nonplanar";
 static constexpr const char* CUSTOM_SEAM_ATTR = "paint_seam";
 static constexpr const char* MMU_SEGMENTATION_ATTR = "paint_color";
 // Texture displacement. One paint mask per layer slot, mirroring paint_color; the layer stack itself is
@@ -835,6 +846,7 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
         }
     };
 
+    static std::string restore_nonplanar_head(mz_zip_archive &archive, const mz_zip_archive_file_stat &stat);
     class _BBS_3MF_Importer : public _BBS_3MF_Base
     {
         typedef std::pair<std::string, int> Id; // BBS: encrypt
@@ -872,6 +884,7 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
             std::vector<std::string> texture_displacement[TEXTURE_DISPLACEMENT_MAX_LAYERS];
             std::vector<std::string> painted_modifier;
             // BBS
+            std::vector<std::string> nonplanar;
             std::vector<std::string> face_properties;
 
             bool empty() { return vertices.empty() || triangles.empty(); }
@@ -893,6 +906,7 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
                 fuzzy_skin.clear();
                 for (std::vector<std::string> &slot : texture_displacement)
                     slot.clear();
+                nonplanar.clear();
                 painted_modifier.clear();
             }
         };
@@ -2005,6 +2019,7 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
         // }
 
         // we then loop again the entries to read other files stored in the archive
+        std::string embedded_head;
         for (mz_uint i = 0; i < num_entries; ++i) {
             if (mz_zip_reader_file_stat(&archive, i, &stat)) {
 
@@ -2058,6 +2073,13 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
                 if (!dont_load_config && boost::algorithm::iequals(name, BBS_PROJECT_CONFIG_FILE)) {
                     // extract slic3r print config file
                     _extract_project_config_from_archive(archive, stat, config, config_substitutions, model);
+                }
+                else if (!dont_load_config && boost::algorithm::iequals(name, NONPLANAR_HEAD_FILE)) {
+                    try {
+                        embedded_head = restore_nonplanar_head(archive, stat);
+                    } catch (const std::exception &err) {
+                        BOOST_LOG_TRIVIAL(warning) << "3MF: cannot restore non-planar head: " << err.what();
+                    }
                 }
                 else if (boost::algorithm::iequals(name, ORCA_CAD_RECIPE_FILE)
                       || boost::algorithm::iequals(name, LEGACY_CAD_RECIPE_FILE)) {
@@ -2151,6 +2173,17 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
             }
         }
 
+        const auto *head_reference = config.option<ConfigOptionString>("nonplanar_head");
+        if (!embedded_head.empty() && head_reference != nullptr && !head_reference->value.empty()) {
+            const std::string reference = head_reference->value;
+            const std::string snapshot = nlohmann::json{
+                { "reference", reference }, { "envelope", nlohmann::json::parse(embedded_head) }
+            }.dump();
+            config.set_key_value("nonplanar_head_snapshot", new ConfigOptionString(snapshot));
+            for (Preset *preset : project_presets)
+                if (preset->type == Preset::TYPE_PRINTER)
+                    preset->config.set_key_value("nonplanar_head_snapshot", new ConfigOptionString(snapshot));
+        }
         lock.close();
 
         if (!m_is_bbl_3mf && !_is_published_3mf()) {
@@ -2810,13 +2843,40 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
     }
 
     //BBS: extract project config from json files
+    static std::string restore_nonplanar_head(mz_zip_archive &archive, const mz_zip_archive_file_stat &stat)
+    {
+        constexpr mz_uint64 max_head_size = 1024 * 1024;
+        if (stat.m_uncomp_size == 0 || stat.m_uncomp_size > max_head_size)
+            throw RuntimeError("Invalid embedded non-planar head size");
+        std::string text(size_t(stat.m_uncomp_size), '\0');
+        if (!mz_zip_reader_extract_to_mem(&archive, stat.m_file_index, text.data(), text.size(), 0))
+            throw RuntimeError("Cannot extract embedded non-planar head");
+        return Nonplanar::save_head_envelope(Nonplanar::load_head_envelope(text));
+    }
+
+    static bool extract_3mf_file(mz_zip_archive &archive, const mz_zip_archive_file_stat &stat, const std::string &path)
+    {
+        if (stat.m_is_directory || !stat.m_is_supported)
+            return false;
+        FILE *file = boost::nowide::fopen(path.c_str(), "wb");
+        if (!file)
+            return false;
+        const bool extracted = mz_zip_reader_extract_to_cfile(&archive, stat.m_file_index, file, 0);
+        if (fclose(file) != 0 || !extracted)
+            return false;
+#ifndef MINIZ_NO_TIME
+        boost::system::error_code ec;
+        boost::filesystem::last_write_time(std::filesystem::u8path(path).native(), stat.m_time, ec);
+#endif
+        return true;
+    }
     void _BBS_3MF_Importer::_extract_project_config_from_archive(mz_zip_archive& archive, const mz_zip_archive_file_stat& stat, DynamicPrintConfig& config, ConfigSubstitutionContext& config_substitutions, Model& model)
     {
         if (stat.m_uncomp_size > 0) {
             const std::string& temp_path = model.get_backup_path();
 
-            std::string dest_file = temp_path + std::string("/") + "_temp_3.config";;
-            mz_bool res = mz_zip_reader_extract_to_file(&archive, stat.m_file_index, dest_file.c_str(), 0);
+            std::string dest_file = temp_path + "/_temp_3.config";
+            const bool res = extract_3mf_file(archive, stat, dest_file);
             BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(", extract  %1% from 3mf %2%, ret %3%\n") % dest_file % stat.m_filename % res;
             if (res == 0) {
                 add_error("Error while extract project config file to file");
@@ -2851,8 +2911,8 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
                 src_file = src_file.substr(found + METADATA_STR_LEN);
             else
                 return;*/
-            std::string dest_file = m_backup_path + std::string("/") + "_temp_2.config";;
-            mz_bool res = mz_zip_reader_extract_to_file(&archive, stat.m_file_index, dest_file.c_str(), 0);
+            std::string dest_file = m_backup_path + "/_temp_2.config";
+            const bool res = extract_3mf_file(archive, stat, dest_file);
             BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(", extract  %1% from 3mf %2%, ret %3%\n") % dest_file % stat.m_filename % res;
             if (res == 0) {
                 add_error("Error while extract auxiliary file to file");
@@ -2950,9 +3010,8 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
                 size_t n = mz_zip_reader_get_extra(&archive, stat.m_file_index, extra.data(), extra.size());
                 dest_file = ZipUnicodePathExtraField::decode(extra.substr(0, n), stat.m_filename);
             }
-            std::string temp_path = model.get_auxiliary_file_temp_path();
-            //aux directory from model
-            boost::filesystem::path dir = boost::filesystem::path(temp_path);
+            const std::string temp_path = model.get_auxiliary_file_temp_path();
+            const boost::filesystem::path dir(temp_path);
             std::size_t found = dest_file.find(AUXILIARY_DIR);
             if (found != std::string::npos)
                 dest_file = dest_file.substr(found + AUXILIARY_STR_LEN);
@@ -2964,16 +3023,9 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
                 return;
             }
 
-            if (dest_file.find('/') != std::string::npos) {
-                boost::filesystem::path src_path = boost::filesystem::path(dest_file);
-                boost::filesystem::path parent_path = src_path.parent_path();
-                std::string temp_path = dir.string() + std::string("/") + parent_path.string();
-                boost::filesystem::path parent_full_path =  boost::filesystem::path(temp_path);
-                if (!boost::filesystem::exists(parent_full_path))
-                    boost::filesystem::create_directories(parent_full_path);
-            }
-            dest_file = dir.string() + std::string("/") + dest_file;
-            mz_bool res = mz_zip_reader_extract_to_file(&archive, stat.m_file_index, dest_file.c_str(), 0);
+            dest_file = temp_path + "/" + dest_file;
+            boost::filesystem::create_directories(boost::filesystem::path(dest_file).parent_path());
+            const bool res = extract_3mf_file(archive, stat, dest_file);
             BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(", extract  %1% from 3mf %2%, ret %3%\n") % dest_file % stat.m_filename % res;
             if (res == 0) {
                 add_error("Error while extract auxiliary file to file");
@@ -2985,9 +3037,9 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
     void _BBS_3MF_Importer::_extract_file_from_archive(mz_zip_archive& archive, const mz_zip_archive_file_stat& stat)
     {
         if (stat.m_uncomp_size > 0) {
-            std::string src_file = decode_path(stat.m_filename);
+            std::string src_file = stat.m_is_utf8 ? stat.m_filename : decode_path(stat.m_filename);
 
-            boost::filesystem::path backup_root(m_backup_path);
+            const boost::filesystem::path backup_root(m_backup_path);
             if (!is_path_within_root(src_file, backup_root)) {
                 BOOST_LOG_TRIVIAL(warning) << __FUNCTION__ << boost::format(", path traversal detected in file: %1%, skipping") % src_file;
                 return;
@@ -2995,8 +3047,8 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
 
             // BBS: use backup path
             //aux directory from model
-            boost::filesystem::path dest_path = boost::filesystem::path(m_backup_path + "/" + src_file);
-            mz_bool res = mz_zip_reader_extract_to_file(&archive, stat.m_file_index, dest_path.string().c_str(), 0);
+            const std::string dest_path = m_backup_path + "/" + src_file;
+            const bool res = extract_3mf_file(archive, stat, dest_path);
             BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(", extract  %1% from 3mf %2%, ret %3%\n") % dest_path % stat.m_filename % res;
             if (res == 0) {
                 add_error("Error while extract file to temp directory");
@@ -4067,6 +4119,7 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
                 }
             m_curr_object->geometry.painted_modifier.push_back(bbs_get_attribute_value_string(attributes, num_attributes, PAINTED_MODIFIER_ATTR));
             // BBS
+            m_curr_object->geometry.nonplanar.push_back(bbs_get_attribute_value_string(attributes, num_attributes, NONPLANAR_ATTR));
             m_curr_object->geometry.face_properties.push_back(bbs_get_attribute_value_string(attributes, num_attributes, FACE_PROPERTY_ATTR));
         }
         return true;
@@ -5046,6 +5099,8 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
     {
         if (!m_load_model) return true;
 
+        if (bbs_get_attribute_value_charptr(attributes, num_attributes, INSTANCEID_ATTR) == nullptr)
+            return true;
         int object_id = bbs_get_attribute_value_int(attributes, num_attributes, OBJECT_ID_ATTR);
         int instance_id = bbs_get_attribute_value_int(attributes, num_attributes, INSTANCEID_ATTR);
 
@@ -5408,12 +5463,14 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
                 volume->seam_facets.reserve(triangles_count);
                 volume->mmu_segmentation_facets.reserve(triangles_count);
                 volume->fuzzy_skin_facets.reserve(triangles_count);
+                volume->nonplanar_facets.reserve(triangles_count);
                 volume->painted_modifier_facets.reserve(triangles_count);
                 for (size_t i=0; i<triangles_count; ++i) {
                     assert(i < sub_object->geometry.custom_supports.size());
                     assert(i < sub_object->geometry.custom_seam.size());
                     assert(i < sub_object->geometry.mmu_segmentation.size());
                     assert(i < sub_object->geometry.fuzzy_skin.size());
+                    assert(i < sub_object->geometry.nonplanar.size());
                     if (! sub_object->geometry.custom_supports[i].empty())
                         volume->supported_facets.set_triangle_from_string(i, sub_object->geometry.custom_supports[i]);
                     if (! sub_object->geometry.custom_seam[i].empty())
@@ -5422,6 +5479,8 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
                         volume->mmu_segmentation_facets.set_triangle_from_string(i, sub_object->geometry.mmu_segmentation[i]);
                     if (!sub_object->geometry.fuzzy_skin[i].empty())
                         volume->fuzzy_skin_facets.set_triangle_from_string(i, sub_object->geometry.fuzzy_skin[i]);
+                    if (!sub_object->geometry.nonplanar[i].empty())
+                        volume->nonplanar_facets.set_triangle_from_string(i, sub_object->geometry.nonplanar[i]);
                     if (!sub_object->geometry.painted_modifier[i].empty())
                         volume->painted_modifier_facets.set_triangle_from_string(i, sub_object->geometry.painted_modifier[i]);
                 }
@@ -5430,6 +5489,7 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
                 volume->mmu_segmentation_facets.shrink_to_fit();
                 volume->mmu_segmentation_facets.touch();
                 volume->fuzzy_skin_facets.shrink_to_fit();
+                volume->nonplanar_facets.shrink_to_fit();
                 volume->fuzzy_skin_facets.touch();
                 for (int slot = 0; slot < int(TEXTURE_DISPLACEMENT_MAX_LAYERS); ++slot) {
                     const std::vector<std::string> &mask = sub_object->geometry.texture_displacement[slot];
@@ -5443,6 +5503,7 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
                     facets.shrink_to_fit();
                     facets.touch();
                 }
+                volume->nonplanar_facets.touch();
                 volume->painted_modifier_facets.shrink_to_fit();
                 volume->painted_modifier_facets.touch();
             }
@@ -5983,6 +6044,7 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
                 }
             current_object->geometry.painted_modifier.push_back(bbs_get_attribute_value_string(attributes, num_attributes, PAINTED_MODIFIER_ATTR));
             // BBS
+            current_object->geometry.nonplanar.push_back(bbs_get_attribute_value_string(attributes, num_attributes, NONPLANAR_ATTR));
             current_object->geometry.face_properties.push_back(bbs_get_attribute_value_string(attributes, num_attributes, FACE_PROPERTY_ATTR));
         }
         return true;
@@ -6323,7 +6385,7 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
 
         bool _add_content_types_file_to_archive(mz_zip_archive& archive);
 
-        bool _add_thumbnail_file_to_archive(mz_zip_archive& archive, const ThumbnailData& thumbnail_data, const char* local_path, int index, bool generate_small_thumbnail = false);
+        bool _add_thumbnail_file_to_archive(mz_zip_archive& archive, const ThumbnailData& thumbnail_data, const char* local_path, int index, bool generate_small_thumbnail = false, bool small_only = false);
         bool _add_calibration_file_to_archive(mz_zip_archive& archive, const ThumbnailData& thumbnail_data, int index);
         bool _add_bbox_file_to_archive(mz_zip_archive& archive, const PlateBBoxData& id_bboxes, int index);
         bool _add_relationships_file_to_archive(mz_zip_archive &                archive,
@@ -6348,7 +6410,7 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
         bool _add_sla_drain_holes_file_to_archive(mz_zip_archive& archive, Model& model);
         bool _add_print_config_file_to_archive(mz_zip_archive& archive, const DynamicPrintConfig &config);
         //BBS: add project config file logic for json format
-        bool _add_project_config_file_to_archive(mz_zip_archive& archive, const DynamicPrintConfig &config, Model& model);
+        bool _add_project_config_file_to_archive(mz_zip_archive& archive, const DynamicPrintConfig &config, const std::vector<Preset*> &project_presets);
         //BBS: add project embedded preset files
         bool _add_project_embedded_presets_to_archive(mz_zip_archive& archive, Model& model, std::vector<Preset*> project_presets);
         bool _add_model_config_file_to_archive(mz_zip_archive& archive, const Model& model, PlateDataPtrs& plate_data_list, const ObjectToObjectDataMap &objects_data, const DynamicPrintConfig& config, int export_plate_idx = -1, bool save_gcode = true, bool use_loaded_id = false);
@@ -6400,17 +6462,19 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
         }
         boost::system::error_code ec;
         std::string filename = store_params.path;
-        boost::filesystem::remove(filename + ".tmp", ec);
+        static std::atomic<unsigned> tmp_counter{0};
+        const std::string filename_tmp = filename + "." + std::to_string(get_current_pid()) + "." + std::to_string(tmp_counter++) + ".tmp";
+        boost::filesystem::remove(filename_tmp, ec);
 
-        bool result = _save_model_to_file(filename + ".tmp", *store_params.model, store_params.plate_data_list, store_params.project_presets, store_params.config,
+        bool result = _save_model_to_file(filename_tmp, *store_params.model, store_params.plate_data_list, store_params.project_presets, store_params.config,
                                           store_params.thumbnail_data, store_params.no_light_thumbnail_data, store_params.top_thumbnail_data, store_params.pick_thumbnail_data,
                                           store_params.proFn,
             store_params.calibration_thumbnail_data, store_params.id_bboxes, store_params.project, store_params.export_plate_idx);
         if (result) {
-            boost::filesystem::rename(filename + ".tmp", filename, ec);
+            boost::filesystem::rename(filename_tmp, filename, ec);
             if (ec) {
                 add_error("Failed to rename file: " + ec.message());
-                boost::filesystem::remove(filename + ".tmp", ec);
+                boost::filesystem::remove(filename_tmp, ec);
                 return false;
             }
             if (!(store_params.strategy & SaveStrategy::Silence))
@@ -6624,6 +6688,7 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
                         return false;
                     }
                     top_thumbnail_status[index] = true;
+                    plate_data_list[index]->top_file = (boost::format(TOP_FILE_FORMAT) % (index + 1)).str();
                 }
 
                 if (pick_thumbnail_data[index]->is_valid())
@@ -6633,6 +6698,7 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
                         return false;
                     }
                     pick_thumbnail_status[index] = true;
+                    plate_data_list[index]->pick_file = (boost::format(PICK_FILE_FORMAT) % (index + 1)).str();
                 }
             }
 
@@ -6724,6 +6790,8 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
                         close_zip_writer(&archive);
                         return false;
                     }
+                    if (index < plate_data_list.size())
+                        plate_data_list[index]->pattern_bbox_file = (boost::format(PATTERN_CONFIG_FILE_FORMAT) % (index + 1)).str();
                 }
             }
         }
@@ -6822,7 +6890,7 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
             if (config != nullptr && !m_minimal_published) {
                 // BBS: change to json format
                 // if (!_add_print_config_file_to_archive(archive, *config)) {
-                if (!_add_project_config_file_to_archive(archive, *config, model)) { return false; }
+                if (!_add_project_config_file_to_archive(archive, *config, project_presets)) { return false; }
             }
 
             // BBS progress point
@@ -6850,23 +6918,7 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
             for (int i = 0; i < plate_data_list.size(); i++) {
                 PlateData *plate_data = plate_data_list[i];
                 if (!plate_data->gcode_file.empty() && plate_data->is_sliced_valid && boost::filesystem::exists(plate_data->gcode_file)) {
-                    unsigned char digest[16];
-                    MD5_CTX       ctx;
-                    MD5_Init(&ctx);
-                    auto                        src_gcode_file = plate_data->gcode_file;
-                    boost::filesystem::ifstream ifs(src_gcode_file, std::ios::binary);
-                    std::string                 buf(64 * 1024, 0);
-                    const std::size_t &         size      = boost::filesystem::file_size(src_gcode_file);
-                    std::size_t                 left_size = size;
-                    while (ifs) {
-                        ifs.read(buf.data(), buf.size());
-                        int read_bytes = ifs.gcount();
-                        MD5_Update(&ctx, (unsigned char *) buf.data(), read_bytes);
-                    }
-                    MD5_Final(digest, &ctx);
-                    char md5_str[33];
-                    for (int j = 0; j < 16; j++) { sprintf(&md5_str[j * 2], "%02X", (unsigned int) digest[j]); }
-                    plate_data->gcode_file_md5 = std::string(md5_str);
+                    bbl_calc_md5(plate_data->gcode_file, plate_data->gcode_file_md5);
                     std::string target_file    = (boost::format("Metadata/plate_%1%.gcode.md5") % (plate_data->plate_index + 1)).str();
                     if (!mz_zip_writer_add_mem(&archive, target_file.c_str(), (const void *) plate_data->gcode_file_md5.c_str(), plate_data->gcode_file_md5.length(),
                                                MZ_DEFAULT_COMPRESSION)) {
@@ -6974,13 +7026,35 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
         auto end = nocomp_exts + sizeof(nocomp_exts) / sizeof(nocomp_exts[0]);
         bool nocomp = std::find_if(nocomp_exts, end, [&path_in_zip](auto & ext) { return boost::algorithm::ends_with(path_in_zip, ext); }) != end;
 #if WRITE_ZIP_LANGUAGE_ENCODING
-        bool result = mz_zip_writer_add_file(&archive, path_in_zip.c_str(), src_file_path.c_str(), NULL, 0, nocomp ? MZ_NO_COMPRESSION : MZ_DEFAULT_LEVEL);
+        const std::string &zip_path = path_in_zip;
+        const std::string extra;
+        const mz_uint flags = nocomp ? MZ_NO_COMPRESSION : MZ_DEFAULT_LEVEL;
 #else
-        std::string native_path = encode_path(path_in_zip.c_str());
-        std::string extra = ZipUnicodePathExtraField::encode(path_in_zip, native_path);
-        bool result = mz_zip_writer_add_file_ex(&archive, native_path.c_str(), src_file_path.c_str(), NULL, 0, nocomp ? MZ_ZIP_FLAG_ASCII_FILENAME : MZ_DEFAULT_COMPRESSION,
-                extra.c_str(), extra.length(), extra.c_str(), extra.length());
+        const std::string zip_path = encode_path(path_in_zip.c_str());
+        const std::string extra = ZipUnicodePathExtraField::encode(path_in_zip, zip_path);
+        const mz_uint flags = nocomp ? MZ_ZIP_FLAG_ASCII_FILENAME : MZ_DEFAULT_COMPRESSION;
 #endif
+        bool result = false;
+        if (FILE *file = boost::nowide::fopen(src_file_path.c_str(), "rb")) {
+#ifdef _WIN32
+            struct _stat64 info;
+            const int stat_status = _fstat64(_fileno(file), &info);
+#else
+            struct stat info;
+            const int stat_status = fstat(fileno(file), &info);
+#endif
+            if (stat_status == 0) {
+#ifndef MINIZ_NO_TIME
+                const MZ_TIME_T modified = info.st_mtime;
+                const MZ_TIME_T *modified_time = &modified;
+#else
+                const MZ_TIME_T *modified_time = nullptr;
+#endif
+                result = mz_zip_writer_add_cfile(&archive, zip_path.c_str(), file, info.st_size, modified_time,
+                    nullptr, 0, flags, extra.data(), extra.size(), extra.data(), extra.size()) && !ferror(file);
+            }
+            result = fclose(file) == 0 && result;
+        }
         if (!result) {
             add_error("Unable to add file " + src_file_path + " to archive");
             BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << ":" <<__LINE__ << boost::format(", Unable to add file %1% to archive %2%\n") % src_file_path % path_in_zip;
@@ -7015,21 +7089,22 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
         return true;
     }
 
-    bool _BBS_3MF_Exporter::_add_thumbnail_file_to_archive(mz_zip_archive& archive, const ThumbnailData& thumbnail_data, const char* local_path, int index, bool generate_small_thumbnail)
+    bool _BBS_3MF_Exporter::_add_thumbnail_file_to_archive(mz_zip_archive& archive, const ThumbnailData& thumbnail_data, const char* local_path, int index, bool generate_small_thumbnail, bool small_only)
     {
         bool res = false;
 
         size_t png_size = 0;
-        void* png_data = tdefl_write_image_to_png_file_in_memory_ex((const void*)thumbnail_data.pixels.data(), thumbnail_data.width, thumbnail_data.height, 4, &png_size, MZ_DEFAULT_COMPRESSION, 1);
+        void* png_data = small_only ? nullptr : tdefl_write_image_to_png_file_in_memory_ex((const void*)thumbnail_data.pixels.data(), thumbnail_data.width, thumbnail_data.height, 4, &png_size, MZ_DEFAULT_COMPRESSION, 1);
         if (png_data != nullptr) {
             std::string thumbnail_name = (boost::format("%1%_%2%.png")%local_path % (index + 1)).str();
             res = mz_zip_writer_add_mem(&archive, thumbnail_name.c_str(), (const void*)png_data, png_size, MZ_NO_COMPRESSION);
             mz_free(png_data);
         }
 
-        if (!res) {
+        if (!res && !small_only) {
             add_error("Unable to add thumbnail file to archive");
             BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << ":" << __LINE__ << boost::format(", Unable to add thumbnail file to archive\n");
+            return false;
         }
 
         if (generate_small_thumbnail && thumbnail_data.is_valid()) {
@@ -7037,36 +7112,26 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
             std::vector<unsigned char> small_pixels;
             small_pixels.resize(PLATE_THUMBNAIL_SMALL_WIDTH * PLATE_THUMBNAIL_SMALL_HEIGHT * 4);
             /* step width and step height */
-            int sw = thumbnail_data.width / PLATE_THUMBNAIL_SMALL_WIDTH;
-            int sh = thumbnail_data.height / PLATE_THUMBNAIL_SMALL_HEIGHT;
-            int clampped_width = sw * PLATE_THUMBNAIL_SMALL_WIDTH;
-            int clampped_height = sh * PLATE_THUMBNAIL_SMALL_HEIGHT;
-
-            for (int i = 0; i < clampped_height; i += sh) {
-                for (int j = 0; j < clampped_width; j += sw) {
-                    int r = 0, g = 0, b = 0, a = 0;
-                    for (int m = 0; m < sh; m++) {
-                        for (int n = 0; n < sw; n++) {
-                            r += (int)thumbnail_data.pixels[4 * ((i + m) * thumbnail_data.width + j + n) + 0];
-                            g += (int)thumbnail_data.pixels[4 * ((i + m) * thumbnail_data.width + j + n) + 1];
-                            b += (int)thumbnail_data.pixels[4 * ((i + m) * thumbnail_data.width + j + n) + 2];
-                            a += (int)thumbnail_data.pixels[4 * ((i + m) * thumbnail_data.width + j + n) + 3];
-                        }
-                    }
-                    r = std::clamp(0, r / sw / sh, 255);
-                    g = std::clamp(0, g / sw / sh, 255);
-                    b = std::clamp(0, b / sw / sh, 255);
-                    a = std::clamp(0, a / sw / sh, 255);
-                    small_pixels[4 * (i / sw * PLATE_THUMBNAIL_SMALL_WIDTH + j / sh) + 0] = (unsigned char)r;
-                    small_pixels[4 * (i / sw * PLATE_THUMBNAIL_SMALL_WIDTH + j / sh) + 1] = (unsigned char)g;
-                    small_pixels[4 * (i / sw * PLATE_THUMBNAIL_SMALL_WIDTH + j / sh) + 2] = (unsigned char)b;
-                    small_pixels[4 * (i / sw * PLATE_THUMBNAIL_SMALL_WIDTH + j / sh) + 3] = (unsigned char)a;
+            for (unsigned y = 0; y < PLATE_THUMBNAIL_SMALL_HEIGHT; ++y)
+                for (unsigned x = 0; x < PLATE_THUMBNAIL_SMALL_WIDTH; ++x) {
+                    const unsigned x0 = x * thumbnail_data.width / PLATE_THUMBNAIL_SMALL_WIDTH;
+                    const unsigned y0 = y * thumbnail_data.height / PLATE_THUMBNAIL_SMALL_HEIGHT;
+                    const unsigned x1 = std::max(x0 + 1, (x + 1) * thumbnail_data.width / PLATE_THUMBNAIL_SMALL_WIDTH);
+                    const unsigned y1 = std::max(y0 + 1, (y + 1) * thumbnail_data.height / PLATE_THUMBNAIL_SMALL_HEIGHT);
+                    for (unsigned c = 0; c < 4; ++c) {
+                        unsigned sum = 0;
+                        for (unsigned sy = y0; sy < y1; ++sy)
+                            for (unsigned sx = x0; sx < x1; ++sx)
+                                sum += thumbnail_data.pixels[4 * (sy * thumbnail_data.width + sx) + c];
+                        small_pixels[4 * (y * PLATE_THUMBNAIL_SMALL_WIDTH + x) + c] =
+                            static_cast<unsigned char>(sum / ((x1 - x0) * (y1 - y0)));
                     //memcpy((void*)&small_pixels[4*(i / sw * PLATE_THUMBNAIL_SMALL_WIDTH + j / sh)], thumbnail_data.pixels.data() + 4*(i * thumbnail_data.width + j), 4);
                 }
             }
+            res = false;
             size_t small_png_size = 0;
             void* small_png_data = tdefl_write_image_to_png_file_in_memory_ex((const void*)small_pixels.data(), PLATE_THUMBNAIL_SMALL_WIDTH, PLATE_THUMBNAIL_SMALL_HEIGHT, 4, &small_png_size, MZ_DEFAULT_COMPRESSION, 1);
-            if (png_data != nullptr) {
+            if (small_png_data != nullptr) {
                 std::string thumbnail_name = (boost::format("%1%_%2%_small.png") % local_path % (index + 1)).str();
                 res = mz_zip_writer_add_mem(&archive, thumbnail_name.c_str(), (const void*)small_png_data, small_png_size, MZ_NO_COMPRESSION);
                 mz_free(small_png_data);
@@ -7440,6 +7505,7 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
                                     && (shared_volume->mmu_segmentation_facets.equals(volume->mmu_segmentation_facets))
                                     && (shared_volume->fuzzy_skin_facets.equals(volume->fuzzy_skin_facets))
                                     && same_texture_paint
+                                    && (shared_volume->nonplanar_facets.equals(volume->nonplanar_facets))
                                     && (shared_volume->painted_modifier_facets.equals(volume->painted_modifier_facets)))
                                 {
                                     auto data = iter->second.first;
@@ -7612,15 +7678,8 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
                 stream << "    <" << COMPONENT_TAG << " p:path=\"" << xml_escape(*ppath) << "\" objectid=\"" << volume_id; // << "\"/>\n";
             if (m_production_ext)
                 stream << "\" " << PUUID_ATTR << "=\"" << hex_wrap<boost::uint32_t>{(boost::uint32_t) (index + (object_data.backup_id << 16))} << COMPONENT_UUID_SUFFIX;
-            const Transform3d &transf = volume->get_matrix();
             stream << "\" " << TRANSFORM_ATTR << "=\"";
-            for (unsigned c = 0; c < 4; ++c) {
-                for (unsigned r = 0; r < 3; ++r) {
-                    stream << transf(r, c);
-                    if (r != 2 || c != 3)
-                        stream << " ";
-                }
-            }
+            add_transformation(stream, volume->get_matrix());
             stream << "\"/>\n";
         }
 
@@ -7880,6 +7939,14 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
                 }
 
                 // BBS
+                std::string nonplanar_painting_data_string = volume->nonplanar_facets.get_triangle_as_string(i);
+                if (!nonplanar_painting_data_string.empty()) {
+                    output_buffer += " ";
+                    output_buffer += NONPLANAR_ATTR;
+                    output_buffer += "=\"";
+                    output_buffer += nonplanar_painting_data_string;
+                    output_buffer += "\"";
+                }
                 if (i < its.properties.size()) {
                     std::string prop_str = its.properties[i].to_string();
                     if (!prop_str.empty()) {
@@ -7912,12 +7979,14 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
 
     void _BBS_3MF_Exporter::add_transformation(std::stringstream &stream, const Transform3d &tr)
     {
+        const std::streamsize precision = stream.precision(std::numeric_limits<double>::max_digits10);
         for (unsigned c = 0; c < 4; ++c) {
             for (unsigned r = 0; r < 3; ++r) {
                 stream << tr(r, c);
                 if (r != 2 || c != 3) stream << " ";
             }
         }
+        stream.precision(precision);
     }
 
     bool _BBS_3MF_Exporter::_add_build_to_model_stream(std::stringstream& stream, const BuildItemsList& build_items) const
@@ -8265,12 +8334,40 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
     }
 
     //BBS: add project config file logic for new json format
-    bool _BBS_3MF_Exporter::_add_project_config_file_to_archive(mz_zip_archive& archive, const DynamicPrintConfig &config, Model& model)
+    bool _BBS_3MF_Exporter::_add_project_config_file_to_archive(mz_zip_archive& archive, const DynamicPrintConfig &config, const std::vector<Preset*> &project_presets)
     {
-        const std::string& temp_path = model.get_backup_path();
-        std::string temp_file = temp_path + std::string("/") + "_temp_1.config";
-        config.save_to_json(temp_file, std::string("project_settings"), std::string("project"), std::string(SLIC3R_VERSION));
-        return _add_file_to_archive(archive, BBS_PROJECT_CONFIG_FILE, temp_file);
+        DynamicPrintConfig project_config(config);
+        const auto *head_id = config.option<ConfigOptionString>("nonplanar_head");
+        for (const Preset *preset : project_presets)
+            if (!head_id && preset->type == Preset::TYPE_PRINTER) {
+                if (const auto *preset_head = preset->config.option<ConfigOptionString>("nonplanar_head"))
+                    head_id = preset_head;
+                break;
+            }
+        if (head_id && !head_id->value.empty()) {
+            project_config.set_key_value("nonplanar_head", new ConfigOptionString(head_id->value));
+            PrintConfig resolved_config;
+            resolved_config.apply(project_config, true);
+            std::string warning;
+            const auto head = Nonplanar::resolve_head_envelope(resolved_config, &warning);
+            if (!warning.empty())
+                BOOST_LOG_TRIVIAL(warning) << "3MF: " << warning;
+            const std::string text = Nonplanar::save_head_envelope(head);
+            if (!mz_zip_writer_add_mem(&archive, NONPLANAR_HEAD_FILE.c_str(), text.data(), text.size(), MZ_DEFAULT_COMPRESSION)) {
+                add_error("Unable to add non-planar head to archive");
+                return false;
+            }
+        } else
+            project_config.erase("nonplanar_head");
+        project_config.erase("nonplanar_head_snapshot");
+        std::ostringstream stream;
+        project_config.save_to_json(stream, "project_settings", "project", SLIC3R_VERSION);
+        const std::string text = stream.str();
+        if (!mz_zip_writer_add_mem(&archive, BBS_PROJECT_CONFIG_FILE.c_str(), text.data(), text.size(), MZ_DEFAULT_LEVEL)) {
+            add_error("Unable to add project config file to archive");
+            return false;
+        }
+        return true;
     }
 
     //BBS: add project embedded preset files
@@ -8682,7 +8779,7 @@ bool _BBS_3MF_Exporter::_add_model_config_file_to_archive(mz_zip_archive& archiv
                             if (use_loaded_id && (inst->loaded_id > 0))
                                 identify_id = inst->loaded_id;
                             else
-                                identify_id = inst->id().id;
+                            identify_id = inst->get_labeled_id();
                         }
                         obj_id = objects_data.find(obj)->second.object_id;
 
@@ -8934,7 +9031,7 @@ bool _BBS_3MF_Exporter::_add_model_config_file_to_archive(mz_zip_archive& archiv
                         if (m_use_loaded_id && (inst->loaded_id > 0))
                             identify_id = inst->loaded_id;
                         else
-                            identify_id = inst->id().id;
+                            identify_id = inst->get_labeled_id();
                         bool skipped = std::find(plate_data->skipped_objects.begin(), plate_data->skipped_objects.end(), identify_id) !=
                                        plate_data->skipped_objects.end();
 
@@ -9159,6 +9256,15 @@ bool _BBS_3MF_Exporter::_add_gcode_file_to_archive(mz_zip_archive& archive, cons
             result = false;
         }
     }
+    for (const PlateData *plate_data : plate_data_list2)
+        if (!plate_data->nonplanar_report.empty()) {
+            const std::string name = (boost::format(NONPLANAR_REPORT_FILE_FORMAT) % (plate_data->plate_index + 1)).str();
+            if (!mz_zip_writer_add_mem(&archive, name.c_str(), plate_data->nonplanar_report.data(), plate_data->nonplanar_report.size(),
+                                       MZ_DEFAULT_COMPRESSION)) {
+                add_error("Unable to add the non-planar report to archive");
+                return false;
+            }
+        }
     return result;
 }
 

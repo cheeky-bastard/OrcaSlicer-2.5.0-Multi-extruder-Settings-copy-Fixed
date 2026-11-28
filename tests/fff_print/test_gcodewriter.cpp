@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdlib>
+#include <fstream>
 #include "libslic3r/PrintConfig.hpp"
 #include "libslic3r/BoundingBox.hpp"
 #include "libslic3r/Point.hpp"
@@ -1721,6 +1722,59 @@ static size_t count_g1(const std::string &gcode)
         if (line.cmd_is("G1")) ++n;
     });
     return n;
+}
+
+TEST_CASE("Custom tool changes restore the planar printing height", "[GCodeWriter][Cooling][MultiFilament][Regression]")
+{
+    const bool relative_lift = GENERATE(false, true);
+    constexpr double layer_height = 0.1;
+    auto config = multifilament_config(2, {
+        { "nozzle_diameter", "0.4,0.4" }, { "printer_extruder_id", "1,2" },
+        { "extruder_offset", "0x0,0x0" }, { "single_extruder_multi_material", "0" },
+        { "filament_map_mode", "Manual" }, { "filament_map", "1,2" },
+        { "gcode_flavor", "klipper" }, { "enable_prime_tower", "0" },
+        { "skirt_loops", "0" }, { "brim_type", "no_brim" },
+        { "layer_height", layer_height }, { "initial_layer_print_height", layer_height },
+        { "outer_wall_filament_id", "1" }, { "inner_wall_filament_id", "2" },
+        { "change_filament_gcode", relative_lift ? "G91\nG1 Z1.5 F600\nG90\nT[next_extruder]\n" : "T[next_extruder]\n" },
+        { "use_relative_e_distances", true },
+    });
+    size_flush_to_nozzles(config);
+    Print print;
+    Model model;
+    init_print({ cube(4.) }, print, model, config);
+    GCodeProcessorResult preview;
+    const std::string gcode = Test::gcode(print, &preview);
+    if (const char *output = std::getenv("ORCA_TEST_TOOLCHANGE_OUTPUT"))
+        std::ofstream(output, std::ios::binary) << gcode;
+
+    std::vector<double> layer_z_by_line;
+    double layer_z = 0.;
+    std::istringstream input(gcode);
+    for (std::string line; std::getline(input, line);) {
+        if (line.rfind(";Z:", 0) == 0) layer_z = std::stod(line.substr(3));
+        layer_z_by_line.push_back(layer_z);
+    }
+    bool needs_z_restore = false;
+    GCodeReader reader;
+    reader.parse_buffer(gcode, [&](GCodeReader &, const GCodeReader::GCodeLine &line) {
+        const std::string command(line.cmd());
+        if (command.size() > 1 && command[0] == 'T') needs_z_restore = true;
+        else if (line.cmd_is("G0") || line.cmd_is("G1") || line.cmd_is("G2") || line.cmd_is("G3")) {
+            if (line.has(Z)) needs_z_restore = false;
+            if (line.has(E) && line.e() > 0. && (line.has(X) || line.has(Y)))
+                CHECK_FALSE(needs_z_restore);
+        }
+    });
+    size_t checked = 0;
+    for (const auto &move : preview.moves)
+        if (move.type == EMoveType::Extrude && move.extrusion_role != erCustom && move.travel_dist > EPSILON) {
+            REQUIRE(move.gcode_id > 0);
+            REQUIRE(move.gcode_id <= layer_z_by_line.size());
+            CHECK_THAT(move.position.z(), Catch::Matchers::WithinAbs(layer_z_by_line[move.gcode_id - 1], 0.002));
+            ++checked;
+        }
+    REQUIRE(checked > 0);
 }
 
 SCENARIO("Axis remap: no lift is commanded through the uninitialised origin", "[GCodeWriter][remap]")

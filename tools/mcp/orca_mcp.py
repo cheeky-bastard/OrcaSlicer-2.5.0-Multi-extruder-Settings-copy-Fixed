@@ -19,7 +19,7 @@ Standard library only. Two halves:
     tools/mcp/orca_mcp.py stop
 
 ``launch`` records the instance (port, token, pid, datadir) in a session file
-(``$ORCA_MCP_SESSION`` or ``~/.cache/orca-mcp/session.json``) that the other commands read.
+(``$ORCA_MCP_SESSION`` or ``~/.cache/orca-nonplanar-mcp/session.json``) that the other commands read.
 
 With ``$ORCA_MCP_CALL_LOG`` set to a file, every tool call appends one JSON line to it,
 ``{"tool", "ms", "ok"}``, to show where a test spends its time.
@@ -102,7 +102,7 @@ def default_datadir(exe=None):
         base = os.path.join(os.path.expanduser("~"), "Library", "Application Support")
     else:
         base = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
-    return os.path.join(base, "OrcaSlicer")
+    return os.path.join(base, "OrcaSlicerNonplanar")
 
 
 class OrcaMcp:
@@ -341,7 +341,7 @@ def vendor_printer(vendor, model, nozzle, filament=None, profiles=PROFILES):
 
 
 def seed_datadir(datadir, printer):
-    """Seed a fresh datadir's OrcaSlicer.conf, and return True; a datadir that has one keeps it, and gets False.
+    """Seed a fresh datadir's OrcaSlicerNonplanar.conf, and return True; a datadir that has one keeps it, and gets False.
 
     A fresh datadir keeps the Orca Cloud login in its own token file (use_encrypted_token_file), not in the
     system's secret store, so the instance starts signed out and never reads the person's login: on macOS
@@ -349,7 +349,7 @@ def seed_datadir(datadir, printer):
     opens WINDOW_SIZE at the top left of the work area: the app trims a saved window to the work area, so one
     placed over the macOS menu bar would open that much shorter."""
     os.makedirs(datadir, exist_ok=True)
-    conf = os.path.join(datadir, "OrcaSlicer.conf")
+    conf = os.path.join(datadir, "OrcaSlicerNonplanar.conf")
     if os.path.exists(conf):
         return False
     x, y = work_area_origin()

@@ -28,6 +28,8 @@
 #include "GCode/ThumbnailData.hpp"
 #include "GCode/GCodeProcessor.hpp"
 #include "MultiMaterialSegmentation.hpp"
+#include "Nonplanar/CurvedTopsSurface.hpp"
+#include "Nonplanar/SlantChoice.hpp"
 #include "BeltBrim.hpp"
 #include "BeltTransform.hpp"
 #include "ObjectID.hpp"
@@ -45,6 +47,7 @@
 #include <math.h>
 #include <optional>
 #include <set>
+#include <unordered_set>
 #include <string>
 #include <tuple>
 #include <unordered_map>
@@ -55,6 +58,8 @@
 
 namespace Slic3r {
 
+class PrintObject;
+namespace Nonplanar { struct RegionMaskCache; ExPolygons nonplanar_region_mask(const PrintObject &, size_t); ExPolygons nonplanar_paint_mask(const PrintObject &, size_t, const ExPolygons &); struct ConformalResult; struct RepairHints; class ClearanceRepair; void stage_cache_prime(Print &); void stage_cache_record(const Print &); struct MultiplanarPlan; class OrientationField; struct OneShotState; class LayerField; }
 class SlicingErrors;
 
 class GCode;
@@ -62,9 +67,14 @@ class Layer;
 class ModelObject;
 class Print;
 class PrintObject;
+struct NonplanarDeferral;
+struct NonplanarPlanMemo;
+struct NonplanarClearanceModel;
+class CurvedTopsAccessError;
 class SupportLayer;
 // BBS
 class TreeSupportData;
+class SupportNeighborFootprints;
 class TreeSupport;
 class ExtrusionLayers;
 namespace MultiNozzleUtils { class NozzleGroupResultBase; class LayeredNozzleGroupResult; }
@@ -122,7 +132,10 @@ enum PrintStep {
 
 enum PrintObjectStep {
     posSlice, posPerimeters,posEstimateCurledExtrusions, posPrepareInfill,
-    posInfill, posIroning, posContouring, posSupportMaterial, posSimplifyPath, posSimplifySupportPath,
+    posInfill, posIroning,
+    posNonplanar,
+    posContouring, posSupportMaterial, posSimplifyPath, posSimplifySupportPath,
+    posNonplanarProjection,
     // BBS
     posDetectOverhangsForLift,
     posSimplifyWall, posSimplifyInfill,
@@ -375,6 +388,13 @@ public:
     ConstSupportLayerPtrsAdaptor support_layers() const { return ConstSupportLayerPtrsAdaptor(&m_support_layers); }
     const Transform3d&           trafo() const          { return m_trafo; }
     // Trafo with the center_offset() applied after the transformation, to center the object in XY before slicing.
+    const NonplanarSurfaces&     nonplanar_surfaces() const { return m_nonplanar_surfaces; }
+    size_t curved_surface_candidates() const { return m_curved_candidates; }
+    const std::vector<CurvedSurfaceDrop> &curved_dropped_surfaces() const { return m_curved_dropped; }
+    size_t curved_surface_count() const { return m_nonplanar_surfaces.size(); }
+    double curved_footprint() const;
+    double curved_upward_area() const { return m_curved_upward_area; }
+    std::pair<double, double> curved_band() const { return m_curved_band; }
     Transform3d                  trafo_centered() const
         { Transform3d t = this->trafo(); t.pretranslate(Vec3d(- unscale<double>(m_center_offset.x()), - unscale<double>(m_center_offset.y()), 0)); return t; }
     // trafo_centered() with the belt pre-slice transforms applied: the frame the layers were sliced in (Layer::slice_z).
@@ -414,6 +434,39 @@ public:
     const AdaptiveInfillField*       adaptive_infill_field(AdaptiveInfillMode mode) const { return m_adaptive_infill_fields[size_t(mode)].get(); }
 
     // BBS
+    TriangleMesh                 object_frame_mesh(double &ground_offset) const;
+    const Nonplanar::ConformalResult& conformal() const;
+    bool auto_z_contouring() const { return m_shared_object ? m_shared_object->auto_z_contouring() : m_auto_z_contouring; }
+    bool sublayer_walls_active() const { return m_sublayer_walls_active; }
+    void set_sublayer_walls_active(bool active) { m_sublayer_walls_active = active; }
+    bool curved_fallback_zaa() const { return m_curved_fallback_zaa; }
+    bool auto_planar_pass() const { return m_auto_planar_pass; }
+    bool auto_floating_demoted() const { return m_auto_floating_demoted; }
+    bool auto_band_demoted() const { return m_auto_band_demoted; }
+    double wall_band(double over = 0.) const;
+    static constexpr double WallBand = 0.004;
+    static constexpr double OneShotWallBand = 0.001;
+    void note_auto_fallback(const std::string &why);
+    const std::string &auto_plain_reason() const { return m_auto_plain_reason; }
+    const std::string &auto_kept_warning() const { return m_auto_kept_warning; }
+    NonplanarMode      requested_nonplanar_mode() const { return m_requested_nonplanar_mode; }
+    const Nonplanar::RepairHints*     nonplanar_repair() const { return m_nonplanar_repair.get(); }
+    const NonplanarDeferral*          wide_tops_plan(size_t &fingerprint) const { fingerprint = m_wide_plan_fingerprint; return m_wide_plan.get(); }
+    static const std::unordered_set<std::string>& gcode_only_options();
+    Nonplanar::OneShotState&          oneshot_state();
+    const Nonplanar::OneShotState*    oneshot_state() const { return m_oneshot.get(); }
+    const std::optional<Nonplanar::SlantChoice>& slant_choice() const { return m_slant; }
+    bool                              auto_support() const { return m_auto_support; }
+    bool                              auto_support_applied() const { return m_auto_support_applied; }
+    SupportNecessaryType              auto_support_need() const { return m_auto_support_need; }
+    SupportMaterialStyle              auto_support_style() const { return m_auto_support_style; }
+    double                            auto_support_volume() const { return m_auto_support_volume; }
+    bool                              oneshot_support() const;
+    SupportMaterialStyle              tree_default_style() const;
+    void                              set_field_floating_mm(double mm) { m_field_floating_mm = mm; }
+    const std::string                &native_summary() const { return m_native_summary; }
+    void                              set_native_summary(std::string s) { m_native_summary = std::move(s); }
+    bool has_conformal_support() const;
     void generate_support_preview();
     const std::vector<VolumeSlices>& firstLayerObjSlice() const { return firstLayerObjSliceByVolume; }
     std::vector<VolumeSlices>& firstLayerObjSliceMod() { return firstLayerObjSliceByVolume; }
@@ -457,6 +510,8 @@ public:
     size_t 			total_layer_count() const { return this->layer_count() + this->support_layer_count(); }
     size_t 			layer_count() const { return m_layers.size(); }
     void 			clear_layers();
+    void schedule_nonplanar_feature_tools();
+    void restore_nonplanar_feature_layers();
     const Layer* 	get_layer(int idx) const { return m_layers[idx]; }
     Layer* 			get_layer(int idx) 		 { return m_layers[idx]; }
     // Get a layer exactly at print_z.
@@ -516,6 +571,7 @@ public:
     bool                        has_raft()              const { return has_raft(m_config); }
     bool                        has_support_material()  const { return has_support_material(m_config); }
     // Checks if the model object is painted using the multi-material painting gizmo.
+    Polygons                    support_neighbor_footprint(coordf_t bottom_z, coordf_t top_z, coord_t gap_xy) const;
     bool                        is_mm_painted()         const { return this->model_object()->is_mm_painted(); }
     // Checks if the model object is painted using the fuzzy skin painting gizmo.
     bool                        is_fuzzy_skin_painted() const { return this->model_object()->is_fuzzy_skin_painted(); }
@@ -561,6 +617,12 @@ public:
     // to be called from Print only.
     friend class Print;
 
+    friend class Nonplanar::ClearanceRepair;
+    friend NonplanarDeferral plan_nonplanar_deferral_reusing(const PrintObject &, const NonplanarClearanceModel &, size_t);
+    friend void Nonplanar::stage_cache_prime(Print &);
+    friend void Nonplanar::stage_cache_record(const Print &);
+    friend ExPolygons Nonplanar::nonplanar_region_mask(const PrintObject &, size_t);
+    friend ExPolygons Nonplanar::nonplanar_paint_mask(const PrintObject &, size_t, const ExPolygons &);
 	PrintObject(Print* print, ModelObject* model_object, const Transform3d& trafo, PrintInstances&& instances);
 	~PrintObject();
 
@@ -578,18 +640,20 @@ public:
     // If ! m_slicing_params.valid, recalculate.
     void                    update_slicing_parameters();
 
-    static PrintObjectConfig object_config_from_model_object(const PrintObjectConfig &default_object_config, const ModelObject &object, size_t num_extruders, std::vector<int>& variant_index);
+    static PrintObjectConfig object_config_from_model_object(const PrintObjectConfig &default_object_config, const ModelObject &object, size_t num_extruders, std::vector<int>& variant_index,
+                                                             const PrintConfig *printer = nullptr);
 
 private:
     void make_perimeters();
     void prepare_infill();
     void infill();
     void ironing();
+    void nonplanar_shells();
     bool need_z_contouring() const;
     void contour_z();
     // with_belt_brim = false leaves the belt brim to generate_belt_brim(), for a
     // caller that runs the support step of several objects in parallel.
-    void generate_support_material(bool with_belt_brim = true);
+    void generate_support_material(bool with_belt_brim = true, const SupportNeighborFootprints *neighbors = nullptr);
     // The belt brim keeps clear of every object's layers and support layers, so
     // it has to run after all support steps finished.  A no-op unless a support
     // step left it pending.
@@ -612,6 +676,11 @@ private:
     // Belt mode: shift the sliced layer grid (layer print_z and the belt floor
     // clipping shift) by delta, used by Print::_align_belt_purge_layers() to
     // snap the purge prism's layers onto the printed objects' layer grid.
+    bool check_nonplanar_collisions(NonplanarSurface &surface);
+    void find_nonplanar_surfaces();
+    void detect_nonplanar_surfaces();
+    void project_nonplanar_surfaces();
+    void plan_wide_tops();
     void belt_shift_layer_grid(double delta);
     // Belt mode: remove layers above z (cancel the purge prism past the last
     // toolchange). Returns how many layers were dropped.
@@ -652,13 +721,19 @@ private:
 
     // Has any support (not counting the raft).
     void detect_surfaces_type();
+    void detect_surfaces_type_nonplanar();
     void process_external_surfaces();
     void discover_vertical_shells();
+    void discover_vertical_shells_nonplanar();
     void bridge_over_infill();
     void clip_fill_surfaces();
     void discover_horizontal_shells();
+    void apply_wave_overhang_floor_layer_authority();
+    void apply_wave_overhang_bridge_suppression();
+    void tag_wave_overhang_perimeters();
     void combine_infill();
     void _generate_support_material();
+    void trim_support_paths_by_neighbors(const SupportNeighborFootprints &neighbors);
     FillAdaptive::RegionOctrees prepare_adaptive_infill_data(
         const std::vector<std::pair<const Surface*, const Layer*>>& surfaces_w_layer) const;
     FillLightning::GeneratorPtr prepare_lightning_infill_data();
@@ -684,7 +759,12 @@ private:
     PrintObjectRegions                     *m_shared_regions { nullptr };
 
     SlicingParameters                       m_slicing_params;
+    std::shared_ptr<Nonplanar::RegionMaskCache> m_nonplanar_region_cache;
     LayerPtrs                               m_layers;
+    // Additional execution layers belong to m_layers; the original stack is
+    // retained so invalidation can restore the slicing input before regenerating.
+    LayerPtrs                               m_nonplanar_feature_base_layers;
+    LayerPtrs                               m_nonplanar_feature_layers;
     LayerPtrs                               m_belt_truncated_layers;
     // Fills removed by belt_drop_unclaimed_fills(), owned by this vector until
     // restored or until clear_layers() deletes them. An entity is in exactly one
@@ -700,6 +780,7 @@ private:
     // Belt brim, generated in posSupportMaterial by BeltBrim.cpp.  Object-local
     // slicing frame, one entry per object layer plus a prologue of brim-only
     // bands that print below the object's first layer.
+    const SupportNeighborFootprints          *m_support_neighbors = nullptr;
     std::vector<ExtrusionEntityCollection>  m_belt_brim_by_layer;
     std::vector<ExPolygons>                 m_belt_brim_areas_by_layer;
     std::vector<BeltBrimBand>               m_belt_brim_prologue;
@@ -708,8 +789,55 @@ private:
 
     // this is set to true when LayerRegion->slices is split in top/internal/bottom
     // so that next call to make_perimeters() performs a union() before computing loops
+    bool m_auto_z_contouring = false;
+    bool m_auto_planar_pass = false;
+    bool m_auto_floating_demoted = false;
+    bool m_auto_floating_planar  = false;
+    double m_auto_curved_floating = -1.;
+    bool m_auto_band_demoted     = false;
+    bool m_auto_planar_exact     = false;
+    bool m_auto_planar      = false;
+    std::string m_auto_plain_reason;
+    std::string m_auto_kept_warning;
+    std::vector<double> m_auto_planar_top_acceleration;
+    NonplanarMode       m_requested_nonplanar_mode = NonplanarMode::Off;
+    bool                 m_auto_support = false;
+    bool                 m_auto_support_applied = false;
+    SupportNecessaryType m_auto_support_need = NoNeedSupp;
+    SupportType          m_auto_support_type{};
+    SupportMaterialStyle m_auto_support_style{};
+    bool                 m_field_zonly = false;
+    double               m_planar_floating_mm = -1.;
+    double               m_field_floating_mm  = -1.;
+    bool                 m_oneshot_offer_support = false;
+    SupportType          m_oneshot_offer_type{};
+    SupportMaterialStyle m_oneshot_offer_style{};
+    bool                 m_auto_support_critical = false;
+    double               m_auto_support_volume   = 0.;
+    std::unique_ptr<Nonplanar::ConformalResult> m_conformal;
+    std::shared_ptr<Nonplanar::RepairHints>     m_nonplanar_repair;
+    std::shared_ptr<const NonplanarDeferral>    m_wide_plan;
+    size_t                                      m_wide_plan_fingerprint = 0;
+    mutable std::shared_ptr<const NonplanarPlanMemo> m_tops_plan_memo;
+    std::string                                 m_stage_cache_key;
+    std::shared_ptr<Nonplanar::OneShotState>    m_oneshot;
+    std::shared_ptr<const Nonplanar::MultiplanarPlan> m_multiplanar;
+    std::shared_ptr<const Nonplanar::OrientationField> m_field;
+    std::shared_ptr<const Nonplanar::LayerField>       m_native_field;
+    std::optional<Nonplanar::SlantChoice>              m_slant;
+    std::string                                        m_native_summary;
     bool                    				m_typed_slices = false;
 
+    NonplanarSurfaces                       m_nonplanar_surfaces;
+    std::set<int>                          m_curved_planar_surfaces;
+    std::vector<CurvedSurfaceDrop>         m_curved_dropped;
+    void                                   drop_curved_planar_surfaces();
+    bool                                   m_sublayer_walls_active = false;
+    bool                                   m_curved_fallback_zaa = false;
+    bool                                   m_curved_fallback_off = false;
+    size_t                                 m_curved_candidates = 0;
+    double                                 m_curved_upward_area = 0.;
+    std::pair<double, double>              m_curved_band;
     FillAdaptive::RegionOctrees             m_adaptive_fill_octrees;
     std::vector<BoundingBox>                m_separated_body_bboxes;
     FillLightning::GeneratorPtr m_lightning_generator;
@@ -1092,7 +1220,9 @@ public:
     void                process(long long *time_cost_with_cache = nullptr, bool use_cache = false) override;
     // Exports G-code into a file name based on the path_template, returns the file path of the generated G-code file.
     // If preview_data is not null, the preview_data is filled in for the G-code visualization (not used by the command line Slic3r).
-    std::string         export_gcode(const std::string& path_template, GCodeProcessorResult* result, ThumbnailsGeneratorCallback thumbnail_cb = nullptr);
+    std::string         export_gcode(const std::string& path_template, GCodeProcessorResult* result, ThumbnailsGeneratorCallback thumbnail_cb = nullptr,
+                                    bool retain_raw_positions = false);
+    void                plan_curved_tops();
     //return 0 means successful
     int                 export_cached_data(const std::string& dir_path, bool with_space=false) override;
     int                 load_cached_data(const std::string& directory) override;
@@ -1500,6 +1630,10 @@ private:
     bool                has_tpu_filament() const;
     bool                invalidate_state_by_config_options(const ConfigOptionResolver &new_config, const std::vector<t_config_option_key> &opt_keys);
 
+public:
+    static const std::unordered_set<std::string> &gcode_only_options();
+private:
+    bool                drop_unreachable_curved_tops(const CurvedTopsAccessError &error, std::map<size_t, std::vector<std::string>> &warnings);
     void                _make_skirt();
     void                _make_wipe_tower();
     // Belt mode: route filament-change purging into the belt purge prism
@@ -1629,8 +1763,11 @@ private:
     bool m_need_check_multi_filaments_compatibility{true};
 
     // To allow GCode to set the Print's GCodeExport step status.
+    Nonplanar::ClearanceRepair *m_clearance_repair{ nullptr };
     friend class GCode;
     // Allow PrintObject to access m_mutex and m_cancel_callback.
+    friend void Nonplanar::stage_cache_prime(Print &);
+    friend class Nonplanar::ClearanceRepair;
     friend class PrintObject;
 
 public:

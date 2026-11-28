@@ -1,0 +1,38 @@
+[
+  {
+    "component": "openssl-3.5.9",
+    "file": "openssl-3.5.9/LICENSE.txt",
+    "source": "https://github.com/openssl/openssl/tree/openssl-3.5.9",
+    "sha256": "7d5450cb2d142651b8afa315b5f238efc805dad827d91ba367d8516bc9d49e7a"
+  },
+  {
+    "component": "curl-8.23.0",
+    "file": "curl-8.23.0/COPYING",
+    "source": "https://github.com/curl/curl/tree/curl-8_23_0",
+    "sha256": "82f2f4427d6545ee5aaac4f0b80428da6cc8ba41c2cf5da3a03680ec327b9681"
+  },
+  {
+    "component": "python-3.12.13",
+    "file": "python-3.12.13/LICENSE",
+    "source": "https://github.com/python/cpython/tree/v3.12.13",
+    "sha256": "3b2f81fe21d181c499c59a256c8e1968455d6689d269aa85373bfb6af41da3bf"
+  },
+  {
+    "component": "libdatachannel-0.24.5",
+    "file": "libdatachannel-0.24.5/LICENSE",
+    "source": "https://github.com/paullouisageneau/libdatachannel/tree/v0.24.5",
+    "sha256": "cde215e5b42363eb28ca2462c4558ff4807b38f383c537624c31e44657ac58f4"
+  },
+  {
+    "component": "wxwidgets-3.3.2",
+    "file": "wxwidgets-3.3.2/licence.txt",
+    "source": "https://github.com/OrcaSlicer/Orca-deps-wxWidgets/tree/89844cb1f80b17a5916d5274cd88317cac3e2a3c",
+    "sha256": "c12f58596666f32e470f9fff4bf01175daf0d2302e0ad642d11a5cb688e8a50e"
+  },
+  {
+    "component": "wxwidgets-3.3.2",
+    "file": "wxwidgets-3.3.2/lgpl.txt",
+    "source": "https://github.com/OrcaSlicer/Orca-deps-wxWidgets/tree/89844cb1f80b17a5916d5274cd88317cac3e2a3c",
+    "sha256": "5010be84a0c434909573a905e43268ac93fa01bba4c9feaa73275384c88f59dd"
+  }
+]

@@ -1,5 +1,12 @@
+#include <nlohmann/json.hpp>
+#include <boost/nowide/fstream.hpp>
+#include <system_error>
+#include <filesystem>
 //#include "slic3r/Utils/Serial.hpp"
 #include "Tab.hpp"
+#include "libslic3r/Nonplanar/Enabled.hpp"
+#include "ProcessSettingsSync.hpp"
+#include "libslic3r/ProcessSettings.hpp"
 #include "PresetHints.hpp"
 #include "libslic3r/IMEXHelpers.hpp"
 #include "libslic3r/PresetBundle.hpp"
@@ -565,7 +572,12 @@ void Tab::create_preset_tab()
         m_extruder_sync_box->SetToolTip(_L("Synchronization of different extruder drives or nozzle volume types is not supported."));
         m_extruder_sync = nullptr;
         add_scaled_button(m_extruder_sync_box, &m_extruder_sync, "extruder_sync");
-        m_extruder_sync->SetToolTip(_L("Synchronize the modification of parameters to the corresponding parameters of another extruder."));
+        if (m_type == Preset::TYPE_PRINT || m_type >= Preset::TYPE_COUNT) {
+            const wxString tooltip = _L("Copy differing print settings from the selected tool across all process pages.");
+            m_extruder_sync->SetToolTip(tooltip);
+            m_extruder_sync_box->SetToolTip(tooltip);
+        } else
+            m_extruder_sync->SetToolTip(_L("Synchronize the modification of parameters to the corresponding parameters of another extruder."));
         m_extruder_sync->Bind(wxEVT_BUTTON, [this](auto &evt) {
             evt.Skip();
             sync_excluder();
@@ -2110,6 +2122,23 @@ static void update_all_extruder_variants(int extruder_idx = -1)
 
 void Tab::on_value_change(const std::string& opt_key, const boost::any& value)
 {
+    if (opt_key == "nonplanar_enabled" && Nonplanar::enabled(*m_config) &&
+        m_config->opt_enum<NonplanarMode>("nonplanar_mode") == NonplanarMode::Off) {
+        m_config->set_key_value("nonplanar_mode", new ConfigOptionEnum<NonplanarMode>(NonplanarMode::Auto));
+        if (Field *field = get_field("nonplanar_mode"))
+            field->set_value(static_cast<int>(NonplanarMode::Auto), false);
+        update_dirty();
+    }
+
+    if (opt_key == "nonplanar_enabled" && Nonplanar::enabled(*m_config) && m_config->opt_string("nonplanar_head").empty()) {
+        const auto *printer_head = m_preset_bundle->printers.get_edited_preset().config.option<ConfigOptionString>("nonplanar_head");
+        const std::string head = printer_head != nullptr && !printer_head->value.empty() ? printer_head->value : "generic-conservative";
+        m_config->set_key_value("nonplanar_head", new ConfigOptionString(head));
+        if (Field *field = get_field("nonplanar_head"))
+            field->set_value(wxString::FromUTF8(head), false);
+        update_dirty();
+    }
+
     // Orca:
     // TODO: Move filament-specific checks to TabFilament::on_value_change()
     // TODO: Move printer-specific checks to TabPrinter::on_value_change()
@@ -2164,6 +2193,9 @@ void Tab::on_value_change(const std::string& opt_key, const boost::any& value)
                 overrides_field->set_value(boost::any(m_config->opt_string(overrides_key)), false);
         }
     }
+
+    if (opt_key == "share_process_settings" && m_type == Preset::TYPE_PRINT)
+        update_extruder_variants(-1, true);
 
     if (opt_key == "gcode_flavor" && m_type == Preset::TYPE_PRINTER) {
         if (auto printer_tab = dynamic_cast<TabPrinter*>(this))
@@ -2641,6 +2673,8 @@ void Tab::on_value_change(const std::string& opt_key, const boost::any& value)
     }
 
     update();
+    if (opt_key == "nonplanar_enabled")
+        update_visibility();
     if(m_active_page)
         m_active_page->update_visibility(m_mode, true);
     m_page_view->GetParent()->Layout();
@@ -3012,6 +3046,117 @@ void Tab::update_frequently_changed_parameters()
 }
 
 //BBS: BBS new parameter list
+// Keep the process-page layout and its visibility rules together. These are native
+// Orca option groups; option keys and stored profile values stay unchanged.
+enum class NonplanarSettingsScope { Any, Tops, Morph, Slant, Conformal, Shells, Multiplanar, Field, Rotary };
+
+struct NonplanarSettingsSection {
+    const char *title;
+    NonplanarSettingsScope scope;
+    std::vector<std::string> keys;
+};
+
+static const std::vector<NonplanarSettingsSection> &nonplanar_settings_sections()
+{
+    static const std::vector<NonplanarSettingsSection> sections {
+        {L("Slicing method"), NonplanarSettingsScope::Any, {
+            "nonplanar_mode", "nonplanar_region_source", "nonplanar_kinematics", "nonplanar_deform"}},
+        {L("Curved tops"), NonplanarSettingsScope::Tops, {
+            "nonplanar_curved_top_layers"}},
+        {L("Smooth morph"), NonplanarSettingsScope::Morph, {"nonplanar_morph_layers"}},
+        {L("Slanted layers"), NonplanarSettingsScope::Slant, {
+            "nonplanar_slant_angle", "nonplanar_slant_direction", "nonplanar_slant_start_height", "nonplanar_slant_morph_layers"}},
+        {L("Conformal layers"), NonplanarSettingsScope::Conformal, {
+            "nonplanar_conformal_ramp_layers", "nonplanar_conformal_rounding", "nonplanar_conformal_fallback_angle"}},
+        {L("Head clearance"), NonplanarSettingsScope::Any, {
+            "nonplanar_head", "nonplanar_ignore_duct", "nonplanar_collision_tolerance", "nonplanar_duct_graze_limit",
+            "nonplanar_curved_max_angle", "nonplanar_collision_check", "nonplanar_repair_iterations"}},
+        {L("Surface finish"), NonplanarSettingsScope::Any, {
+            "nonplanar_top_direction", "nonplanar_sublayer_walls", "nonplanar_top_order", "nonplanar_curved_min_area", "nonplanar_continuous_top", "nonplanar_ironing",
+            "top_texture", "top_texture_depth", "top_texture_pitch"}},
+        {L("Flow, speed and cooling"), NonplanarSettingsScope::Any, {
+            "nonplanar_top_finish_flow", "nonplanar_curved_shell_flow", "nonplanar_curved_shell_speed", "nonplanar_tilt_flow",
+            "nonplanar_flow_mod", "nonplanar_top_speed_factor", "nonplanar_top_fan_boost", "nonplanar_road_cooling",
+            "nonplanar_fallback_top_acceleration", "nonplanar_raised_top_acceleration"}},
+        {L("Curved shells"), NonplanarSettingsScope::Shells, {
+            "nonplanar_top_shells", "nonplanar_bottom_shells", "nonplanar_shell_layer_height", "nonplanar_max_slope",
+            "nonplanar_max_surface_error", "nonplanar_min_patch_area", "nonplanar_top_pattern", "nonplanar_surface_spacing",
+            "nonplanar_spiral_top", "nonplanar_infill_depth", "nonplanar_strength_roads", "nonplanar_adaptive_bands",
+            "nonplanar_steep_skin"}},
+        {L("Wave layers"), NonplanarSettingsScope::Any, {
+            "nonplanar_wave", "nonplanar_wave_pattern", "nonplanar_wave_amplitude", "nonplanar_wave_wavelength", "nonplanar_wave_direction"}},
+        {L("Wave overhangs"), NonplanarSettingsScope::Any, {
+            "wave_overhangs", "wave_overhang_pattern", "wave_overhang_outer_perimeters", "wave_overhang_perimeter_overlap",
+            "wave_overhang_minimum_width", "wave_overhang_line_spacing", "wave_overhang_spacing_mode",
+            "wave_overhang_flow_mm3_per_mm", "wave_overhang_print_speed", "wave_overhang_perimeter_speed",
+            "wave_overhang_min_angle", "wave_overhang_seam_mode", "wave_overhang_min_length",
+            "wave_overhang_max_iterations", "wave_overhang_min_new_area"}},
+        {L("Wave overhang floor"), NonplanarSettingsScope::Any, {
+            "wave_overhang_floor_layers", "wave_overhang_floor_use_hilbert", "wave_overhang_floor_hilbert_layers",
+            "wave_overhang_floor_hilbert_density", "wave_overhang_floor_print_speed", "wave_overhang_floor_perimeter_speed",
+            "wave_overhang_floor_speed_ramp"}},
+        {L("Wave overhang corners"), NonplanarSettingsScope::Any, {
+            "wave_overhang_corner_taper_enable", "wave_overhang_line_spacing_corner", "wave_overhang_corner_taper_distance",
+            "wave_overhang_corner_angle_threshold"}},
+        {L("Non-planar support and bridges"), NonplanarSettingsScope::Any, {
+            "nonplanar_auto_support", "nonplanar_support_interface", "nonplanar_overhangs", "nonplanar_bridges"}},
+        {L("Multiplanar routing"), NonplanarSettingsScope::Multiplanar, {
+            "multiplanar_max_planes", "multiplanar_overhang_threshold"}},
+        {L("External field"), NonplanarSettingsScope::Field, {"nonplanar_field_file"}},
+        {L("Rotary axes"), NonplanarSettingsScope::Rotary, {
+            "rotary_axis_limits", "rotary_axis_continuous", "rotary_max_speed", "rotary_axis_home", "rotary_axis_reversed",
+            "rotary_pivot", "rotary_tool_mount", "rotary_tool_length", "rotary_table_height", "rotary_linear_moves_table",
+            "rotary_firmware_rtcp", "rotary_inverse_time_feed", "nonplanar_max_tilt"}},
+        {L("Advanced non-planar"), NonplanarSettingsScope::Any, {
+            "nonplanar_fallback", "nonplanar_full_conformal_max_thickness", "nonplanar_surface_resolution",
+            "nonplanar_max_patch_height", "nonplanar_segment_rate", "nonplanar_oneshot_routes", "nonplanar_oneshot_fan_step",
+            "nonplanar_atom_toolpath"}}
+    };
+    return sections;
+}
+
+static bool nonplanar_section_visible(NonplanarSettingsScope scope, const DynamicPrintConfig &config)
+{
+    const auto mode = config.opt_enum<NonplanarMode>("nonplanar_mode");
+    const bool rotary = config.opt_enum<RotaryLayout>("nonplanar_kinematics") != RotaryLayout::None;
+    switch (scope) {
+    case NonplanarSettingsScope::Tops:
+        return !rotary && (mode == NonplanarMode::Auto || mode == NonplanarMode::NonplanarTop ||
+                           mode == NonplanarMode::SmoothMorph || mode == NonplanarMode::ConformalLayers);
+    case NonplanarSettingsScope::Morph:
+        return !rotary && (mode == NonplanarMode::Auto || mode == NonplanarMode::SmoothMorph);
+    case NonplanarSettingsScope::Slant: return mode == NonplanarMode::Slant;
+    case NonplanarSettingsScope::Conformal: return mode == NonplanarMode::ConformalLayers;
+    case NonplanarSettingsScope::Shells:
+        return rotary || mode == NonplanarMode::Manual || mode == NonplanarMode::CurvedTops;
+    case NonplanarSettingsScope::Multiplanar:
+        return mode == NonplanarMode::Multiplanar || mode == NonplanarMode::Field || mode == NonplanarMode::OneShot;
+    case NonplanarSettingsScope::Field: return mode == NonplanarMode::Field;
+    case NonplanarSettingsScope::Rotary: return rotary;
+    default: return true;
+    }
+}
+
+static bool nonplanar_setting_visible(const std::string &key, const DynamicPrintConfig &config)
+{
+    if (key == "nonplanar_deform" || key == "nonplanar_tilt_flow" || key == "nonplanar_full_conformal_max_thickness")
+        return config.opt_enum<RotaryLayout>("nonplanar_kinematics") != RotaryLayout::None;
+    if (key.compare(0, 15, "nonplanar_wave_") == 0)
+        return config.opt_enum<NonplanarWave>("nonplanar_wave") != NonplanarWave::Off;
+    if (key == "top_texture_depth" || key == "top_texture_pitch")
+        return config.opt_enum<TopTexture>("top_texture") != TopTexture::None;
+    if (key.compare(0, 14, "wave_overhang_") == 0) {
+        if (!config.opt_bool("wave_overhangs"))
+            return false;
+        if (key == "wave_overhang_floor_hilbert_layers" || key == "wave_overhang_floor_hilbert_density")
+            return config.opt_bool("wave_overhang_floor_use_hilbert");
+        if (key == "wave_overhang_line_spacing_corner" || key == "wave_overhang_corner_taper_distance" ||
+            key == "wave_overhang_corner_angle_threshold")
+            return config.opt_bool("wave_overhang_corner_taper_enable");
+    }
+    return true;
+}
+
 void TabPrint::build()
 {
     if (m_presets == nullptr)
@@ -3479,6 +3624,7 @@ void TabPrint::build()
         optgroup->append_single_option_line("brim_ears_outer_only", "others_settings_brim#brim-ears-outer-only");
 
         optgroup = page->new_optgroup(L("Special mode"), L"param_special");
+        optgroup->append_single_option_line("nonplanar_enabled");
         optgroup->append_single_option_line("slicing_mode", "others_settings_special_mode#slicing-mode");
         optgroup->append_single_option_line("print_sequence", "others_settings_special_mode#print-sequence");
         optgroup->append_single_option_line("print_order", "others_settings_special_mode#intra-layer-order");
@@ -3504,6 +3650,11 @@ void TabPrint::build()
         optgroup->append_single_option_line("fuzzy_skin_ripple_offset", "others_settings_fuzzy_skin#ripple-offset");
         optgroup->append_single_option_line("fuzzy_skin_layers_between_ripple_offset", "others_settings_fuzzy_skin#layers-between-ripple-offset");
         optgroup->append_single_option_line("fuzzy_skin_first_layer", "others_settings_fuzzy_skin#apply-fuzzy-skin-to-first-layer");
+
+        if (m_type == Preset::TYPE_PRINT) {
+            optgroup = page->new_optgroup(L("Tool settings"), L"param_multi_material");
+            optgroup->append_single_option_line("share_process_settings");
+        }
 
         optgroup = page->new_optgroup(L("G-code output"), L"param_gcode");
         optgroup->append_single_option_line("reduce_infill_retraction", "others_settings_g_code_output#reduce-infill-retraction");
@@ -3555,6 +3706,68 @@ void TabPrint::build()
         option.opt.height = 25;//250;
         optgroup->append_single_option_line(option, "others_settings_notes");
 
+    page = add_options_page(L("Non-planar"), "param_special");
+    const std::map<std::string, std::vector<std::string>> axis_labels {
+        {"nonplanar_tilt_flow", {L("Curved top flow at 0°"), L("Curved top flow at 10°"), L("Curved top flow at 20°"), L("Curved top flow at 30°"), L("Curved top flow at 40°")}},
+        {"rotary_axis_limits", {L("First rotary axis minimum"), L("First rotary axis maximum"), L("Second rotary axis minimum"), L("Second rotary axis maximum")}},
+        {"rotary_axis_continuous", {L("First rotary axis continuous"), L("Second rotary axis continuous")}},
+        {"rotary_max_speed", {L("First rotary axis maximum speed"), L("Second rotary axis maximum speed")}},
+        {"rotary_axis_home", {L("First rotary axis home angle"), L("Second rotary axis home angle")}},
+        {"rotary_axis_reversed", {L("Reverse first rotary axis"), L("Reverse second rotary axis")}},
+        {"rotary_pivot", {L("Rotary pivot X"), L("Rotary pivot Y"), L("Rotary pivot Z")}},
+        {"rotary_tool_mount", {L("Tool mount X"), L("Tool mount Y"), L("Tool mount Z")}},
+        {"rotary_linear_moves_table", {L("Table-frame X moves"), L("Table-frame Y moves"), L("Table-frame Z moves")}}
+    };
+
+    std::set<std::string> grouped_keys;
+    auto append_nonplanar_option = [&](const std::string &key) {
+        grouped_keys.insert(key);
+        if (key == "nonplanar_head") {
+            Option head_option = optgroup->get_option("nonplanar_head");
+            head_option.opt.mode = comSimple;
+            head_option.opt.gui_type = ConfigOptionDef::GUIType::select_open;
+            head_option.opt.enum_values = {""};
+            head_option.opt.enum_labels = {L("Use printer head profile")};
+            const auto heads_dir = std::filesystem::u8path(resources_dir()) / "nonplanar" / "heads";
+            std::error_code head_error;
+            for (std::filesystem::directory_iterator it(heads_dir, head_error), end; !head_error && it != end; it.increment(head_error)) {
+                if (it->path().extension() != ".json")
+                    continue;
+                boost::nowide::ifstream input(it->path().u8string());
+                const auto head = nlohmann::json::parse(input, nullptr, false);
+                if (!head.is_object())
+                    continue;
+                const std::string id = head.contains("id") && head["id"].is_string() ? head["id"].get<std::string>() : it->path().stem().u8string();
+                const std::string label = head.contains("name") && head["name"].is_string() ? head["name"].get<std::string>() : id;
+                head_option.opt.enum_values.push_back(id);
+                head_option.opt.enum_labels.push_back(label);
+            }
+            optgroup->append_single_option_line(head_option);
+            return;
+        }
+        const auto labels = axis_labels.find(key);
+        if (labels == axis_labels.end()) {
+            optgroup->append_single_option_line(key);
+            return;
+        }
+        for (size_t axis = 0; axis < labels->second.size(); ++axis) {
+            Option option = optgroup->get_option(key, static_cast<int>(axis));
+            option.opt.label = option.opt.full_label = labels->second[axis];
+            optgroup->append_single_option_line(option);
+        }
+    };
+    for (const auto &section : nonplanar_settings_sections()) {
+        optgroup = page->new_optgroup(section.title, L"param_special");
+        for (const auto &key : section.keys)
+            append_nonplanar_option(key);
+    }
+    // Keep newly added engine options accessible until they receive a dedicated section.
+    for (const std::string &key : Preset::print_options())
+        if (Nonplanar::is_setting(key) && key != "nonplanar_enabled" && key != "nonplanar_head_snapshot" &&
+            grouped_keys.count(key) == 0)
+            append_nonplanar_option(key);
+    page->update_visibility(m_mode, false);
+
     // Orca: hide the dependencies tab for process for now. The UI is not ready yet.
     // page = add_options_page(L("Dependencies"), "param_profile_dependencies"); // icons ready
     //     optgroup = page->new_optgroup(L("Profile dependencies"), "param_profile_dependencies"); // icons ready
@@ -3605,6 +3818,25 @@ void TabPrint::toggle_options()
     }
 
     m_config_manipulation.toggle_print_fff_options(m_config, int(intptr_t(m_extruder_switch->GetClientData())), m_type < Preset::TYPE_COUNT);
+    const bool nonplanar = Nonplanar::enabled(*m_config);
+    std::map<std::string, bool> nonplanar_visibility;
+    for (const auto &section : nonplanar_settings_sections()) {
+        const bool visible = nonplanar && nonplanar_section_visible(section.scope, *m_config);
+        for (const auto &key : section.keys)
+            nonplanar_visibility[key] = visible && nonplanar_setting_visible(key, *m_config);
+    }
+    for (const std::string &key : Preset::print_options()) {
+        if (!Nonplanar::is_setting(key) || key == "nonplanar_enabled" || key == "nonplanar_head_snapshot")
+            continue;
+        const auto visibility = nonplanar_visibility.find(key);
+        const bool visible = visibility == nonplanar_visibility.end() ? nonplanar : visibility->second;
+        const auto *defaults = dynamic_cast<const ConfigOptionVectorBase *>(print_config_def.get(key)->default_value.get());
+        if (defaults != nullptr && defaults->size() > 1)
+            for (size_t axis = 0; axis < defaults->size(); ++axis)
+                toggle_line(key, visible, static_cast<int>(axis));
+        else
+            toggle_line(key, visible);
+    }
 
     if (m_type == Preset::TYPE_PLATE) {
         const auto &printer_config = m_preset_bundle->printers.get_edited_preset().config;
@@ -3695,6 +3927,12 @@ void TabPrint::update()
 {
     if (m_preset_bundle->printers.get_selected_preset().printer_technology() == ptSLA)
         return; // ys_FIXME
+
+    // Preset loading and undo/reset can change sharing without a checkbox event.
+    const auto* shared = m_config->option<ConfigOptionBool>("share_process_settings");
+    const bool per_tool = m_preset_bundle->get_printer_extruder_count() >= 2 && !(shared && shared->value);
+    if (m_type == Preset::TYPE_PRINT && m_extruder_switch && per_tool != m_extruder_switch_variants)
+        update_extruder_variants(-1, true);
 
     m_update_cnt++;
 
@@ -9045,6 +9283,8 @@ void Tab::update_extruder_variants(int extruder_id, bool reload)
 {
     BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << extruder_id;
     if (m_extruder_switch) {
+        if (m_type == Preset::TYPE_PRINT)
+            ensure_process_variant_columns(*m_config, m_preset_bundle->printers.get_edited_preset().config);
         auto    nozzle_volumes = m_preset_bundle->project_config.option<ConfigOptionEnumsGeneric>("nozzle_volume_type");
         int extruder_nums = m_preset_bundle->get_printer_extruder_count();
         nozzle_volumes->values.resize(extruder_nums);
@@ -9053,11 +9293,20 @@ void Tab::update_extruder_variants(int extruder_id, bool reload)
         m_actual_nozzle_volumes.resize(extruder_nums, NozzleVolumeType::nvtStandard);
         for (int i = 0; i < extruder_nums; i++) m_actual_nozzle_volumes[i] = (NozzleVolumeType)nozzle_volumes->values[i];
 
-        // Orca: when every extruder uses the same variant (e.g. a non-Bambu dual-nozzle printer), the
-        // switch has no nozzle variants to select and nothing to sync. The printer tab still enables it
-        // to choose the extruder its Extruder and Motion ability pages edit.
-        m_extruder_switch_variants = extruder_nums >= 2 && m_preset_bundle->support_different_extruders();
-        if (m_extruder_switch_variants || (m_type == Preset::TYPE_PRINTER && extruder_nums >= 2)) {
+        const bool process_tab = m_type == Preset::TYPE_PRINT || m_type >= Preset::TYPE_COUNT;
+        m_extruder_switch_variants = (process_tab && extruder_nums >= 2) ||
+            (extruder_nums >= 2 && m_preset_bundle->support_different_extruders());
+        const auto* shared = m_config->option<ConfigOptionBool>("share_process_settings");
+        if (process_tab && shared && shared->value) {
+            m_extruder_switch_variants = false;
+            m_extruder_switch->Enable(false);
+            m_extruder_switch->SetOptions({_L("Shared print settings")});
+            m_extruder_switch->SetSelection(0);
+            m_extruder_sync->Enable(false);
+        } else if (m_extruder_switch_variants || (m_type == Preset::TYPE_PRINTER && extruder_nums >= 2)) {
+            // SetSelection sends an event immediately: its page remapping must see
+            // an enabled selector when returning from shared settings.
+            m_extruder_switch->Enable(true);
             auto options = generate_extruder_options();
             m_extruder_switch->SetOptions(options);
             int item_n = options.empty() ? 0 : options.size();
@@ -9082,7 +9331,6 @@ void Tab::update_extruder_variants(int extruder_id, bool reload)
             }
 
             m_extruder_switch->SetSelection(selection_index);
-            m_extruder_switch->Enable(true);
             m_extruder_sync->Enable(true);
         } else {
             m_extruder_switch->Enable(false);
@@ -9321,6 +9569,17 @@ std::vector<int> Tab::get_extruder_sync_targets(int extruder_id)
 {
     auto nozzle_volumes = m_preset_bundle->project_config.option<ConfigOptionEnumsGeneric>("nozzle_volume_type");
     auto extruders      = m_preset_bundle->printers.get_edited_preset().config.option<ConfigOptionEnumsGeneric>("extruder_type");
+    const bool process_tab = m_type == Preset::TYPE_PRINT || m_type >= Preset::TYPE_COUNT;
+    if (process_tab) {
+        if (!nozzle_volumes || !extruders)
+            return {};
+        const int count = m_preset_bundle->get_printer_extruder_count();
+        if (extruder_id < 0 || extruder_id >= count)
+            return {};
+        return process_tool_sync_targets(count, extruder_id,
+                                         nozzle_volumes->values, extruders->values,
+                                         get_actual_nozzle_volume_type(extruder_id));
+    }
     const int count     = int(std::min(nozzle_volumes->size(), extruders->size()));
     std::vector<int> targets;
     if (extruder_id < 0 || extruder_id >= count)
@@ -9348,8 +9607,11 @@ bool Tab::extruder_sync_enabled()
 
 bool Tab::variant_switch_active() const
 {
-    if (m_extruder_switch)
+    if (m_extruder_switch) {
+        if (m_type == Preset::TYPE_PRINT || m_type >= Preset::TYPE_COUNT)
+            return m_extruder_switch_variants;
         return m_extruder_switch->IsThisEnabled();
+    }
     return m_variant_combo && m_variant_combo->IsThisEnabled();
 }
 
@@ -9357,12 +9619,18 @@ void Tab::update_variant_sizer_visibility()
 {
     if (!m_variant_sizer)
         return;
-    const bool show = variant_switch_active() && m_active_page && !m_active_page->m_opt_id_map.empty();
+    const bool process_tab = m_type == Preset::TYPE_PRINT || m_type >= Preset::TYPE_COUNT;
+    // Keep the process mode visible on pages such as Others, which owns the
+    // sharing checkbox but has no per-tool options. Copy remains page-specific.
+    const bool show = variant_switch_active() && m_active_page && (process_tab || !m_active_page->m_opt_id_map.empty());
     m_main_sizer->Show(m_variant_sizer, show);
+    if (m_extruder_switch)
+        m_extruder_switch->Show(show);
     if (m_extruder_sync) {
         m_extruder_sync->Show(show);
         m_extruder_sync->Enable(extruder_sync_enabled());
     }
+    Layout();
     GetParent()->Layout();
 }
 
@@ -9400,6 +9668,9 @@ void Tab::switch_excluder(int extruder_id, bool reload)
     }
     auto get_index_for_extruder =
             [this, &extruders, variant_keys = extruder_variant_keys[m_type >= Preset::TYPE_COUNT ? Preset::TYPE_PRINT : m_type]](int extruder_id, int stride = 1) {
+        const auto* shared = m_config->option<ConfigOptionBool>("share_process_settings");
+        if (variant_keys.first == "print_extruder_id" && shared && shared->value)
+            return 0;
         const ExtruderType     extruder_type = ExtruderType(extruders->values[extruder_id]);
         const NozzleVolumeType volume_type   = get_actual_nozzle_volume_type(extruder_id);
         const int index = m_config->get_index_for_extruder(extruder_id + 1, variant_keys.first, extruder_type, volume_type,
@@ -9517,49 +9788,60 @@ void Tab::sync_excluder()
         return;
 
     UnsavedChangesDialog::SyncExtruderParams params{nullptr, {}, 0, {}};
-    auto dirty_options = m_presets->current_dirty_options(true);
+    const bool process_tab = base_type == Preset::TYPE_PRINT;
     DynamicConfig config_origin;
-    for (int i = 0; i < dirty_options.size(); ++i) {
-        auto &opt = dirty_options[i];
-        auto n= opt.find('#');
-        if (n == std::string::npos)
-            continue;
-        const std::string key  = opt.substr(0, n);
-        const int         from = position(key, source);
-        auto field = from < 0 ? nullptr : m_active_page->get_field(key, from + 256);
-        auto line  = from < 0 ? nullptr : m_active_page->get_line(key, from + 256);
-        ++n;
-        auto is_from_slot = [&](const std::string &dirty_opt) {
-            int slot = std::atoi(dirty_opt.c_str() + n);
-            return slot >= from && slot < from + stride;
-        };
-        bool dirty = is_from_slot(opt);
-        while (i + 1 < dirty_options.size() && dirty_options[i + 1].compare(0, n, opt, 0, n) == 0) {
-            dirty |= is_from_slot(dirty_options[i + 1]);
-            ++i;
-        }
-        if (field == nullptr || line == nullptr || !dirty)
-            continue;
-        UnsavedChangesDialog::SyncExtruderParams::Positions positions{stride, {}};
-        size_t width = 0; // values the option needs to hold one for every column
-        for (int column : columns) {
-            positions.index.push_back(position(key, column));
-            if (positions.index.back() >= 0)
-                width = std::max(width, size_t(positions.index.back() + stride));
-        }
-        std::unique_ptr<ConfigOptionVectorBase> origin(dynamic_cast<ConfigOptionVectorBase*>(m_config->option(key)->clone()));
-        // A vector shorter than the columns gives the missing ones its first value; pad it with that, so the
-        // dialog can read every column.
-        if (origin->size() < width)
-            origin->set_at(origin.get(), width - 1, width - 1);
-        const std::vector<std::string> values = origin->vserialize();
-        bool changes = false;
-        for (int index : positions.index)
-            for (int s = 0; index >= 0 && s < stride; ++s)
-                changes |= values[index + s] != values[from + s];
-        if (changes) {
-            config_origin.set_key_value(key, origin.release());
-            params.positions.emplace(key, std::move(positions));
+    if (process_tab) {
+        std::vector<int> positions;
+        for (int column : columns)
+            positions.push_back(position("", column));
+        const auto source_column = static_cast<std::size_t>(std::find(columns.begin(), columns.end(), source) - columns.begin());
+        config_origin = process_tool_sync_candidates(*m_config, positions, source_column);
+        for (const auto& key : config_origin.keys())
+            params.positions.emplace(key, UnsavedChangesDialog::SyncExtruderParams::Positions{1, positions});
+    } else {
+        const auto dirty_options = m_presets->current_dirty_options(true);
+        for (int i = 0; i < dirty_options.size(); ++i) {
+            auto &opt = dirty_options[i];
+            auto n= opt.find('#');
+            if (n == std::string::npos)
+                continue;
+            const std::string key  = opt.substr(0, n);
+            const int         from = position(key, source);
+            auto field = from < 0 ? nullptr : m_active_page->get_field(key, from + 256);
+            auto line  = from < 0 ? nullptr : m_active_page->get_line(key, from + 256);
+            ++n;
+            auto is_from_slot = [&](const std::string &dirty_opt) {
+                int slot = std::atoi(dirty_opt.c_str() + n);
+                return slot >= from && slot < from + stride;
+            };
+            bool dirty = is_from_slot(opt);
+            while (i + 1 < dirty_options.size() && dirty_options[i + 1].compare(0, n, opt, 0, n) == 0) {
+                dirty |= is_from_slot(dirty_options[i + 1]);
+                ++i;
+            }
+            if (field == nullptr || line == nullptr || !dirty)
+                continue;
+            UnsavedChangesDialog::SyncExtruderParams::Positions positions{stride, {}};
+            size_t width = 0; // values the option needs to hold one for every column
+            for (int column : columns) {
+                positions.index.push_back(position(key, column));
+                if (positions.index.back() >= 0)
+                    width = std::max(width, size_t(positions.index.back() + stride));
+            }
+            std::unique_ptr<ConfigOptionVectorBase> origin(dynamic_cast<ConfigOptionVectorBase*>(m_config->option(key)->clone()));
+            // A vector shorter than the columns gives the missing ones its first value; pad it with that, so the
+            // dialog can read every column.
+            if (origin->size() < width)
+                origin->set_at(origin.get(), width - 1, width - 1);
+            const std::vector<std::string> values = origin->vserialize();
+            bool changes = false;
+            for (int index : positions.index)
+                for (int s = 0; index >= 0 && s < stride; ++s)
+                    changes |= values[index + s] != values[from + s];
+            if (changes) {
+                config_origin.set_key_value(key, origin.release());
+                params.positions.emplace(key, std::move(positions));
+            }
         }
     }
     if (config_origin.empty()) {
@@ -9591,7 +9873,9 @@ void Tab::sync_excluder()
     const wxString from_name = message_name(source);
     wxString title = wxString::Format(_L("Modify parameters of %s"), to_names);
     wxString header;
-    if (toolheads)
+    if (process_tab)
+        header = format_wxstr(_L("Copy differing print settings from %1% to %2% across all process pages? The selected nozzle variant is used."), from_name, to_names);
+    else if (toolheads)
         header = wxString::Format(_L("Do you want to modify the following parameters of the %s to that of the %s?"), to_names, from_name);
     else
         // TRN %1% is the extruder (or nozzle variant) the values are copied from, %2% the list of those they are copied to, as the switch names them, e.g. "T2 HF, T3 HF".
@@ -9603,6 +9887,10 @@ void Tab::sync_excluder()
         for (const auto &[key, index] : dlg.get_sync_selection()) {
             const auto &positions = params.positions.at(key);
             const int   from      = positions.index[params.source];
+            if (process_tab) {
+                config_to_apply = process_tool_sync_changes(*m_config, {key}, from, index, std::move(config_to_apply));
+                continue;
+            }
             if (!config_to_apply.has(key))
                 config_to_apply.set_key_value(key, m_config->option(key)->clone());
             for (int s = 0; s < positions.stride; ++s)
@@ -9616,7 +9904,10 @@ void Tab::sync_excluder()
         reload_config();
         if (m_type > Preset::TYPE_COUNT)
             applying_keys.clear();
-        update_changed_ui();
+        if (m_type == Preset::TYPE_PRINT)
+            update_dirty();
+        else
+            update_changed_ui();
         update();
         if (m_active_page)
             m_active_page->update_visibility(m_mode, true);
@@ -9686,6 +9977,12 @@ void Page::reload_config()
 
 void Page::update_visibility(ConfigOptionMode mode, bool update_contolls_visibility)
 {
+    // Page titles are stable English category IDs, translated only for display.
+    if (m_title == "Non-planar" && !Nonplanar::enabled(*m_config)) {
+        m_show = false;
+        return;
+    }
+
     bool ret_val = false;
 #if HIDE_FIRST_SPLIT_LINE
     // BBS: no line spliter for first group

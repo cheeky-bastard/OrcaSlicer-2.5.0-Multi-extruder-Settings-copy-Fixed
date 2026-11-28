@@ -1,0 +1,224 @@
+name: Build installers
+
+on:
+  push:
+    branches: [main, feature/nonplanar-current]
+    tags: ['v*-nonplanar.*']
+  pull_request:
+    branches: [main, feature/nonplanar-current]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: installers-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CMAKE_BUILD_PARALLEL_LEVEL: '3'
+  ORCA_UPDATER_SIG_KEY: ''
+
+jobs:
+  audit:
+    uses: ./.github/workflows/security.yml
+
+  windows:
+    name: Windows x64 installer and portable
+    needs: audit
+    runs-on: windows-2022
+    timeout-minutes: 360
+    defaults:
+      run:
+        working-directory: 'O:\'
+    env:
+      GIT_CONFIG_COUNT: '1'
+      GIT_CONFIG_KEY_0: core.longpaths
+      GIT_CONFIG_VALUE_0: 'true'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Use a short Windows build path
+        shell: pwsh
+        working-directory: ${{ github.workspace }}
+        run: |
+          if (Get-PSDrive -Name O -ErrorAction SilentlyContinue) { throw 'Build drive O: is already in use' }
+          subst.exe O: $env:GITHUB_WORKSPACE
+          if ($LASTEXITCODE -ne 0) { throw 'Could not map the build drive' }
+          'ORCA_BUILD_DRIVE_MAPPED=1' | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Install build tools
+        shell: pwsh
+        run: |
+          choco install strawberryperl nsis --no-progress -y
+          if ($LASTEXITCODE -ne 0) { throw 'Build tool installation failed' }
+      - name: Build dependencies
+        shell: cmd
+        run: build_win.bat -d --msvc --msbuild --arch x64 --vs 2022
+      - name: Build app, tests, and installer
+        shell: cmd
+        run: build_win.bat -s -i --tests --installer --msvc --msbuild --arch x64 --vs 2022
+      - name: Run slicing and process regressions
+        shell: pwsh
+        run: |
+          ./scripts/ci/test-windows.ps1
+      - name: Package portable app and installer
+        shell: pwsh
+        run: |
+          ./scripts/ci/package-windows.ps1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: nonplanar-windows-x64
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: test-results-windows-x64
+          path: build/test-results-*.txt
+          retention-days: 7
+      - name: Remove the temporary build drive
+        if: ${{ always() && env.ORCA_BUILD_DRIVE_MAPPED == '1' }}
+        shell: pwsh
+        working-directory: ${{ github.workspace }}
+        run: |
+          subst.exe O: /D
+
+  linux:
+    name: Linux ${{ matrix.arch }} AppImage
+    needs: audit
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            arch: x86_64
+          - os: ubuntu-24.04-arm
+            arch: aarch64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 360
+    env:
+      APPIMAGE_EXTRACT_AND_RUN: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/apt-install-deps
+      - name: Build dependencies
+        run: ./build_linux.sh -drlL -j 3
+      - name: Build app, tests, and AppImage
+        run: ./build_linux.sh -istrlL -j 3
+      - name: Run non-planar regressions
+        run: ./scripts/ci/test-unix.sh build
+      - name: Package AppImage
+        run: ./scripts/ci/package-linux.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: nonplanar-linux-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: test-results-linux-${{ matrix.arch }}
+          path: build/test-results-*.txt
+          retention-days: 7
+
+  macos:
+    name: macOS ${{ matrix.arch }} app bundle
+    needs: audit
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [arm64, x86_64]
+    runs-on: macos-15
+    timeout-minutes: 360
+    env:
+      TARGET_ARCH: ${{ matrix.arch }}
+      ORCA_TESTS_BUILD_ONLY: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install build tools
+        run: brew install automake texinfo libtool pkgconf yasm nasm ninja gettext
+      - name: Build dependencies
+        run: ./build_release_macos.sh -d -x -j 3 -a "$TARGET_ARCH" -t 12.0
+      - name: Build app and tests
+        run: ./build_release_macos.sh -s -n -x -T -j 3 -a "$TARGET_ARCH" -t 12.0
+      - name: Run native non-planar regressions
+        run: |
+          if [ "$(uname -m)" = "$TARGET_ARCH" ]; then
+            ./scripts/ci/test-unix.sh "build/$TARGET_ARCH"
+          else
+            echo 'Cross-compiled test executables are included; native-architecture tests run on the matching leg.'
+          fi
+      - name: Pack app bundle preserving permissions
+        run: tar -czf "mac-bundle-$TARGET_ARCH.tar.gz" -C "build/$TARGET_ARCH" OrcaSlicer
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: mac-bundle-${{ matrix.arch }}
+          path: mac-bundle-*.tar.gz
+          if-no-files-found: error
+          retention-days: 3
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: test-results-macos-${{ matrix.arch }}
+          path: build/${{ matrix.arch }}/test-results-*.txt
+          retention-days: 7
+
+  macos-universal:
+    name: macOS universal DMG
+    needs: macos
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: mac-bundle-*
+          path: mac-bundles
+          merge-multiple: true
+      - name: Assemble universal DMG
+        run: ./scripts/ci/package-macos.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: nonplanar-macos-universal
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: Create draft prerelease
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [audit, windows, linux, macos-universal]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: nonplanar-*
+          path: release-assets
+          merge-multiple: true
+      - name: Include matching source and checksums
+        run: |
+          git archive --format=tar.gz --prefix=OrcaSlicer-Nonplanar/ HEAD -o release-assets/OrcaSlicer-Nonplanar-source.tar.gz
+          python3 scripts/ci/release-checksums.py release-assets
+      - name: Upload a draft prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" release-assets/* --verify-tag --draft --prerelease --title "OrcaSlicer Nonplanar $GITHUB_REF_NAME" --notes-file docs/RELEASE_NOTES.md

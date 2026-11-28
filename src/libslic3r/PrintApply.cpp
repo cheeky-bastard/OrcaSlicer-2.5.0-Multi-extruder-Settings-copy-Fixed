@@ -7,6 +7,10 @@
 #include "Point.hpp"
 #include "Polygon.hpp"
 #include "Print.hpp"
+#include "Nonplanar/Enabled.hpp"
+#include "Nonplanar/MultiplanarConfirm.hpp"
+#include "Nonplanar/ConformalShells.hpp"
+#include "Nonplanar/PatchTools.hpp"
 #include "BeltTransform.hpp"
 #include "FilamentMixer.hpp"
 #include "Slicing.hpp"
@@ -128,6 +132,7 @@ static inline void model_volume_list_copy_configs(ModelObject &model_object_dst,
         mv_dst.painted_modifier_depth = mv_src.painted_modifier_depth;
         //FIXME what to do with the materials?
         // mv_dst.m_material_id = mv_src.m_material_id;
+        mv_dst.nonplanar_facets.assign(mv_src.nonplanar_facets);
         ++ i_src;
         ++ i_dst;
     }
@@ -1352,8 +1357,16 @@ void Print::update_shrinkage_compensation(size_t num_extruders, std::vector<int>
         set_compensation(extruders.front());
 }
 
-Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_config, bool extruder_applied)
+Print::ApplyStatus Print::apply(const Model &input_model, DynamicPrintConfig new_full_config, bool extruder_applied)
 {
+    const bool use_nonplanar = Nonplanar::enabled(new_full_config);
+    if (!use_nonplanar)
+        Nonplanar::apply_planar_settings(new_full_config);
+    std::unique_ptr<Model> planar = use_nonplanar ? nullptr : Nonplanar::planar_model(input_model, &this->model());
+    const Model &model = planar ? *planar : input_model;
+    new_full_config.apply_shared_process_settings();
+    const auto *tower_requested = new_full_config.option<ConfigOptionBool>("enable_prime_tower");
+    const bool keep_conformal_tower = tower_requested != nullptr && tower_requested->value;
 #ifdef _DEBUG
     check_model_ids_validity(model);
 #endif /* _DEBUG */
@@ -1386,6 +1399,11 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
     // region update normalizes this copy again by the current ones.
     DynamicPrintConfig unnormalized_config = new_full_config;
     t_config_option_keys changed_keys = new_full_config.normalize_fdm_2(num_object_instances(), used_filaments.size());
+    if (keep_conformal_tower && new_full_config.option<ConfigOptionFloats>("filament_diameter")->values.size() > 1 &&
+        Nonplanar::requests_conformal_shells(*this)) {
+        new_full_config.option<ConfigOptionBool>("enable_prime_tower")->value = true;
+        changed_keys.erase(std::remove(changed_keys.begin(), changed_keys.end(), "enable_prime_tower"), changed_keys.end());
+    }
     if (changed_keys.size() > 0) {
         BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(", got changed_keys, size=%1%")%changed_keys.size();
         for (int i = 0; i < changed_keys.size(); i++)
@@ -1507,6 +1525,10 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
             print_variant_index[e_index] = e_index;
         }
     }
+
+    // Object, part and layer overrides share their first process column as well.
+    if (const auto* shared = new_full_config.option<ConfigOptionBool>("share_process_settings"); shared && shared->value)
+        std::fill(print_variant_index.begin(), print_variant_index.end(), 0);
 
     // Fill in physical_extruder_map when the printer profile has not authored one. It has one
     // entry per logical extruder, so it is sized from the nozzle count -- not from
@@ -1653,7 +1675,8 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
     auto opt_extruder_type = dynamic_cast<const ConfigOptionEnumsGeneric*>(new_full_config.option("extruder_type"));
     auto opt_filament_volume_maps = dynamic_cast<const ConfigOptionInts*>(new_full_config.option("filament_volume_map"));
     auto opt_nozzle_volume_type = dynamic_cast<const ConfigOptionEnumsGeneric*>(new_full_config.option("nozzle_volume_type"));
-    for (int index = 0; opt_extruder_type && opt_nozzle_volume_type && index < filament_maps.size(); index++)
+    for (int index = 0; opt_extruder_type && !opt_extruder_type->values.empty() &&
+                        opt_nozzle_volume_type && !opt_nozzle_volume_type->values.empty() && index < filament_maps.size(); index++)
     {
         ExtruderType extruder_type = (ExtruderType)(opt_extruder_type->get_at(filament_maps[index] - 1));
         NozzleVolumeType nozzle_volume_type = (NozzleVolumeType)(opt_nozzle_volume_type->get_at(filament_maps[index] - 1));
@@ -1700,6 +1723,8 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
     }
 
     // The following call may stop the background processing.
+    const bool had_support_neighbors = this->num_object_instances() > 1;
+    bool print_instances_changed = false;
     if (! print_diff.empty())
         update_apply_status(this->invalidate_state_by_config_options(new_full_config, print_diff));
 
@@ -1707,6 +1732,9 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
     // which should be stopped if print_diff is not empty.
     size_t num_extruders  = m_config.filament_diameter.size();
     bool   num_extruders_changed  = false;
+    const bool native_printer_changed = std::any_of(print_diff.begin(), print_diff.end(), [](const t_config_option_key &key) {
+        return key == "nonplanar_head" || key == "nonplanar_head_snapshot" || key == "nonplanar_kinematics";
+    });
     if (! full_config_diff.empty()) {
         //BBS: add more logs
         BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(" %1%: found full_config_diff changed.")%__LINE__;
@@ -1881,7 +1909,8 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
                                           model_mmu_segmentation_data_changed(model_object, model_object_new) ||
                                           (model_object_new.is_mm_painted() && num_extruders_changed) ||
                                           model_fuzzy_skin_data_changed(model_object, model_object_new) ||
-                                          model_painted_modifier_data_changed(model_object, model_object_new);
+                                          model_painted_modifier_data_changed(model_object, model_object_new) ||
+                                          model_nonplanar_data_changed(model_object, model_object_new);
         bool supports_differ            = model_volume_list_changed(model_object, model_object_new, ModelVolumeType::SUPPORT_BLOCKER) ||
                                           model_volume_list_changed(model_object, model_object_new, ModelVolumeType::SUPPORT_ENFORCER);
         bool precise_seam_differ        = model_volume_list_changed(model_object, model_object_new, precise_seam_types);
@@ -1951,8 +1980,8 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
             bool object_config_changed = ! model_object.config.timestamp_matches(model_object_new.config);
 			if (object_config_changed)
 				model_object.config.assign_config(model_object_new.config);
-            if (! object_diff.empty() || object_config_changed || num_extruders_changed ) {
-                PrintObjectConfig new_config = PrintObject::object_config_from_model_object(m_default_object_config, model_object, num_extruders, print_variant_index);
+            if (! object_diff.empty() || object_config_changed || num_extruders_changed || native_printer_changed) {
+                PrintObjectConfig new_config = PrintObject::object_config_from_model_object(m_default_object_config, model_object, num_extruders, print_variant_index, &m_config);
                 for (const PrintObjectStatus &print_object_status : print_object_status_db.get_range(model_object)) {
                     t_config_option_keys diff = print_object_status.print_object->config().diff(new_config);
                     if (! diff.empty()) {
@@ -2029,7 +2058,7 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
             auto print_object_apply_config = [this, &print_object_last, model_object, num_extruders, &print_variant_index](PrintObject *print_object) {
                 print_object->config_apply(print_object_last ?
                     print_object_last->config() :
-                    PrintObject::object_config_from_model_object(m_default_object_config, *model_object, num_extruders, print_variant_index));
+                    PrintObject::object_config_from_model_object(m_default_object_config, *model_object, num_extruders, print_variant_index, &m_config));
                 print_object_last = print_object;
             };
             if (old.empty()) {
@@ -2091,6 +2120,7 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
             // A belt brim is clipped against the other objects on the plate (BeltBrim.cpp,
             // belt_brim_obstacles), and it is rebuilt with its object's support step: an
             // object that arrived or left changes every other brim owner's brim.
+            print_instances_changed |= new_objects || deleted_objects;
             if ((new_objects || deleted_objects) && m_config.belt_printer.value)
                 for (PrintObject *object : m_objects)
                     if (object->has_belt_brim())
@@ -2116,6 +2146,7 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
             for (PrintObject *object : m_objects)
                 update_apply_status(object->invalidate_step(posSlice));
         }
+        print_instances_changed |= belt_instances_shifted;
     }
 
     // Per-part gradient: compute the per-slot enable bit vector once for this Print::apply pass.
@@ -2330,12 +2361,32 @@ Print::ApplyStatus Print::apply(const Model &model, DynamicPrintConfig new_full_
     // Update SlicingParameters for each object where the SlicingParameters is not valid.
     // If it is not valid, then it is ensured that PrintObject.m_slicing_params is not in use
     // (posSlicing and posSupportMaterial was invalidated).
+    if (apply_status != APPLY_STATUS_UNCHANGED)
+        for (PrintObject *object : m_objects)
+            if (Nonplanar::auto_rotary_requested(*object))
+                update_apply_status(object->invalidate_step(posSlice));
+
+    if ((had_support_neighbors || this->num_object_instances() > 1) &&
+        (print_instances_changed || std::any_of(m_objects.begin(), m_objects.end(),
+            [](const PrintObject *object) { return !object->is_step_done_unguarded(posSlice); })))
+        for (PrintObject *object : m_objects)
+            if (object->is_step_done_unguarded(posSupportMaterial) || object->is_step_started_unguarded(posSupportMaterial))
+                update_apply_status(object->invalidate_step(posSupportMaterial));
     for (PrintObject *object : m_objects)
     {
         object->update_slicing_parameters();
         m_support_used |= object->config().enable_support;
     }
 
+    for (PrintObject *object : m_objects)
+        if (const Nonplanar::ConformalResult &conformal = object->conformal();
+            object->is_step_done_unguarded(posNonplanar) && !conformal.patches.empty() &&
+            (conformal.layer_changes_filament != Nonplanar::layer_changes_filament(*object) ||
+             conformal.event_cuts != Nonplanar::event_cuts(*object) ||
+             conformal.tool_changes != Nonplanar::multi_as_single_tool_changes(*object))) {
+            update_apply_status(object->invalidate_step(posPerimeters));
+            update_apply_status(object->invalidate_step(posSupportMaterial));
+        }
     // Orca: see precise_z_height_overridden(). The objects it applies to are sliced again when it flips.
     {
         const auto precise_z_height = [](const PrintObject *object) { return object->config().precise_z_height.value; };

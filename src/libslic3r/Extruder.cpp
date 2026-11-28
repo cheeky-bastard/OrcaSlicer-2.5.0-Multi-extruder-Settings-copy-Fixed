@@ -156,6 +156,19 @@ void Extruder::set_retracted(double retracted, double restart_extra)
 }
 
 // Used filament volume in mm^3.
+double Extruder::take_retraction()
+{
+    double &retracted = m_share_extruder ? m_share_retracted[extruder_id()] : m_retracted;
+    const double prime = retracted + m_restart_extra;
+    retracted       = 0.;
+    m_restart_extra = 0.;
+    return prime;
+}
+
+void Extruder::give_back_retraction(double prime)
+{
+    (m_share_extruder ? m_share_retracted[extruder_id()] : m_retracted) += prime;
+}
 double Extruder::extruded_volume() const
 {
     // BBS

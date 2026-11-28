@@ -6,6 +6,11 @@ target_sources(libslic3r_cgal PRIVATE texture_import_cgal.cpp)
 
 add_executable(${_TEST_NAME}_tests
     ${_TEST_NAME}_tests.cpp
+    test_nonplanar_bead.cpp
+    test_nonplanar_clearance.cpp
+    test_nonplanar_head.cpp
+    test_nonplanar_kinematics.cpp
+    test_nonplanar_surface.cpp
     test_3mf.cpp
     test_amf.cpp
     # Import naming policy is independent of the GUI and slicing pipeline.

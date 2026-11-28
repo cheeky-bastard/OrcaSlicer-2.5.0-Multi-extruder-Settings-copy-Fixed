@@ -128,6 +128,7 @@ public:
 #endif
 
     // Casting a ray on the mesh, returns the distance where the hit occures.
+    void enable_column_cache();
     hit_result query_ray_hit(const Vec3d &s, const Vec3d &dir) const;
     
     // Casts a ray on the mesh and returns all hits

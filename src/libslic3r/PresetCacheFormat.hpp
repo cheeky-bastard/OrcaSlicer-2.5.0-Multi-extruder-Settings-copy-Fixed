@@ -153,6 +153,7 @@ struct VendorCacheData
     std::vector<CachedPreset> filament_entries;
     std::vector<CachedPreset> machine_entries;
     uint64_t                  parse_errors = 0;
+    bool                      has_model_bed_defaults = true;
 };
 
 // A per-vendor preset cache file (<vendor>.opc): a 20-byte header (magic, format

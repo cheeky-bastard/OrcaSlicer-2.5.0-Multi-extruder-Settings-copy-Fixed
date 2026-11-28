@@ -190,6 +190,9 @@ void GLGizmosManager::switch_gizmos_icon_filename()
         case(EType::FdmSupports):
             gizmo->set_icon_filename(m_is_dark ? "toolbar_support_dark.svg" : "toolbar_support.svg");
             break;
+        case(EType::NonplanarPaint):
+            gizmo->set_icon_filename(m_is_dark ? "toolbar_nonplanar_paint_dark.svg" : "toolbar_nonplanar_paint.svg");
+            break;
         case(EType::Seam):
             gizmo->set_icon_filename(m_is_dark ? "toolbar_seam_dark.svg" : "toolbar_seam.svg");
             break;
@@ -270,6 +273,8 @@ bool GLGizmosManager::init()
     m_gizmos.emplace_back(new GLGizmoAssembly(m_parent, m_is_dark ? "toolbar_assembly_dark.svg" : "toolbar_assembly.svg", EType::Assembly));
     m_gizmos.emplace_back(new GLGizmoSimplify(m_parent, "reduce_triangles.svg", EType::Simplify));
     m_gizmos.emplace_back(new GLGizmoBrimEars(m_parent, m_is_dark ? "toolbar_brimears_dark.svg" : "toolbar_brimears.svg", EType::BrimEars));
+    m_gizmos.emplace_back(new GLGizmoSeam(m_parent, m_is_dark ? "toolbar_nonplanar_paint_dark.svg" : "toolbar_nonplanar_paint.svg",
+                                        EType::NonplanarPaint, GLGizmoSeam::FacetTarget::Nonplanar));
     //m_gizmos.emplace_back(new GLGizmoSlaSupports(m_parent, "sla_supports.svg", sprite_id++));
     //m_gizmos.emplace_back(new GLGizmoFaceDetector(m_parent, "face recognition.svg", sprite_id++));
     //m_gizmos.emplace_back(new GLGizmoHollow(m_parent, "hollow.svg", sprite_id++));
@@ -529,7 +534,7 @@ void GLGizmosManager::set_hover_id(int id)
 
 void GLGizmosManager::update_section_view()
 {
-    if (m_current != FdmSupports && m_current != Seam && m_current != MmSegmentation && m_current != FuzzySkin && m_current != PaintedModifier &&
+    if (m_current != FdmSupports && m_current != Seam && m_current != NonplanarPaint && m_current != MmSegmentation && m_current != FuzzySkin && m_current != PaintedModifier &&
         m_current != BrimEars)
         return;
 
@@ -630,8 +635,8 @@ bool GLGizmosManager::gizmo_event(SLAGizmoEventType action, const Vec2d& mouse_p
         return dynamic_cast<GLGizmoHollow*>(m_gizmos[Hollow].get())->gizmo_event(action, mouse_position, shift_down, alt_down, control_down);
     else*/ if (m_current == FdmSupports)
         return dynamic_cast<GLGizmoFdmSupports*>(m_gizmos[FdmSupports].get())->gizmo_event(action, mouse_position, shift_down, alt_down, control_down);
-    else if (m_current == Seam)
-        return dynamic_cast<GLGizmoSeam*>(m_gizmos[Seam].get())->gizmo_event(action, mouse_position, shift_down, alt_down, control_down);
+    else if (m_current == Seam || m_current == NonplanarPaint)
+        return dynamic_cast<GLGizmoSeam*>(m_gizmos[m_current].get())->gizmo_event(action, mouse_position, shift_down, alt_down, control_down);
     else if (m_current == MmSegmentation)
         return dynamic_cast<GLGizmoMmuSegmentation*>(m_gizmos[MmSegmentation].get())->gizmo_event(action, mouse_position, shift_down, alt_down, control_down);
     else if (m_current == Measure)
@@ -661,7 +666,7 @@ bool GLGizmosManager::is_paint_gizmo()
            m_current == EType::FuzzySkin ||
            m_current == EType::PaintedModifier ||
            m_current == EType::TextureDisplacement ||
-           m_current == EType::Seam;
+           m_current == EType::Seam || m_current == EType::NonplanarPaint;
 }
 
 bool GLGizmosManager::is_allow_select_all() {
@@ -774,7 +779,7 @@ bool GLGizmosManager::on_mouse_wheel(const wxMouseEvent &evt)
     if (evt.GetWheelAxis() != wxMOUSE_WHEEL_VERTICAL || evt.GetWheelRotation() == 0)
         return false;
 
-    if (/*m_current == SlaSupports || m_current == Hollow ||*/ m_current == FdmSupports || m_current == Seam || m_current == MmSegmentation || m_current == FuzzySkin ||
+    if (/*m_current == SlaSupports || m_current == Hollow ||*/ m_current == FdmSupports || m_current == Seam || m_current == NonplanarPaint || m_current == MmSegmentation || m_current == FuzzySkin ||
         m_current == PaintedModifier || m_current == TextureDisplacement || m_current == BrimEars) {
         float rot = (float)evt.GetWheelRotation() / (float)evt.GetWheelDelta();
         // Orca: on macOS take both Cmd, which the shortcut tooltips name, and Control, which was the only
@@ -955,7 +960,7 @@ bool GLGizmosManager::on_char(wxKeyEvent& evt)
         //case 'r' :
         //case 'R' :
         //{
-            //if ((m_current == SlaSupports || m_current == Hollow || m_current == FdmSupports || m_current == Seam || m_current == MmSegmentation || m_current == FuzzySkin) && gizmo_event(SLAGizmoEventType::ResetClippingPlane))
+            //if ((m_current == SlaSupports || m_current == Hollow || m_current == FdmSupports || m_current == Seam || m_current == NonplanarPaint || m_current == MmSegmentation || m_current == FuzzySkin) && gizmo_event(SLAGizmoEventType::ResetClippingPlane))
             //    processed = true;
 
             //break;
@@ -1593,6 +1598,8 @@ std::string get_name_from_gizmo_etype(GLGizmosManager::EType type)
         return "MeshBoolean";
     case GLGizmosManager::EType::FdmSupports:
         return "FdmSupports";
+    case GLGizmosManager::EType::NonplanarPaint:
+        return "NonplanarPaint";
     case GLGizmosManager::EType::Seam:
         return "Seam";
     case GLGizmosManager::EType::Emboss:

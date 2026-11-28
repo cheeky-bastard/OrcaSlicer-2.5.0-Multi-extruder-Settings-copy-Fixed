@@ -27,6 +27,26 @@ class SupportLayer;
 // extruder to improve adhesion of the soluble filament to the base.
 // For Organic supports, merge top_interface_layers & top_base_interface_layers with the interfaces
 // produced by this function.
+class SupportNeighborFootprints
+{
+public:
+    explicit SupportNeighborFootprints(const PrintObjectPtrs &objects);
+    bool empty() const { return m_objects.empty(); }
+    Polygons polygons(const PrintObject &object, coordf_t bottom_z, coordf_t top_z, coord_t gap_xy) const;
+
+private:
+    struct LayerFootprint {
+        coordf_t bottom_z;
+        coordf_t top_z;
+        ExPolygons slices;
+    };
+    struct ObjectFootprint {
+        const PrintObject *source;
+        Points shifts;
+        std::vector<LayerFootprint> layers;
+    };
+    std::vector<ObjectFootprint> m_objects;
+};
 std::pair<SupportGeneratorLayersPtr, SupportGeneratorLayersPtr> generate_interface_layers(
     const PrintObjectConfig           &config,
     const SupportParameters           &support_params,

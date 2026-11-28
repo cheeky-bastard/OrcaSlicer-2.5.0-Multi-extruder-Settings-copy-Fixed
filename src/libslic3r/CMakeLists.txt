@@ -7,6 +7,14 @@ if(NOT DEFINED ORCA_CHECK_GCODE_PLACEHOLDERS)
     set(ORCA_CHECK_GCODE_PLACEHOLDERS "0")
 endif()
 
+set(_nonplanar_git_header "${CMAKE_CURRENT_BINARY_DIR}/git_commit_hash.h")
+add_custom_target(nonplanar_git_commit_hash_header
+    BYPRODUCTS "${_nonplanar_git_header}"
+    COMMAND ${CMAKE_COMMAND}
+        "-DSOURCE_DIR=${CMAKE_SOURCE_DIR}"
+        "-DOUT_FILE=${_nonplanar_git_header}"
+        -P "${CMAKE_CURRENT_LIST_DIR}/../slic3r/GitCommitHash.cmake"
+    COMMENT "Resolving the non-planar build revision")
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/libslic3r_version.h.in ${CMAKE_CURRENT_BINARY_DIR}/libslic3r_version.h @ONLY)
 
 if (MINGW)
@@ -38,6 +46,7 @@ set(lisbslic3r_sources
     AnyPtr.hpp
     AppConfig.cpp
     AppConfig.hpp
+    BackgroundCancellation.hpp
     Arachne/BeadingStrategy/BeadingStrategy.cpp
     Arachne/BeadingStrategy/BeadingStrategyFactory.cpp
     Arachne/BeadingStrategy/BeadingStrategyFactory.hpp
@@ -436,6 +445,7 @@ set(lisbslic3r_sources
     MaterialType.hpp
     PrintConfig.cpp
     PrintConfig.hpp
+    ProcessSettings.hpp
     Print.cpp
     Print.hpp
     PrintObject.cpp
@@ -613,9 +623,24 @@ if (APPLE)
         )
 endif ()
 
+include(Nonplanar/sources.cmake)
+list(APPEND lisbslic3r_sources ${nonplanar_sources} ${nonplanar_utility_sources}
+    BuildLabel.cpp
+    GCode/ClearanceRepair.cpp
+    GCode/ClearanceVerifier.cpp
+    GCode/ConformalCooling.cpp
+    GCode/ConformalEmit.cpp
+    GCode/ConformalTravel.cpp
+    GCode/ToolKinematics.cpp
+    WaveOverhangs/WaveOverhangs.cpp
+    ZRivets.cpp
+)
+set_source_files_properties(${nonplanar_utility_sources} PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
+
 add_library(libslic3r STATIC ${lisbslic3r_sources}
     "${CMAKE_CURRENT_BINARY_DIR}/libslic3r_version.h"
     ${OpenVDBUtils_SOURCES})
+add_dependencies(libslic3r nonplanar_git_commit_hash_header)
 source_group(TREE ${CMAKE_CURRENT_SOURCE_DIR} FILES ${lisbslic3r_sources})
 
 if (SLIC3R_STATIC)

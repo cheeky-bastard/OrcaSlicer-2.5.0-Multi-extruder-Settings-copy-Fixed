@@ -6,6 +6,7 @@
 #include "Print.hpp"
 #include "BoundingBox.hpp"
 #include "PrintConfig.hpp"
+#include "Nonplanar/HeadEnvelope.hpp"
 #include "libslic3r.h"
 
 #include <Eigen/Core>
@@ -32,6 +33,7 @@
 
 #include <numeric>
 
+#include <optional>
 #include <boost/geometry/index/rtree.hpp>
 #include <utility>
 #include <vector>
@@ -207,6 +209,36 @@ static bool is_box_bed(const Points &bed)
     return 1.0 - std::abs(Polygon::area(bed)) / (double(bb.size().x()) * double(bb.size().y())) < 1e-3;
 }
 
+namespace {
+
+std::optional<Nonplanar::HeadEnvelope> arrange_clearance_head(const ArrangePolygons &items, const DynamicPrintConfig *print_cfg)
+{
+    if (std::none_of(items.begin(), items.end(), [](const ArrangePolygon &ap) { return ap.nonplanar_relief > 0.; }))
+        return std::nullopt;
+    PrintConfig config;
+    config.apply(*print_cfg, true);
+    return Nonplanar::resolve_head_envelope(config);
+}
+
+void apply_nonplanar_inflation(ArrangePolygon &ap, const std::optional<Nonplanar::HeadEnvelope> &head)
+{
+    ap.nonplanar_inflation = 0;
+    ap.nonplanar_inflation_capped = false;
+    if (!head || ap.nonplanar_relief <= 0.)
+        return;
+    const std::vector<Nonplanar::LowBox> boxes = Nonplanar::low_boxes(*head, head->contact_tolerance, ap.nonplanar_relief);
+    double inflation = 0.;
+    for (const Nonplanar::LowBox &box : boxes) {
+        const double x = std::max(std::abs(box.min.x()), std::abs(box.max.x()));
+        const double y = std::max(std::abs(box.min.y()), std::abs(box.max.y()));
+        const double required = box.infinite_x && box.infinite_y ? 0. : box.infinite_x ? y : box.infinite_y ? x : 0.5 * std::hypot(x, y);
+        inflation = std::max(inflation, required);
+    }
+    ap.nonplanar_inflation = coord_t(std::ceil(scaled(inflation)));
+    ap.inflation = std::max(ap.inflation, ap.nonplanar_inflation);
+}
+
+}
 void update_selected_items_inflation(ArrangePolygons& selected, const DynamicPrintConfig* print_cfg, ArrangeParams& params) {
     // do not inflate brim_width. Objects are allowed to have overlapped brim.
     const Points      bed_shape = get_bed_shape(*print_cfg);
@@ -226,12 +258,15 @@ void update_selected_items_inflation(ArrangePolygons& selected, const DynamicPri
     std::for_each(selected.begin(), selected.end(), [&](ArrangePolygon& ap) {
         brim_max = std::max(brim_max, ap.brim_width);
         if (ap.has_tree_support) plate_has_tree_support = true; });
+    const auto head = arrange_clearance_head(selected, print_cfg);
     std::for_each(selected.begin(), selected.end(), [&](ArrangePolygon& ap) {
         // 1. if user input a distance, use it
         // 2. if there is an object with tree support, all objects use the max tree branch radius (brim_max=branch diameter)
         // 3. otherwise, use each object's own brim width
         ap.inflation = params.min_obj_distance != 0 ? params.min_obj_distance / 2 :
             plate_has_tree_support ? scaled(brim_max / 2) : scaled(ap.brim_width);
+                apply_nonplanar_inflation(ap, head);
+        ap.nonplanar_inflation_capped = ap.nonplanar_inflation > ap.inflation;
         });
 
     // The inflation past every item's brim or tree support only keeps items apart, so the bed may grow
@@ -329,9 +364,14 @@ void update_unselected_items_inflation(ArrangePolygons& unselected, const Dynami
     // 屏蔽区域只需要膨胀brim宽度，防止brim长过去；挤出标定区域不需要膨胀，brim可以长过去。
     // 以前我们认为还需要膨胀clearance_radius/2，这其实是不需要的，因为这些区域并不会真的摆放物体，
     // 其他物体的膨胀轮廓是可以跟它们重叠的。
+    const auto head = arrange_clearance_head(unselected, print_cfg);
     std::for_each(unselected.begin(), unselected.end(),
-        [&](auto& ap) { ap.inflation = !ap.is_virt_object ? (params.min_obj_distance == 0 ? scaled(ap.brim_width) : params.min_obj_distance / 2)
-        : (ap.is_extrusion_cali_object ? 0 : scale_(exclusion_gap)); });
+        [&](auto& ap) {
+            ap.inflation = !ap.is_virt_object ? (params.min_obj_distance == 0 ? scaled(ap.brim_width) : params.min_obj_distance / 2)
+            : (ap.is_extrusion_cali_object ? 0 : scale_(exclusion_gap));
+            if (!ap.is_virt_object)
+                apply_nonplanar_inflation(ap, head);
+        });
 }
 
 double compacted_tower_arrange_clearance(const ArrangePolygons& placed, const ArrangeParams& params, double toolhead_radius)

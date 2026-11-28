@@ -1,0 +1,32 @@
+name: Source and workflow security
+
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify isolated automation client
+        run: python3 -B tools/mcp/test_orca_mcp_attach.py
+      - name: Verify color-picker state regressions
+        run: node --test resources/web/dialog/ColorPickerDialog/colorpicker.test.js
+      - name: Install hash-verified audit tools
+        run: python3 scripts/ci/install-audit-tools.py build/audit-tools
+      - name: Check source publication boundaries
+        run: python3 scripts/ci/check-publication.py
+      - name: Scan introduced non-planar history for secrets
+        run: build/audit-tools/gitleaks git . --redact=100 --log-opts="HEAD ^f24b741b89b4a01d1b1c8c5480ec2efd5c411788 ^cefc5e474e0f6a90adfe49a62d57ee474d8e55f9"
+      - name: Validate workflows
+        run: build/audit-tools/actionlint -shellcheck=""
+      - name: Audit workflow security
+        run: build/audit-tools/zizmor --offline --min-severity medium .github/workflows

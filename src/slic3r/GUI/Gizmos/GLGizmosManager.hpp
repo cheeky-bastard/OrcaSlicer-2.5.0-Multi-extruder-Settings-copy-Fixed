@@ -103,6 +103,7 @@ public:
         Assembly,
         Simplify,
         BrimEars,
+        NonplanarPaint,
         //SlaSupports,
         // BBS
         //FaceRecognition,
