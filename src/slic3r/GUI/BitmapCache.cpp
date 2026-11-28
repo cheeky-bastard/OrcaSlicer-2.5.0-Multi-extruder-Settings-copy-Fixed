@@ -572,15 +572,19 @@ bool BitmapCache::parse_color4(const std::string& scolor, unsigned char* rgba_ou
 //BBS Replace svg green with the specified colour
 bool BitmapCache::load_from_svg_file_change_color(const std::string &filename, unsigned width, unsigned height, ImTextureID &texture_id, const char *hexColor)
 {
+    std::string color = hexColor != nullptr ? hexColor : "";
+    if (color.size() == 4 && color.front() == '#')
+        color = {'#', color[1], color[1], color[2], color[2], color[3], color[3]};
+    unsigned char rgba[4];
+    if (!parse_color4(color, rgba))
+        return false;
     NSVGimage* image = nsvgParseFromFile(filename.c_str(), "px", 96.0f);
     if (image == nullptr) {
         return false;
     }
-    char temp_color[8];
-    strncpy(temp_color, hexColor, 7);
-    temp_color[7]             = '\0';
-    unsigned int change_color = nsvg__parseColorHex(temp_color);
-    change_color |= (unsigned int) (1.0f * 255) << 24; // opacity
+    const unsigned int change_color = static_cast<unsigned int>(rgba[0]) |
+        (static_cast<unsigned int>(rgba[1]) << 8) |
+        (static_cast<unsigned int>(rgba[2]) << 16) | 0xFF000000u;
     unsigned int green_color = 0xFF889600; // #009688
     for (NSVGshape* shape = image->shapes; shape != nullptr; shape = shape->next) {
         // find green color
