@@ -394,6 +394,7 @@ set(lisbslic3r_sources
     MutablePriorityQueue.hpp
     NormalUtils.cpp
     NormalUtils.hpp
+    NSVGImplementation.cpp
     NSVGUtils.cpp
     NSVGUtils.hpp
     ObjColorUtils.cpp
@@ -636,6 +637,8 @@ list(APPEND lisbslic3r_sources ${nonplanar_sources} ${nonplanar_utility_sources}
     ZRivets.cpp
 )
 set_source_files_properties(${nonplanar_utility_sources} PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
+# The implementation macros must be set before either NanoSVG header is read.
+set_source_files_properties(NSVGImplementation.cpp PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
 
 add_library(libslic3r STATIC ${lisbslic3r_sources}
     "${CMAKE_CURRENT_BINARY_DIR}/libslic3r_version.h"
