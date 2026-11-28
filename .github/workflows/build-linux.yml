@@ -1,0 +1,32 @@
+name: Build Linux
+on:
+  push:
+    branches: [main, feature/nonplanar-current]
+    tags: ['v*-nonplanar.*']
+  pull_request:
+    branches: [main, feature/nonplanar-current]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+concurrency:
+  group: linux-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  audit:
+    uses: ./.github/workflows/security.yml
+  x86_64:
+    needs: audit
+    permissions:
+      contents: write
+    uses: ./.github/workflows/linux-package.yml
+    with:
+      arch: x86_64
+  aarch64:
+    needs: audit
+    permissions:
+      contents: write
+    uses: ./.github/workflows/linux-package.yml
+    with:
+      arch: aarch64

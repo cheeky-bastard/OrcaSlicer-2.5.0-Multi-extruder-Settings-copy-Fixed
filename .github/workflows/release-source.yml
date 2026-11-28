@@ -1,0 +1,26 @@
+name: Prepare release source
+on:
+  push:
+    tags: ['v*-nonplanar.*']
+permissions:
+  contents: read
+jobs:
+  audit:
+    uses: ./.github/workflows/security.yml
+  source:
+    needs: audit
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Archive matching source
+        run: |
+          mkdir release-assets
+          git archive --format=tar.gz --prefix=OrcaSlicer-Nonplanar/ HEAD -o release-assets/OrcaSlicer-Nonplanar-source.tar.gz
+      - name: Add source and its checksum to the draft prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B scripts/ci/publish-package.py release-assets source

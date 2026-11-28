@@ -359,6 +359,7 @@ def seed_datadir(datadir, printer):
                       "filaments": [printer.filament],
                       "presets": {"machine": printer.preset},
                       "app": {"check_for_updates": False, "show_daily_tips": False, "use_encrypted_token_file": True,
+                              "nonplanar_import_orca_presets": False,
                               "window_mainframe": f"{x}; {y}; {width}; {height}; 0"}})
     return True
 

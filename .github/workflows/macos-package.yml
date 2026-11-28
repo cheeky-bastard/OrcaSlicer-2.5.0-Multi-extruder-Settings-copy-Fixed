@@ -1,0 +1,70 @@
+name: macOS package
+on:
+  workflow_call:
+    inputs:
+      arch:
+        required: true
+        type: string
+      label:
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  build:
+    name: macOS ${{ inputs.arch }} app and DMG
+    runs-on: macos-15
+    timeout-minutes: 360
+    env:
+      TARGET_ARCH: ${{ inputs.arch }}
+      CMAKE_BUILD_PARALLEL_LEVEL: '3'
+      ORCA_UPDATER_SIG_KEY: ''
+      ORCA_TESTS_BUILD_ONLY: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install build tools
+        run: brew install automake texinfo libtool pkgconf yasm nasm ninja gettext
+      - name: Build dependencies
+        run: ./build_release_macos.sh -d -x -j 3 -a "$TARGET_ARCH" -t 12.0
+      - name: Build app and tests
+        run: ./build_release_macos.sh -s -n -x -T -j 3 -a "$TARGET_ARCH" -t 12.0
+      - name: Run native regressions
+        run: |
+          if [ "$(uname -m)" = "$TARGET_ARCH" ]; then
+            ./scripts/ci/test-unix.sh "build/$TARGET_ARCH"
+          else
+            echo 'Cross-compiled test executables are included; native tests run on the matching architecture.'
+          fi
+      - name: Package native DMG
+        run: ./scripts/ci/package-macos.sh "$TARGET_ARCH"
+      - name: Pack app bundle for universal packaging
+        run: tar -czf "mac-bundle-$TARGET_ARCH.tar.gz" -C "build/$TARGET_ARCH" OrcaSlicer
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: nonplanar-${{ inputs.label }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: mac-bundle-${{ inputs.arch }}
+          path: mac-bundle-*.tar.gz
+          if-no-files-found: error
+          retention-days: 3
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: test-results-macos-${{ inputs.arch }}
+          path: build/${{ inputs.arch }}/test-results-*.txt
+          retention-days: 7
+  publish:
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+    uses: ./.github/workflows/publish-package.yml
+    with:
+      artifact: nonplanar-${{ inputs.label }}
+      label: ${{ inputs.label }}

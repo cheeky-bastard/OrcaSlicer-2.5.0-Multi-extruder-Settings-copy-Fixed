@@ -4,11 +4,15 @@ The repository root is the complete modified source checkout. It contains the sa
 
 ## GitHub Actions
 
-**Build installers** runs for pushes to feature/nonplanar-current or main, pull requests and manual dispatch. It first runs the reusable **Source and workflow security** checks. Windows x64, Linux x86_64/aarch64 and macOS arm64/x86_64 build their dependencies and application from source. Non-planar and process-copy regression groups run on native test executables. The macOS builds are combined into a universal DMG.
+**Build Windows**, **Build Linux** and **Build macOS** are independent workflow runs for pushes to feature/nonplanar-current or main, pull requests and manual dispatch. Each runs the reusable **Source and workflow security** checks before compiling. Windows x64, Linux x86_64/aarch64 and macOS arm64/x86_64 build their dependencies and application from source. Native test executables cover slicing, process-copy, SVG and preset-import regressions.
+
+Each Linux architecture and each native macOS DMG can finish and publish independently. The additional universal macOS DMG needs both Mac app bundles. A failed platform or architecture does not block successful packages from the others.
 
 Each successful platform uploads a nonplanar-* artifact, retained for 14 days. Native test summaries are retained separately for seven days. Download artifacts from the completed Actions run. The initial setup uses fresh dependency builds rather than shared dependency caches; cold builds can take several hours.
 
-Create non-planar release tags from feature/nonplanar-current. Push a tag such as v2.6.0-dev-nonplanar.1 to build a development release candidate. After all required jobs pass, the release job collects every platform package, adds the matching source archive and SHA256SUMS.txt, and creates a draft prerelease. Review its packages and notes, then publish the draft in GitHub Releases. The release job alone has repository contents-write permission.
+Create non-planar release tags from feature/nonplanar-current. A tag such as v2.6.0-dev-nonplanar.1 starts the platform builds and **Prepare release source**. The source workflow adds the matching archive and SHA256SUMS-source.txt to a draft prerelease. Each successful platform then adds its own assets and SHA256SUMS-<platform>.txt. There is no cross-platform release gate. Draft creation handles simultaneous publishers; a publisher updates only its own uniquely named assets. Review the available packages and publish the draft in GitHub Releases when ready. GitHub also provides source downloads for the tag.
+
+Build jobs have read-only repository permissions. Only the separate source/package publishing jobs use contents-write permission, and publishing runs only for pushed release tags.
 
 The workflows need the repository's ordinary GITHUB_TOKEN; no signing or upstream deployment secrets are required. GitHub may require Actions to be enabled for a new repository. Protect main and require the security/build checks once the first run establishes their names. Enable secret scanning, push protection and private vulnerability reporting where available in repository settings.
 
@@ -28,7 +32,7 @@ The AppImage uses the fork's data key and desktop identity. Its application payl
 
 Install Xcode command-line tools and Homebrew build prerequisites automake, texinfo, libtool, pkgconf, yasm, nasm, ninja and gettext. Build dependencies using ./build_release_macos.sh -d -x -j 3 -a arm64 -t 12.0, then the application with ./build_release_macos.sh -s -n -x -T -j 3 -a arm64 -t 12.0. Repeat for x86_64 to prepare both architectures. Run native-architecture regressions with scripts/ci/test-unix.sh and the corresponding build directory.
 
-The CI packaging script preserves bundle permissions, combines both architectures and creates a DMG containing OrcaSlicer Nonplanar.app. The inner executable retains its upstream name; the app's bundle identifier is fork-specific. Windows packages are unsigned and macOS packages are not notarized. Maintainer-owned signing would be a separate setup.
+Run scripts/ci/package-macos.sh arm64 or x86_64 for a native DMG. The universal packaging job consumes both preserved app-bundle artifacts and invokes the same script without an architecture argument. Every DMG contains OrcaSlicer Nonplanar.app. The inner executable retains its upstream name; the bundle identifier is fork-specific. Windows packages are unsigned and macOS packages are not notarized. Maintainer-owned signing would be a separate setup.
 
 ## Reproducing the audit
 

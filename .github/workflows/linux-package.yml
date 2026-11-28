@@ -1,0 +1,52 @@
+name: Linux package
+on:
+  workflow_call:
+    inputs:
+      arch:
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  build:
+    name: Linux ${{ inputs.arch }} AppImage
+    runs-on: ${{ inputs.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 360
+    env:
+      CMAKE_BUILD_PARALLEL_LEVEL: '3'
+      ORCA_UPDATER_SIG_KEY: ''
+      APPIMAGE_EXTRACT_AND_RUN: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/apt-install-deps
+      - name: Build dependencies
+        run: ./build_linux.sh -drlL -j 3
+      - name: Build app, tests, and AppImage
+        run: ./build_linux.sh -istrlL -j 3
+      - name: Run slicing, preset, and SVG regressions
+        run: ./scripts/ci/test-unix.sh build
+      - name: Package AppImage
+        run: ./scripts/ci/package-linux.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: nonplanar-linux-${{ inputs.arch }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: test-results-linux-${{ inputs.arch }}
+          path: build/test-results-*.txt
+          retention-days: 7
+  publish:
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+    uses: ./.github/workflows/publish-package.yml
+    with:
+      artifact: nonplanar-linux-${{ inputs.arch }}
+      label: linux-${{ inputs.arch }}

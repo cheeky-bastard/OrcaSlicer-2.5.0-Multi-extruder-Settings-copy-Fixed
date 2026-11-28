@@ -133,6 +133,7 @@ public:
 
 	// Load the slic3r.ini from a user profile directory (or a datadir, if configured).
 	// Return an error string, or an empty string on success.
+	// Read-only loading never repairs the source file or removes its backup.
 	std::string         load(bool read_only = false);
 	// Treat a missing config as default state; otherwise load it normally.
 	// The CLI's load: it never saves, so it takes no lock and creates no lock file.
@@ -270,6 +271,7 @@ public:
 
 	// Orca printer settings
     typedef std::map<std::string, std::map<std::string, std::string>> MachineSettingMap;
+    const MachineSettingMap &printer_settings() const { return m_printer_settings; }
     bool has_printer_settings(std::string printer) const {
         return m_printer_settings.find(printer) != m_printer_settings.end();
     }

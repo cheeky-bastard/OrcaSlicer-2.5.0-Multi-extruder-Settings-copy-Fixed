@@ -32,6 +32,7 @@
 #include <boost/algorithm/string/case_conv.hpp>
 #include <boost/assert/source_location.hpp>
 #include <boost/algorithm/string/trim.hpp>
+#include <boost/nowide/cstdlib.hpp>
 #include <atomic>
 #include <boost/asio/ip/basic_endpoint.hpp>
 #include <boost/chrono/duration.hpp>
@@ -49,6 +50,7 @@
 #include <filesystem>
 #include <ctime>
 #include "libslic3r/AppConfig.hpp"
+#include "libslic3r/OrcaPresetImport.hpp"
 #include <ios>
 #include <chrono>
 #include <functional>
@@ -3513,7 +3515,42 @@ bool GUI_App::on_init_inner()
     // just checking for existence of Slic3r::data_dir is not enough : it may be an empty directory
     // supplied as argument to --datadir; in that case we should still run the wizard
     preset_bundle->setup_directories();
-
+    if (std::string(SLIC3R_APP_KEY) == "OrcaSlicerNonplanar") {
+        std::vector<boost::filesystem::path> sources;
+        std::string configured_source = app_config->get("nonplanar_orca_preset_source");
+        if (configured_source.empty())
+            if (const char *source = boost::nowide::getenv("ORCA_PRESET_IMPORT_SOURCE"))
+                configured_source = source;
+        if (!configured_source.empty()) {
+            sources.emplace_back(configured_source);
+        } else {
+#ifdef __linux__
+            sources.emplace_back(xdg_config_dir("OrcaSlicer"));
+            const boost::filesystem::path home(into_u8(wxGetHomeDir()));
+            for (const char *id : {"com.orcaslicer.OrcaSlicer", "io.github.softfever.OrcaSlicer"})
+                sources.push_back(home / ".var/app" / id / "config/OrcaSlicer");
+#else
+            sources.push_back(boost::filesystem::path(into_u8(wxStandardPaths::Get().GetUserDataDir())).parent_path() / "OrcaSlicer");
+#endif
+        }
+        for (const auto &source : sources) {
+            const auto imported = import_orca_presets(source, boost::filesystem::path(data_dir()), *app_config, !m_app_conf_exists);
+            if (!imported.error.empty())
+                BOOST_LOG_TRIVIAL(warning) << "Existing Orca preset import: " << imported.error;
+            if (!imported.completed)
+                continue;
+            BOOST_LOG_TRIVIAL(info) << "Imported " << imported.copied << " existing Orca preset files; skipped " << imported.skipped;
+            if (!m_app_conf_exists && app_config->get("firstguide", "finish") == "true") {
+                try {
+                    app_config->save();
+                    m_app_conf_exists = true;
+                } catch (const std::exception &error) {
+                    BOOST_LOG_TRIVIAL(warning) << "Could not save imported preset selection: " << error.what();
+                }
+            }
+            break;
+        }
+    }
 
     if (m_init_app_config_from_older)
         copy_older_config();

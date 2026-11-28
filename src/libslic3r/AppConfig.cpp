@@ -882,7 +882,12 @@ std::string AppConfig::load(bool read_only)
             if (!back_checksum_ok) {
                 BOOST_LOG_TRIVIAL(error) << format("Both \"%1%\" and \"%2%\" are corrupted. It isn't possible to restore configuration from the backup.", AppConfig::loading_path(), backup_path);
                 backup_ifs.close();
-                boost::filesystem::remove(backup_path);
+                if (!read_only)
+                    boost::filesystem::remove(backup_path);
+            }
+            else if (read_only) {
+                j = json::parse(back_json_text);
+                recovered = true;
             }
             else if (std::string error_message; copy_file(backup_path, AppConfig::loading_path(), error_message, false) != SUCCESS) {
                 BOOST_LOG_TRIVIAL(error) << format("Configuration file \"%1%\" is corrupted. Failed to restore from backup \"%2%\": %3%", AppConfig::loading_path(), backup_path, error_message);

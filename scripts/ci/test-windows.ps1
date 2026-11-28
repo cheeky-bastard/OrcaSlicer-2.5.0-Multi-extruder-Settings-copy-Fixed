@@ -1,6 +1,6 @@
 $ErrorActionPreference = 'Stop'
 foreach ($suite in @(
-    @('libslic3r', @('Nonplanar','ProcessSync','ProcessVariants','Config','PresetCache','SketchImport')),
+    @('libslic3r', @('Nonplanar','ProcessSync','ProcessVariants','Config','PresetCache','SketchImport','AppConfig','PresetImport')),
     @('fff_print', @('Nonplanar','BackgroundCancellation','SharedProcess','MultiFilament','Cooling','GCodeProcessor','SkirtBrim','PaintedModifier','Print','Flow','Perimeters','RetractionSplit'))
 )) {
     $name = $suite[0]

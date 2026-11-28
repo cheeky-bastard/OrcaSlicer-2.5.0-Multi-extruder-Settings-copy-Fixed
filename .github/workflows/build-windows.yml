@@ -1,0 +1,88 @@
+name: Build Windows
+on:
+  push:
+    branches: [main, feature/nonplanar-current]
+    tags: ['v*-nonplanar.*']
+  pull_request:
+    branches: [main, feature/nonplanar-current]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+concurrency:
+  group: windows-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  audit:
+    uses: ./.github/workflows/security.yml
+  windows:
+    name: Windows x64 installer and portable
+    needs: audit
+    runs-on: windows-2022
+    timeout-minutes: 360
+    defaults:
+      run:
+        working-directory: 'O:\'
+    env:
+      CMAKE_BUILD_PARALLEL_LEVEL: '3'
+      ORCA_UPDATER_SIG_KEY: ''
+      GIT_CONFIG_COUNT: '1'
+      GIT_CONFIG_KEY_0: core.longpaths
+      GIT_CONFIG_VALUE_0: 'true'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Use a short Windows build path
+        shell: pwsh
+        working-directory: ${{ github.workspace }}
+        run: |
+          if (Get-PSDrive -Name O -ErrorAction SilentlyContinue) { throw 'Build drive O: is already in use' }
+          subst.exe O: $env:GITHUB_WORKSPACE
+          if ($LASTEXITCODE -ne 0) { throw 'Could not map the build drive' }
+          'ORCA_BUILD_DRIVE_MAPPED=1' | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Install build tools
+        shell: pwsh
+        run: |
+          choco install strawberryperl nsis --no-progress -y
+          if ($LASTEXITCODE -ne 0) { throw 'Build tool installation failed' }
+      - name: Build dependencies
+        shell: cmd
+        run: build_win.bat -d --msvc --msbuild --arch x64 --vs 2022
+      - name: Build app, tests, and installer
+        shell: cmd
+        run: build_win.bat -s -i --tests --installer --msvc --msbuild --arch x64 --vs 2022
+      - name: Run slicing and process regressions
+        shell: pwsh
+        run: ./scripts/ci/test-windows.ps1
+      - name: Package portable app and installer
+        shell: pwsh
+        run: ./scripts/ci/package-windows.ps1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: nonplanar-windows-x64
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: test-results-windows-x64
+          path: build/test-results-*.txt
+          retention-days: 7
+      - name: Remove the temporary build drive
+        if: ${{ always() && env.ORCA_BUILD_DRIVE_MAPPED == '1' }}
+        shell: pwsh
+        working-directory: ${{ github.workspace }}
+        run: |
+          subst.exe O: /D
+  publish:
+    needs: windows
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+    uses: ./.github/workflows/publish-package.yml
+    with:
+      artifact: nonplanar-windows-x64
+      label: windows-x64

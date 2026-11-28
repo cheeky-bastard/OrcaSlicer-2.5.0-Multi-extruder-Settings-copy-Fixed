@@ -14,6 +14,9 @@ The current port is based on Orca main at cefc5e474e0f6a90adfe49a62d57ee474d8e55
 | U1 clearance fallback control | 16 assertions / one case |
 | Targeted custom-tool-change height restoration and parser checks | 14,912 assertions / two cases; also included in the upstream suite |
 | Color-picker JavaScript tests | 16 passed |
+| Preset import and configuration recovery | 304 assertions / 25 Windows cases |
+| Fresh-start U1 import | Printer, process and filament selected; source and copied files match; percentage widths retained |
+| Independent release publisher | Nine mocked API contract tests; no release created by these tests |
 
 The matrix uses public printer profiles, uniform 0.4 mm and mixed 0.2/0.4/0.6/0.8 mm nozzles, identity/remapped tools and percentage widths. It checks emitted G-code and native preview role colors, nominal widths, repeated application, reassignments and towers. All 112 configurations completed; none of the Slant cases in this run needed planar fallback.
 

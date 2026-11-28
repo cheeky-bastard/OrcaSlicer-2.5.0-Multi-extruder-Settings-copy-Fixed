@@ -19,6 +19,7 @@ This work lives on **feature/nonplanar-current**, based on upstream Orca main at
 | Custom tool-change lifts | Tracks relative Z moves from the cached position and keeps explicit position restores through cooling, so extrusion resumes at the planned printing height after a custom lift. |
 | Selected-head preview | Optional print-head clearance outline in Preview; changing the head profile refreshes its geometry and label. A reslice updates the actual clearance checks. |
 | Process/tool settings copy fixes | Copies saved/default process differences across compatible active tools, respecting mapped process columns and destination selection. |
+| Existing Orca presets | Automatically copies existing Orca user presets and enabled printer/material choices into this installation. Existing fork presets and selections take priority; a fresh setup retains the stock selections. |
 | Pancake extrusion fixes | Includes [PR104](https://github.com/ZimengXiong/PancakeSlicer/pull/104) for stationary Klipper conformal priming and [PR120](https://github.com/ZimengXiong/PancakeSlicer/pull/120) for volumetric limits on moving prime segments. |
 
 The imported methods include Auto, Manual, Curved tops, Smooth morph, Slant, Conformal layers and advanced rotary/field/routing options. Advanced route-search performance and rotary hardware operation remain unqualified.
@@ -29,17 +30,19 @@ Use a layer height suitable for every active nozzle; the mixed-nozzle tests use 
 
 ## Downloads and builds
 
-Download published packages from [Releases](https://github.com/cheeky-bastard/OrcaSlicer-2.5.0-Multi-extruder-Settings-copy-Fixed/releases). Development packages are available under **Actions → Build installers → a successful run → Artifacts**.
+Download published packages from [Releases](https://github.com/cheeky-bastard/OrcaSlicer-2.5.0-Multi-extruder-Settings-copy-Fixed/releases). Development packages are available under **Actions → Build Windows / Build Linux / Build macOS → Artifacts** as each build succeeds.
 
 | Platform | Packages prepared by GitHub Actions |
 | --- | --- |
 | Windows x64 | NSIS installer and portable ZIP |
-| macOS Apple Silicon and Intel | Universal DMG |
+| macOS Apple Silicon and Intel | Native DMGs; universal DMG when both architectures succeed |
 | Linux x86_64 and aarch64 | AppImage |
 
-Pushes to feature/nonplanar-current or main, pull requests and manual runs build these packages. Tags such as **v2.6.0-dev-nonplanar.1** also assemble a **draft prerelease**, matching source archive and SHA-256 checksums after all build/test jobs pass. Publishing the draft is a maintainer action.
+Windows, Linux and macOS run independently for pushes to feature/nonplanar-current or main, pull requests and manual runs. Successful packages are available without waiting for another platform. Tags such as **v2.6.0-dev-nonplanar.1** add each successful platform's assets and its own SHA-256 manifest to a **draft prerelease**. Source preparation runs separately. Publishing the draft is a maintainer action.
 
 Packages are unsigned and macOS packages are not notarized. This fork does not use upstream signing credentials. Its Windows install directory/registry identity, macOS bundle identifier and application data key are separate from stock Orca. The Windows portable ZIP includes a data_dir folder.
+
+On first use, the fork imports presets from the normal Orca user-data location, including the active account's presets and local/subscribed preset bundles. This is a one-time copy into the fork's own settings, so both applications can be used side by side. Cloud sessions, device databases and executable plugins are not imported. For stock portable data stored elsewhere, use a normal preset-bundle import or set `ORCA_PRESET_IMPORT_SOURCE` to that portable data directory before starting the fork. See [preset import behavior](docs/HLSD/orca-preset-import.md).
 
 See [Build and release instructions](docs/BUILDING_NONPLANAR.md) for source builds, workflow details and supported targets.
 

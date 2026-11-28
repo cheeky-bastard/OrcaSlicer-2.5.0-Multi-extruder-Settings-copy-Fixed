@@ -16,6 +16,10 @@
 - Extend slicing regressions to cover the updated upstream behavior; retain the 2.5.2 branch as a fallback.
 - Link one shared NanoSVG implementation through the core library so headless cache/profile tools and every test suite resolve the SVG parser without GUI definitions.
 - Avoid the Windows SDK's `small` macro in the CAD radius regression test.
+- Import existing Orca presets and installed printer/material choices automatically, keeping independent installation/settings identities and preserving fork edits.
+- Make read-only configuration recovery leave the original configuration and its backup unchanged.
+- Include the fork desktop launcher referenced by Linux installation and packaging.
+- Build Windows, Linux and macOS in independent runs, with per-architecture package publishing and checksum files; add native Mac DMGs alongside the optional universal DMG.
 
 ## 2.5.2 non-planar integration — experimental
 

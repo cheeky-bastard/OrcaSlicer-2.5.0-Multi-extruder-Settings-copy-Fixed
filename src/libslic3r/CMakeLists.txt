@@ -397,6 +397,8 @@ set(lisbslic3r_sources
     NSVGImplementation.cpp
     NSVGUtils.cpp
     NSVGUtils.hpp
+    OrcaPresetImport.cpp
+    OrcaPresetImport.hpp
     ObjColorUtils.cpp
     ObjColorUtils.hpp
     ObjectID.cpp

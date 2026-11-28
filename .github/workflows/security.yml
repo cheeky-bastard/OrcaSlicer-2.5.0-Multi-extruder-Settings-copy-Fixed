@@ -20,6 +20,8 @@ jobs:
         run: python3 -B tools/mcp/test_orca_mcp_attach.py
       - name: Verify color-picker state regressions
         run: node --test resources/web/dialog/ColorPickerDialog/colorpicker.test.js
+      - name: Verify independent release publishing
+        run: python3 -B scripts/ci/test-publish-package.py
       - name: Install hash-verified audit tools
         run: python3 scripts/ci/install-audit-tools.py build/audit-tools
       - name: Check source publication boundaries
