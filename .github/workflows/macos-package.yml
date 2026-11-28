@@ -26,8 +26,28 @@ jobs:
           persist-credentials: false
       - name: Install build tools
         run: brew install automake texinfo libtool pkgconf yasm nasm ninja gettext
+      - name: Identify dependency toolchain
+        id: toolchain
+        run: |
+          printf 'image=%s\n' "${ImageVersion:-unknown}" >> "$GITHUB_OUTPUT"
+          printf 'compiler=%s\n' "$(xcrun clang --version | shasum -a 256 | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+      - name: Restore compiled dependencies
+        id: deps-cache
+        continue-on-error: true
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: deps/build/${{ inputs.arch }}/OrcaSlicer_dep
+          key: macos-15-deps-v1-t12-${{ runner.arch }}-${{ inputs.arch }}-${{ steps.toolchain.outputs.image }}-${{ steps.toolchain.outputs.compiler }}-${{ hashFiles('deps/**', 'cmake/**', 'CMakeLists.txt', 'version.inc', 'build_release_macos.sh') }}
       - name: Build dependencies
+        if: steps.deps-cache.outputs.cache-hit != 'true'
         run: ./build_release_macos.sh -d -x -j 3 -a "$TARGET_ARCH" -t 12.0
+      - name: Save compiled dependencies before tests
+        if: steps.deps-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: deps/build/${{ inputs.arch }}/OrcaSlicer_dep
+          key: ${{ steps.deps-cache.outputs.cache-primary-key }}
       - name: Build app and tests
         run: ./build_release_macos.sh -s -n -x -T -j 3 -a "$TARGET_ARCH" -t 12.0
       - name: Run native regressions
