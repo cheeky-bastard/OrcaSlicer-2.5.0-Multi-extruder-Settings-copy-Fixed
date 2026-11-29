@@ -40,6 +40,9 @@ struct SlopeDetection
     vec3 up_direction;
 };
 uniform SlopeDetection slope;
+// Non-planar painting preview, independent of downward-facing support overhangs.
+uniform bool surface_slope_active;
+uniform float surface_slope_normal_z;
 
 out vec4 out_color;
 
@@ -94,6 +97,10 @@ void main()
             alpha = 1.0;
         }
     }
+    float upward = dot(transformed_normal, slope.up_direction);
+    if (surface_slope_active && upward > EPSILON && upward >= surface_slope_normal_z - EPSILON)
+        color = mix(color, vec3(1.0, 0.65, 0.1), 0.4);
+
     // First transform the normal into camera space and normalize the result.
     vec3 eye_normal = normalize(view_normal_matrix * triangle_normal);
 

@@ -38,6 +38,27 @@
 
 namespace Slic3r::Nonplanar {
 
+bool sublayer_walls_enabled(const PrintObject &object, const PrintRegion &region)
+{
+    if (!region.config().half_height_outer_walls.value && !region.config().nonplanar_sublayer_walls.value)
+        return false;
+    const PrintConfig &print = object.print()->config();
+    if (print.enable_mixed_color_sublayer.value)
+        return false;
+    const auto tools = object.object_extruders();
+    // Whole-layer Full Spectrum mixing also resolves logical tools later, in ToolOrdering.
+    // Keep its geometry intact rather than attaching a half-bead to an unresolved mixed slot.
+    for (unsigned int tool : tools)
+        if (tool < print.filament_is_mixed.size() && print.filament_is_mixed.get_at(tool))
+            return false;
+    const NonplanarMode mode = object.config().nonplanar_mode.value;
+    if (region.config().half_height_outer_walls.value && !print.nonplanar_enabled.value && mode == NonplanarMode::Off &&
+        !print.spiral_mode.value && !print.belt_printer.value)
+        return true;
+    return region.config().nonplanar_sublayer_walls.value && tools.size() <= 1 &&
+           (mode == NonplanarMode::Off || mode == NonplanarMode::Auto || curved_tops_mode(mode));
+}
+
 namespace {
 
 constexpr double SampleStep  = 0.5;
@@ -89,6 +110,7 @@ struct Wall
     std::vector<Sample> samples;
     std::vector<Run>    runs;
     bool                hole = false;
+    const PrintRegion  *region = nullptr;
 };
 
 struct LayerWalls
@@ -106,22 +128,48 @@ bool candidate(const ExtrusionPath &path, bool contoured)
            typeid(path) == typeid(ExtrusionPath);
 }
 
+bool enabled(const Layer &layer, const PrintRegion &region)
+{
+    if (layer.id() == 0 || layer.lower_layer == nullptr || layer.upper_layer == nullptr ||
+        !sublayer_walls_enabled(*layer.object(), region))
+        return false;
+    if (!region.config().half_height_outer_walls.value || layer.object()->print()->config().nonplanar_enabled.value)
+        return layer.height >= MinLayer - EPSILON;
+    // Keep first-layer width, flow and adhesion behavior confined to the first layer.
+    // The lower half-bead is emitted using its host layer's settings.
+    if (layer.lower_layer->id() == 0)
+        return false;
+    const Print &print = *layer.object()->print();
+    const PrintConfig &config = print.config();
+    const int filament = region.extruder(frExternalPerimeter);
+    int nozzle = filament - 1;
+    if ((print.is_BBL_printer() || !config.single_extruder_multi_material.value) && config.nozzle_diameter.size() > 1 &&
+        filament >= 1 && static_cast<size_t>(filament) <= config.filament_map.size()) {
+        const int mapped = config.filament_map.get_at(filament - 1);
+        if (mapped >= 1 && static_cast<size_t>(mapped) <= config.nozzle_diameter.size())
+            nozzle = mapped - 1;
+    }
+    const double configured_minimum = config.min_layer_height.get_at(nozzle);
+    // A zero minimum means Orca's default limit, as in Slicing.cpp.
+    const double minimum = configured_minimum == 0. ? FullPrintConfig::defaults().min_layer_height.get_at(0) :
+                                                    std::max(0.01, configured_minimum);
+    return layer.height * 0.5 >= minimum - EPSILON;
+}
+
 bool enabled(const Layer &layer)
 {
-    if (layer.id() == 0 || layer.lower_layer == nullptr || layer.upper_layer == nullptr || layer.height < MinLayer - EPSILON)
-        return false;
     for (const LayerRegion *region : layer.regions())
-        if (region->region().config().nonplanar_sublayer_walls.value)
+        if (enabled(layer, region->region()))
             return true;
     return false;
 }
 
-void collect(ExtrusionEntityCollection &c, std::vector<Wall> &out, bool contoured)
+void collect(ExtrusionEntityCollection &c, std::vector<Wall> &out, bool contoured, const PrintRegion &region)
 {
     for (ExtrusionEntity *&ee : c.entities) {
         ExtrusionPaths *owner = nullptr;
         if (auto *nested = dynamic_cast<ExtrusionEntityCollection *>(ee)) {
-            collect(*nested, out, contoured);
+            collect(*nested, out, contoured, region);
             continue;
         }
         if (auto *loop = dynamic_cast<ExtrusionLoop *>(ee))
@@ -131,6 +179,7 @@ void collect(ExtrusionEntityCollection &c, std::vector<Wall> &out, bool contoure
         else if (auto *path = dynamic_cast<ExtrusionPath *>(ee); path != nullptr && candidate(*path, contoured)) {
             Wall w;
             w.slot = &ee;
+            w.region = &region;
             out.emplace_back(std::move(w));
             continue;
         }
@@ -138,6 +187,7 @@ void collect(ExtrusionEntityCollection &c, std::vector<Wall> &out, bool contoure
             for (size_t i = 0; i < owner->size(); ++i)
                 if (candidate((*owner)[i], contoured)) {
                     Wall w;
+                    w.region = &region;
                     w.owner = owner;
                     w.index = i;
                     out.emplace_back(std::move(w));
@@ -424,9 +474,16 @@ void replace(const Layer &layer, const Wall &w, ExtrusionPaths &out)
     }
 }
 
-std::vector<std::pair<ExtrusionLoop *, Polygon>> outer_loops(Layer &layer)
+struct HostLoop
 {
-    std::vector<std::pair<ExtrusionLoop *, Polygon>> loops;
+    ExtrusionLoop *loop;
+    Polygon polygon;
+    const PrintRegion *region;
+};
+
+std::vector<HostLoop> outer_loops(Layer &layer)
+{
+    std::vector<HostLoop> loops;
     for (LayerRegion *region : layer.regions()) {
         std::vector<ExtrusionEntity *> stack(region->perimeters.entities.begin(), region->perimeters.entities.end());
         while (!stack.empty()) {
@@ -438,7 +495,7 @@ std::vector<std::pair<ExtrusionLoop *, Polygon>> outer_loops(Layer &layer)
                      loop != nullptr && std::any_of(loop->paths.begin(), loop->paths.end(), [](const ExtrusionPath &p) {
                          return p.role() == erExternalPerimeter || p.role() == erOverhangPerimeter;
                      }))
-                loops.emplace_back(loop, loop->polygon());
+                loops.push_back({ loop, loop->polygon(), &region->region() });
         }
     }
     return loops;
@@ -459,8 +516,7 @@ std::string split_sublayer_walls(PrintObject &object)
 {
     object.set_sublayer_walls_active(false);
     const NonplanarMode mode = object.config().nonplanar_mode.value;
-    if ((mode != NonplanarMode::Auto && mode != NonplanarMode::Off && !curved_tops_mode(mode)) ||
-        object.object_extruders().size() > 1)
+    if (mode != NonplanarMode::Auto && mode != NonplanarMode::Off && !curved_tops_mode(mode))
         return {};
     if (curved_tops_mode(mode) && !object.nonplanar_surfaces().empty() &&
         std::any_of(object.layers().begin(), object.layers().end(), [](const Layer *l) { return enabled(*l); }))
@@ -493,10 +549,10 @@ std::string split_sublayer_walls(PrintObject &object)
             if (!enabled(layer))
                 continue;
             for (LayerRegion *region : layer.regions())
-                if (region->region().config().nonplanar_sublayer_walls.value)
+                if (enabled(layer, region->region()))
                     for (ExtrusionEntity *ee : region->perimeters.entities)
                         if (auto *island = dynamic_cast<ExtrusionEntityCollection *>(ee))
-                            collect(*island, walls[k].walls, zaa_walls);
+                            collect(*island, walls[k].walls, zaa_walls, region->region());
             for (Wall &w : walls[k].walls)
                 sample(layer, walls[k], walls[k - 1], walls[k + 1], w);
         }
@@ -513,7 +569,7 @@ std::string split_sublayer_walls(PrintObject &object)
             if (k > 0 && !walls[k].walls.empty()) {
                 Lines lines;
                 for (const auto &loop : outer_loops(*layers[k - 1]))
-                    append(lines, loop.second.lines());
+                    append(lines, loop.polygon.lines());
                 host = AABBTreeLines::LinesDistancer<Line>(std::move(lines));
             }
             for (Wall &w : walls[k].walls) {
@@ -569,7 +625,7 @@ std::string split_sublayer_walls(PrintObject &object)
             Lines               lines;
             std::vector<size_t> line_loop;
             for (size_t i = 0; i < loops.size(); ++i)
-                for (const Line &l : loops[i].second.lines())
+                for (const Line &l : loops[i].polygon.lines())
                     lines.emplace_back(l), line_loop.emplace_back(i);
             const AABBTreeLines::LinesDistancer<Line> nearest(std::move(lines));
             const ExPolygons passes = curved_passes(object, *layers[k], host, PatchClear);
@@ -590,13 +646,16 @@ std::string split_sublayer_walls(PrintObject &object)
                     if (line_mid >= line_loop.size() || d_mid > scale_(HostReach))
                         continue;
                     const size_t host_loop = line_loop[line_mid];
+                    // Never move material across a part, modifier or tool boundary.
+                    if (loops[host_loop].region != w.region)
+                        continue;
                     auto near_loop = [&](const Point &q) {
                         const auto [d, line, p] = nearest.distance_from_lines_extra<false>(q);
                         return line < line_loop.size() && line_loop[line] == host_loop && d <= scale_(HostReach);
                     };
                     if (!near_loop(pts.front().to_point()) || !near_loop(pts.back().to_point()))
                         continue;
-                    ExtrusionLoop *best = loops[host_loop].first;
+                    ExtrusionLoop *best = loops[host_loop].loop;
                     size_t         own  = host.lslices.size();
                     const Point    on_loop = best->first_point();
                     for (size_t j = 0; j < host.lslices.size() && own == host.lslices.size(); ++j)

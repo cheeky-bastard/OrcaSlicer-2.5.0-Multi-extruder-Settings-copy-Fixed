@@ -810,6 +810,11 @@ void ConfigManipulation::toggle_print_fff_options(DynamicPrintConfig *config, in
     }
 
     bool have_perimeters = config->opt_int("wall_loops") > 0;
+    // Keep the saved choice: Full Spectrum owns sublayer heights whenever it is enabled.
+    const bool half_walls_available = have_perimeters && !config->opt_bool("enable_mixed_color_sublayer") &&
+        !config->opt_bool("nonplanar_enabled") && !config->opt_bool("spiral_mode") && !is_belt_printer;
+    toggle_field("half_height_outer_walls", half_walls_available, -1,
+        _L("Half-height outer walls require planar printing with wall loops above zero, without mixed color sublayers, spiral vase mode or a belt printer. Full Spectrum takes priority without clearing this setting."));
     const wxString wall_loops_reason = _L("Set wall loops above zero to use this setting.");
     for (auto el : { "extra_perimeters_on_overhangs", "ensure_vertical_shell_thickness", "detect_thin_wall", "detect_overhang_wall",
         "seam_position", "staggered_inner_seams", "wall_sequence", "outer_wall_line_width" })

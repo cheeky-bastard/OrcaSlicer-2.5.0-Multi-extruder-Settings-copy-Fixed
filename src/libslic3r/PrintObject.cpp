@@ -588,6 +588,8 @@ void PrintObject::make_perimeters()
     if (! this->set_started(posPerimeters))
         return;
 
+    // A reslice may suspend half-height walls (for example when Full Spectrum is enabled).
+    m_sublayer_walls_active = false;
     m_print->set_status(15, L("Generating walls"));
     BOOST_LOG_TRIVIAL(info) << "Generating walls..." << log_memory_info();
 
@@ -1243,7 +1245,7 @@ bool PrintObject::need_z_contouring() const
     const NonplanarMode mode = m_config.nonplanar_mode.value;
     if (mode == NonplanarMode::Off || curved_tops_mode(mode))
         for (size_t region_id = 0; region_id < this->num_printing_regions(); region_id++)
-            if (this->printing_region(region_id).config().nonplanar_sublayer_walls.value)
+            if (Nonplanar::sublayer_walls_enabled(*this, this->printing_region(region_id)))
                 return true;
     return false;
 }
@@ -2645,6 +2647,7 @@ bool PrintObject::invalidate_state_by_config_options(
             || opt_key == "nonplanar_top_order"
             || opt_key == "nonplanar_surface_spacing"
             || opt_key == "nonplanar_spiral_top"
+            || opt_key == "half_height_outer_walls"
             || opt_key == "nonplanar_sublayer_walls"
             || opt_key == "nonplanar_flow_mod"
             || opt_key == "nonplanar_adaptive_bands"
@@ -2730,6 +2733,11 @@ bool PrintObject::invalidate_step(PrintObjectStep step)
         step = posSlice;
     if (curved_tops_mode(m_config.nonplanar_mode.value) &&
         step >= posPrepareInfill && step <= posNonplanar && is_step_done(posNonplanarProjection))
+        step = posPerimeters;
+
+    // Half-beads replace perimeter geometry in place. Rebuild the original walls
+    // before contouring again, rather than splitting an already split path.
+    if (m_sublayer_walls_active && step >= posPrepareInfill && step <= posContouring)
         step = posPerimeters;
 
     if (step == posSlice || step == posPrepareInfill || step == posNonplanar)

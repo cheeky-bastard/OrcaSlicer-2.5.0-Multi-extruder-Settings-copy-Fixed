@@ -5860,6 +5860,16 @@ void PrintConfigDef::init_fff_params()
     def->mode     = comAdvanced;
     def->set_default_value(new ConfigOptionBool(true));
 
+    def = this->add("half_height_outer_walls", coBool);
+    def->label    = L("Half-height outer walls");
+    def->category = L("Quality");
+    def->tooltip  = L("Print eligible outer walls in two passes at half the layer height, while inner walls and infill keep their normal layer height. "
+                      "The extra pass uses the outer wall's filament and nozzle. First two and last layers, unsupported transitions and passes below the nozzle's minimum layer height keep their normal height. "
+                      "Full Spectrum takes priority: mixed color sublayers and objects using mixed filaments suspend this feature without clearing the setting. "
+                      "Available for planar printing without spiral vase mode or a belt printer.");
+    def->mode     = comAdvanced;
+    def->set_default_value(new ConfigOptionBool(false));
+
     def = this->add("nonplanar_sublayer_walls", coBool);
     def->label    = L("Half-height outer walls");
     def->category = L("Quality");

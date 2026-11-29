@@ -31,6 +31,8 @@ protected:
     void on_render_input_window(float x, float y, float bottom_limit) override;
     std::string on_get_name() const override;
     PainterGizmoType get_painter_type() const override;
+    float get_surface_slope_highlight_angle() const override
+    { return m_target == FacetTarget::Nonplanar && m_highlight_surface_slopes ? m_surface_slope_angle : -1.f; }
 
     void tool_changed(wchar_t old_tool, wchar_t new_tool);
 
@@ -45,7 +47,10 @@ protected:
 
 private:
     FacetTarget m_target;
+    bool m_highlight_surface_slopes = false;
+    float m_surface_slope_angle = 30.f;
     bool has_painted_facets() const;
+    void paint_highlighted_surfaces(EnforcerBlockerType state);
     bool on_init() override;
 
     //BBS:remove const

@@ -473,6 +473,10 @@ bool Print::invalidate_state_by_config_options(const ConfigOptionResolver & , co
     for (const t_config_option_key &opt_key : opt_keys) {
         if (layer_rules && (opt_key == "enable_prime_tower" || opt_key == "filament_diameter"))
             osteps.emplace_back(posSlice);
+        // Half-height walls modify perimeter geometry, so switching Full Spectrum must
+        // rebuild it before exporting, including when a saved half-wall choice resumes.
+        if (opt_key == "enable_mixed_color_sublayer" || opt_key == "filament_is_mixed")
+            osteps.emplace_back(posPerimeters);
         if (steps_exclusion_geometry.find(opt_key) != steps_exclusion_geometry.end()) {
             // Exclusions are consumed while generating brims, support, tree
             // support and wipe-tower geometry, not only during final export.

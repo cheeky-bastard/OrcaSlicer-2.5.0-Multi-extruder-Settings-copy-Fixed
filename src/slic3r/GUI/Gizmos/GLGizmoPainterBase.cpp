@@ -131,7 +131,15 @@ void GLGizmoPainterBase::render_triangles(const Selection& selection, const std:
     if (!shader)
         return;
     shader->start_using();
-    ScopeGuard guard([shader]() { if (shader) shader->stop_using(); });
+    ScopeGuard guard([shader]() {
+        if (shader) {
+            shader->set_uniform("surface_slope_active", false);
+            shader->stop_using();
+        }
+    });
+    const float surface_angle = get_surface_slope_highlight_angle();
+    shader->set_uniform("surface_slope_active", surface_angle >= 0.f);
+    shader->set_uniform("surface_slope_normal_z", float(std::cos(Geometry::deg2rad(std::max(0.f, surface_angle)))));
 
     ClippingPlaneDataWrapper clp_data = this->get_clipping_plane_data();
     shader->set_uniform("clipping_plane", clp_data.clp_dataf);

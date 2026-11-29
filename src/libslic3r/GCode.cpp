@@ -28,6 +28,7 @@
 #include "Nonplanar/PatchTools.hpp"
 #include "Flow.hpp"
 #include "Nonplanar/BeadModel.hpp"
+#include "Nonplanar/SubLayerWalls.hpp"
 #include "Nonplanar/SpiralTop.hpp"
 #include "Nonplanar/PatchTools.hpp"
 #include "Nonplanar/Validate.hpp"
@@ -9737,7 +9738,7 @@ std::string GCode::extrude_raised_walls(const Print &print, const std::vector<La
         const PrintObject &object = layer_to_print.original_object != nullptr ? *layer_to_print.original_object : *layer->object();
         for (const LayerRegion *layerm : layer->regions()) {
             const PrintRegion &region = layerm->region();
-            if (!region.config().nonplanar_sublayer_walls.value || region.extruder(frExternalPerimeter) - 1 != extruder_id)
+            if (!Nonplanar::sublayer_walls_enabled(object, region) || region.extruder(frExternalPerimeter) - 1 != extruder_id)
                 continue;
             std::vector<const ExtrusionPath *> raised;
             std::vector<const ExtrusionEntity *> stack(layerm->perimeters.entities.begin(), layerm->perimeters.entities.end());
@@ -12989,8 +12990,13 @@ std::string GCode::_extrude_piece(const ExtrusionPath &path, const std::string &
     Point first_point = path.first_point();
     const double absolute_first_z = z_absolute ? absolute_point(path.polyline.points.front()).z() : 0.;
     const bool positioned = !m_conformal_points.empty() && dynamic_cast<const ExtrusionPathConformal *>(&path) != nullptr;
+    // A half-wall can begin at the preceding path's XY but at a different Z.
+    // Position before extruding, and restore nominal Z for the next ordinary feature.
+    const double half_wall_first_z = m_nominal_z + (path.z_contoured ? unscale<double>(path.polyline.points.front().z()) : 0.);
+    const bool half_wall_z_travel = m_layer != nullptr && m_layer->object()->sublayer_walls_active() &&
+        sloped == nullptr && !z_absolute && std::abs(m_writer.get_position().z() - half_wall_first_z) > 0.0005;
     if (!positioned && (!m_last_pos_defined || m_last_pos.to_point() != first_point || m_need_change_layer_lift_z ||
-        slope_need_z_travel || (z_absolute && std::abs(m_writer.get_position().z() - absolute_first_z) > 0.0005))) {
+        slope_need_z_travel || half_wall_z_travel || (z_absolute && std::abs(m_writer.get_position().z() - absolute_first_z) > 0.0005))) {
         const bool _last_pos_undefined = !m_last_pos_defined;
 
         double z = DBL_MAX;

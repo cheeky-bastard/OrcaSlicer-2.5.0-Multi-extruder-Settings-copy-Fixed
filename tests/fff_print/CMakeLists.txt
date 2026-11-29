@@ -22,6 +22,7 @@ add_executable(${_TEST_NAME}_tests
 	test_gcodewriter.cpp
 	test_imex_mode_gcode.cpp
 	test_imex_slice_offset.cpp
+	test_half_height_walls.cpp
 	test_nonplanar_emit.cpp
 	test_nonplanar_disabled.cpp
 	test_nonplanar_shells.cpp

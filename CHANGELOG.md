@@ -1,5 +1,15 @@
 # Changelog
 
+## Feature addition Case 0004 — NP painting + half-height walls
+
+- Add planar Half-height outer walls under Quality → Layer height. Preserve feature tools and mapped nozzle widths; Full Spectrum takes priority without stacking height reductions or clearing the saved choice.
+- Rebuild half-wall geometry after infill edits and position the nozzle before each raised pass; retain first-layer adhesion settings and guard region tool transitions.
+
+- Add Include highlighted and Exclude highlighted actions to apply the surface-angle preview to non-planar painting in one undoable operation.
+
+- Add height-range and angle-controlled Fill tools to non-planar region painting, retaining include/exclude, erase, undo and 3MF annotations.
+- Add an independent upward-surface-angle preview with a configurable maximum slope; leave seam painting controls unchanged.
+
 ## Feature addition Case 0003 — Toolhead editor + test models
 
 - Keep model-catalog regression tests compatible with C++17 compilers on every platform.

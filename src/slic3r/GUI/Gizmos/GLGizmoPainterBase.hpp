@@ -235,6 +235,11 @@ public:
     bool on_mouse(const wxMouseEvent &mouse_event) override;
 
 protected:
+    // Negative disables the non-planar preview; otherwise the maximum upward-facing slope from horizontal.
+    virtual float get_surface_slope_highlight_angle() const { return -1.f; }
+    // Shared with derived painters so batch actions use the same model/assembly transforms as rendering.
+    std::vector<Transform3d> mesh_trafo_matrices() const;
+
     // Draws every model part's selector, except `skip`'s when given.
     virtual void render_triangles(const Selection& selection, const ModelVolume* skip = nullptr) const;
     // The same, skipping every part in `skip`. A gizmo can have a preview standing in for more than one
@@ -350,7 +355,6 @@ private:
 
     bool is_mesh_point_clipped(const Vec3d& point, const Transform3d& trafo) const;
     // World transforms of the model parts, in mo->volumes order.
-    std::vector<Transform3d> mesh_trafo_matrices() const;
     void update_raycast_cache(const Vec2d& mouse_position,
                               const Camera& camera,
                               const std::vector<Transform3d>& trafo_matrices) const;
