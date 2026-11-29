@@ -425,6 +425,9 @@ public:
 
 class Choice;
 
+// Refresh user and supplied head profiles in every live head selector.
+void refresh_nonplanar_head_choices();
+
 class DynamicList
 {
 public:

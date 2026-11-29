@@ -1,0 +1,140 @@
+{
+  "source": "https://github.com/ZimengXiong/PancakeSlicer",
+  "commit": "4b1599d0e48d002e68f4a09c141dabab8e7ca6d8",
+  "license": "AGPL-3.0",
+  "catalog_source": "web/src/components/FirstRun.tsx",
+  "files": [
+    {
+      "file": "serpentine_waves-10.drc",
+      "original": "web/src/samples/serpentine_waves.drc",
+      "nominal_top_slope_degrees": 10,
+      "sha256": "d76a1e1dbf94d070009a8072aef5ff8b2169bce24967370713b7de038010a2a0"
+    },
+    {
+      "file": "serpentine_waves-15.drc",
+      "original": "web/src/samples/serpentine_waves-15.drc",
+      "nominal_top_slope_degrees": 15,
+      "sha256": "92ada9f40e5f987383d80dd27a13a8229d914685fcb7866d9ec3fd43ce968178"
+    },
+    {
+      "file": "serpentine_waves-27.drc",
+      "original": "web/src/samples/serpentine_waves-27.drc",
+      "nominal_top_slope_degrees": 27,
+      "sha256": "c4e390cf0c368ae0a6d8e98bbdae2bcd532598576c8768ae4d7cda356c937d02"
+    },
+    {
+      "file": "serpentine_waves-43.drc",
+      "original": "web/src/samples/serpentine_waves-43.drc",
+      "nominal_top_slope_degrees": 43,
+      "sha256": "6cba12741612332d1150c0c9cc7b2ebde46f9109ec8fba147d9d0aa05d52e18e"
+    },
+    {
+      "file": "serpentine_waves-47.drc",
+      "original": "web/src/samples/serpentine_waves-47.drc",
+      "nominal_top_slope_degrees": 47,
+      "sha256": "9e05d70e086c1d1e54bb446a93adb6699ee768ac8476848db3f7d5d7019feb62"
+    },
+    {
+      "file": "four_pyramids-10.drc",
+      "original": "web/src/samples/four_pyramids.drc",
+      "nominal_top_slope_degrees": 10,
+      "sha256": "06f026b02eb2ceef30cc75dc1e3e2c8c141209ca42f7dc21d2b581d3b3444162"
+    },
+    {
+      "file": "four_pyramids-15.drc",
+      "original": "web/src/samples/four_pyramids-15.drc",
+      "nominal_top_slope_degrees": 15,
+      "sha256": "8ddb6cb35d3ad3ee244c9e0e9e96996c7702cc55bf3f9c355f96fcccb2dddf5e"
+    },
+    {
+      "file": "four_pyramids-27.drc",
+      "original": "web/src/samples/four_pyramids-27.drc",
+      "nominal_top_slope_degrees": 27,
+      "sha256": "477cd70afb902f79f7be7b0d99d941b17b604debb8caf9bc04b3a19992179338"
+    },
+    {
+      "file": "four_pyramids-43.drc",
+      "original": "web/src/samples/four_pyramids-43.drc",
+      "nominal_top_slope_degrees": 43,
+      "sha256": "395f593bef3bd68ee2e901d82730bf906d39bedf1a8388f2d1e2030376ec8aa7"
+    },
+    {
+      "file": "chevron_ridges-10.drc",
+      "original": "web/src/samples/chevron_ridges.drc",
+      "nominal_top_slope_degrees": 10,
+      "sha256": "b6cfa7a5d0f2dbb54b746ea710c71c29a358c785f100ddd0a7614d903261048d"
+    },
+    {
+      "file": "chevron_ridges-15.drc",
+      "original": "web/src/samples/chevron_ridges-15.drc",
+      "nominal_top_slope_degrees": 15,
+      "sha256": "b4d9796ab750566e14e3ed6f375a50ac5231144011ee6c9f354ba6e3a6b7b0be"
+    },
+    {
+      "file": "chevron_ridges-27.drc",
+      "original": "web/src/samples/chevron_ridges-27.drc",
+      "nominal_top_slope_degrees": 27,
+      "sha256": "d20b0ec6a9258b356f1c92f5601f7bf02efc5c02fa501e253ed1285e767e96a4"
+    },
+    {
+      "file": "chevron_ridges-43.drc",
+      "original": "web/src/samples/chevron_ridges-43.drc",
+      "nominal_top_slope_degrees": 43,
+      "sha256": "1a185b5bebff6ce0ce2ded39c198c8a2d4c1b12673d9a5d8d136131688be2ce6"
+    },
+    {
+      "file": "ripple_cylinder-10.drc",
+      "original": "web/src/samples/ripple_cylinder.drc",
+      "nominal_top_slope_degrees": 10,
+      "sha256": "03284a59a83b73b293faad241ac8c9e5dbbf2a1680fe7c0257f45872858f6079"
+    },
+    {
+      "file": "ripple_cylinder-15.drc",
+      "original": "web/src/samples/ripple_cylinder-15.drc",
+      "nominal_top_slope_degrees": 15,
+      "sha256": "8a10e3dfb81516c1bc64e9f661e84ebf7814ac19e7808a69b86a4a8b150b9b55"
+    },
+    {
+      "file": "ripple_cylinder-27.drc",
+      "original": "web/src/samples/ripple_cylinder-27.drc",
+      "nominal_top_slope_degrees": 27,
+      "sha256": "8326ff176cafa71d621497a0c02a9d2db349f11f1fe92db9cc396bb1aeb7f81f"
+    },
+    {
+      "file": "ripple_cylinder-43.drc",
+      "original": "web/src/samples/ripple_cylinder-43.drc",
+      "nominal_top_slope_degrees": 43,
+      "sha256": "e28ee89220f96d0af67927fb03bda53e22bae37798b1e52bd73f692464357af3"
+    },
+    {
+      "file": "wavy_cylinder-10.drc",
+      "original": "web/src/samples/wavy_cylinder.drc",
+      "nominal_top_slope_degrees": 10,
+      "sha256": "5b1e8c955ce8b31f647509dd4a7b8f597b662a0e7e06d400db0be879ae0019c5"
+    },
+    {
+      "file": "wavy_cylinder-15.drc",
+      "original": "web/src/samples/wavy_cylinder-15.drc",
+      "nominal_top_slope_degrees": 15,
+      "sha256": "175e25d3c6d153e6ca45125811e5bbc0cb535670c7753dd6c4c162e76ed9b519"
+    },
+    {
+      "file": "wavy_cylinder-20.drc",
+      "original": "web/src/samples/wavy_cylinder-20.drc",
+      "nominal_top_slope_degrees": 20,
+      "sha256": "6f56a91e26a855c63de7f5ed0af9e7c4aeba7abaa8724bf931d13ae3351e2f44"
+    },
+    {
+      "file": "wavy_cylinder-27.drc",
+      "original": "web/src/samples/wavy_cylinder-27.drc",
+      "nominal_top_slope_degrees": 27,
+      "sha256": "3c88fc5d2210bcf50741a71a0cb01ad87d7f04cb1c046a0178ac7a6a5fedb96e"
+    },
+    {
+      "file": "wavy_cylinder-43.drc",
+      "original": "web/src/samples/wavy_cylinder-43.drc",
+      "nominal_top_slope_degrees": 43,
+      "sha256": "620c1287ddc2db74ce55d668942546e0463e1233fbf5f97c0859ff79e947226f"
+    }
+  ]
+}

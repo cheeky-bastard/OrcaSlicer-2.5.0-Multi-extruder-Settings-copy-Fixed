@@ -24,6 +24,7 @@
 #include <catch2/catch_message.hpp>
 #include <catch2/generators/catch_generators.hpp>
 #include "libslic3r/PresetBundle.hpp"
+#include "libslic3r/Nonplanar/HeadEnvelope.hpp"
 #include "libslic3r/IMEXHelpers.hpp"
 #include "libslic3r/ParallelResolve.hpp"
 #include "libslic3r/AppConfig.hpp"
@@ -9469,4 +9470,40 @@ TEST_CASE("The cloud diff force-emits a disabled override only where the cloud w
     CHECK(key_values["filament_retract_before_wipe"] == "nil");
     // An ironing override defaults to nil: an absent key stays nil, so it is not sent.
     CHECK(key_values.count("filament_ironing_flow") == 0);
+}
+
+TEST_CASE("Embedded print-head geometry survives matching local printer presets", "[Preset][Bundle][HeadSnapshot][Regression]")
+{
+    const bool inherits_system = GENERATE(false, true);
+    CAPTURE(inherits_system);
+    ScopedPresetDataDir data_dir;
+    PresetBundle bundle;
+    if (inherits_system) {
+        Preset &system = add_inmemory_preset(bundle.printers, "Snapshot System Printer");
+        system.is_system = true;
+    }
+    add_inmemory_preset(bundle.printers, "Snapshot Printer", inherits_system ? "Snapshot System Printer" : "");
+    DynamicPrintConfig config = published_pla_file_config();
+    config.opt_string("printer_settings_id", true) = "Snapshot Printer";
+    config.set_key_value("inherits_group", new ConfigOptionStrings({"", "", inherits_system ? "Snapshot System Printer" : ""}));
+    config.set_key_value("different_settings_to_system", new ConfigOptionStrings({"nonplanar_head", "", ""}));
+    const auto envelope = nlohmann::json{
+        {"schema", "orca.head_envelope.v1"}, {"id", "fixture-custom-head-uninstalled"}, {"name", "Embedded custom head"},
+        {"boxes", {{{"name", "body"}, {"min", {-10., -12., 4.}}, {"max", {10., 12., 20.}}}}}};
+    const std::string snapshot = nlohmann::json{{"reference", "fixture-custom-head-uninstalled"}, {"envelope", envelope}}.dump();
+    config.set_key_value("nonplanar_head", new ConfigOptionString("fixture-custom-head-uninstalled"));
+    config.set_key_value("nonplanar_head_snapshot", new ConfigOptionString(snapshot));
+    Preset::normalize(config);
+    bundle.load_config_model("embedded-head.3mf", std::move(config));
+    CHECK(bundle.printers.get_edited_preset().config.opt_string("nonplanar_head_snapshot") == snapshot);
+    // A project-only snapshot must not modify the saved local printer.
+    const Preset *saved = bundle.printers.find_preset("Snapshot Printer", false, true);
+    REQUIRE(saved != nullptr);
+    CHECK(saved->config.opt_string("nonplanar_head_snapshot").empty());
+    PrintConfig effective;
+    effective.apply(bundle.full_config(), true);
+    const auto head = Nonplanar::resolve_full_head_envelope(effective);
+    CHECK(head.id == "fixture-custom-head-uninstalled");
+    REQUIRE(head.boxes.size() == 1);
+    CHECK_THAT(head.boxes.front().min.z(), Catch::Matchers::WithinAbs(4., 1e-9));
 }

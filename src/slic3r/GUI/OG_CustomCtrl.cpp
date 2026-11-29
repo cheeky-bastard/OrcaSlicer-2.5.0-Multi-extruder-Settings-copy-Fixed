@@ -587,6 +587,15 @@ void OG_CustomCtrl::correct_widgets_position(wxSizer* widget, const Line& line, 
     auto children = widget->GetChildren();
     wxPoint line_pos = get_pos(line, field);
     int line_height = get_height(line);
+    // Inline actions follow the field, including in groups that split options into rows.
+    if (widget == line.extra_widget_sizer && !line.widget && line.get_options().size() == 1) {
+        if (Field *option = opt_group->get_field(line.get_options().front().opt_id))
+            if (wxWindow *window = option->getWindow()) {
+                line_pos = window->GetPosition();
+                line_pos.x += window->GetSize().x;
+                line_height = window->GetSize().y;
+            }
+    }
     for (auto child : children)
         if (child->IsWindow()) {
             wxPoint pos = line_pos;
@@ -721,9 +730,6 @@ void OG_CustomCtrl::CtrlLine::correct_items_positions()
         ctrl->correct_window_position(og_line.near_label_widget_win, og_line);
     if (og_line.widget_sizer)
         ctrl->correct_widgets_position(og_line.widget_sizer, og_line);
-    if (og_line.extra_widget_sizer)
-        ctrl->correct_widgets_position(og_line.extra_widget_sizer, og_line);
-
     const std::vector<Option>& option_set = og_line.get_options();
     for (auto opt : option_set) {
         Field* field = ctrl->opt_group->get_field(opt.opt_id);
@@ -734,6 +740,8 @@ void OG_CustomCtrl::CtrlLine::correct_items_positions()
         else if (field->getWindow())
             ctrl->correct_window_position(field->getWindow(), og_line, field);
     }
+    if (og_line.extra_widget_sizer)
+        ctrl->correct_widgets_position(og_line.extra_widget_sizer, og_line);
 }
 
 void OG_CustomCtrl::CtrlLine::msw_rescale()

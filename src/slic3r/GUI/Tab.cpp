@@ -1,3 +1,5 @@
+#include "NonplanarHeadDialog.hpp"
+#include "libslic3r/Nonplanar/HeadEnvelope.hpp"
 #include <nlohmann/json.hpp>
 #include <boost/nowide/fstream.hpp>
 #include <system_error>
@@ -3726,23 +3728,43 @@ void TabPrint::build()
             Option head_option = optgroup->get_option("nonplanar_head");
             head_option.opt.mode = comSimple;
             head_option.opt.gui_type = ConfigOptionDef::GUIType::select_open;
-            head_option.opt.enum_values = {""};
-            head_option.opt.enum_labels = {L("Use printer head profile")};
-            const auto heads_dir = std::filesystem::u8path(resources_dir()) / "nonplanar" / "heads";
-            std::error_code head_error;
-            for (std::filesystem::directory_iterator it(heads_dir, head_error), end; !head_error && it != end; it.increment(head_error)) {
-                if (it->path().extension() != ".json")
-                    continue;
-                boost::nowide::ifstream input(it->path().u8string());
-                const auto head = nlohmann::json::parse(input, nullptr, false);
-                if (!head.is_object())
-                    continue;
-                const std::string id = head.contains("id") && head["id"].is_string() ? head["id"].get<std::string>() : it->path().stem().u8string();
-                const std::string label = head.contains("name") && head["name"].is_string() ? head["name"].get<std::string>() : id;
-                head_option.opt.enum_values.push_back(id);
-                head_option.opt.enum_labels.push_back(label);
-            }
-            optgroup->append_single_option_line(head_option);
+            head_option.opt.enum_values.clear();
+            head_option.opt.enum_labels.clear();
+            Line line = optgroup->create_single_option_line(head_option);
+            line.append_widget([this](wxWindow *parent) {
+                auto *sizer = new wxBoxSizer(wxHORIZONTAL);
+                auto *edit = new Button(parent, wxEmptyString, "edit", 0, 16);
+                edit->SetName(_L("Edit head…"));
+                edit->SetStyle(ButtonStyle::Regular, ButtonType::Icon);
+                edit->SetToolTip(_L("Edit a custom copy of the selected print head, with a live clearance-geometry preview."));
+                edit->Bind(wxEVT_BUTTON, [this, edit](wxCommandEvent &e) {
+                    e.Skip();
+                    edit->CallAfter([this] {
+                        PrintConfig effective;
+                        effective.apply(m_preset_bundle->printers.get_edited_preset().config, true);
+                        effective.apply(*m_config, true);
+                        if (effective.nonplanar_head.value.empty()) {
+                            const auto &printer = m_preset_bundle->printers.get_edited_preset().config;
+                            if (const auto *head = printer.option<ConfigOptionString>("nonplanar_head"))
+                                effective.nonplanar_head.value = head->value;
+                            if (effective.nonplanar_head_snapshot.value.empty())
+                                if (const auto *snapshot = printer.option<ConfigOptionString>("nonplanar_head_snapshot"))
+                                    effective.nonplanar_head_snapshot.value = snapshot->value;
+                        }
+                        NonplanarHeadDialog dialog(wxGetApp().mainframe, Nonplanar::resolve_full_head_envelope(effective));
+                        if (dialog.ShowModal() != wxID_OK) return;
+                        const auto &head = dialog.saved_head();
+                        refresh_nonplanar_head_choices();
+                        DynamicPrintConfig changed = *m_config;
+                        changed.set_key_value("nonplanar_head", new ConfigOptionString(head.id));
+                        load_config(changed);
+                        on_value_change("nonplanar_head", head.id);
+                    });
+                });
+                sizer->Add(edit, 0, wxLEFT, parent->FromDIP(4));
+                return sizer;
+            });
+            optgroup->append_line(line);
             return;
         }
         const auto labels = axis_labels.find(key);

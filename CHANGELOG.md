@@ -1,5 +1,17 @@
 # Changelog
 
+## Feature addition Case 0003 — Toolhead editor + test models
+
+- Pan the head-editor preview with a right-button drag in any projection; Fit restores its position, zoom and orientation.
+- Match the editor's default isometric orientation to Orca's camera from above, correcting the reversed-looking editor view while retaining actual head coordinates.
+- Add a compact print-head editor action beside the head selector, opening component dimensions, flags, clearance parameters and an orbitable preview in a separate window.
+- Save custom head copies in the application data directory, refresh the live selector and retain native 3MF snapshot portability.
+- Preserve embedded custom-head geometry when a receiving machine already has the project's printer preset; keep the saved local printer unchanged.
+- Add JSON import/export inside the head editor for sharing geometry, component flags, clearance parameters and measurement notes; imports remain drafts until Save as.
+- Correct sidebar inline-action creation and positioning for custom option controls.
+- Add the Non Planar Test models context submenu with Pancake's five starter-model families and 22 angle variants, retaining source provenance and licensing.
+- Load example geometry without replacing the current printer/process settings. A resource catalog supports additional contributed models.
+
 ## Bugfix Case 0002
 
 - Commit print-head dropdown selections using the UTF-8 string type expected by the current Orca settings layer. A displayed head choice previously could leave the prior head active for slicing and preview.

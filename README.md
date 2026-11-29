@@ -11,6 +11,7 @@ This work lives on **feature/nonplanar-current**, based on upstream Orca main at
 | Change | Result |
 | --- | --- |
 | Optional non-planar slicing | Enable it in **Process → Others → Special mode**. A dedicated **Non-planar** tab appears with settings grouped by purpose. The feature defaults to off. |
+| Non-planar test models | Right-click the bed, plate or an object in Prepare and choose **Non Planar Test models**. Includes five Pancake model families and 22 angle variants, loaded using your current printer and process settings. |
 | Feature colors and tools | Assign separate filaments to outer/inner walls, sparse/internal solid infill and top/bottom surfaces on supported independent toolchangers. |
 | Mixed nozzle diameters | Percentage line widths resolve through the filament-to-nozzle map, including 0.2/0.4/0.6/0.8 mm combinations. Curved finishing widths use the assigned nozzle. |
 | Curved path optimization fix | Preserves curved walls and infill through Orca's native optimizer; corrects a distance-unit mismatch that removed walls and produced long straight chords. |
@@ -18,6 +19,7 @@ This work lives on **feature/nonplanar-current**, based on upstream Orca main at
 | Prime tower scheduling fix | Prevents height-band fragmentation from producing thousands of logical passes and an oversized tower falsely reported outside the bed. Printable-area checks remain active. |
 | Clearance-repair hang fix | Prevents the background slicing worker waiting for itself during repair or planar fallback. External edits and user cancellation retain normal handling. |
 | Custom tool-change lifts | Tracks relative Z moves from the cached position and keeps explicit position restores through cooling, so extrusion resumes at the planned printing height after a custom lift. |
+| Custom print-head editor | A pencil beside the Print head selector opens a component editor with a live geometry preview. Save custom copies with adjustable components, margins and nozzle allowances; custom head geometry travels with saved 3MF projects. Import/export standalone JSON profiles inside the editor to share measured definitions. |
 | Selected-head preview | Optional print-head clearance outline in Preview; changing the head profile refreshes its geometry and label. A reslice updates the actual clearance checks. |
 | Bugfix Case 0002: head selection | Commits the Print head dropdown to the actual configuration, so slicing, preview and saved projects use the selected profile. The preview also honours "Use printer head profile". |
 | Process/tool settings copy fixes | Copies saved/default process differences across compatible active tools, respecting mapped process columns and destination selection. |
@@ -42,7 +44,7 @@ Download published packages from [Releases](https://github.com/cheeky-bastard/Or
 
 Windows, Linux and macOS run independently for pushes to feature/nonplanar-current or main, pull requests and manual runs. Successful packages are available without waiting for another platform. Tags such as **v2.6.0-dev-nonplanar.1** add each successful platform's assets and its own SHA-256 manifest to a **draft prerelease**. Source preparation runs separately. Publishing the draft is a maintainer action.
 
-Actions run titles use the commit title followed by the platform, so labels such as **Bugfix Case 0001** and **Bugfix Case 0002** identify each patch across all three runs. Manual runs also accept an optional `build_label` for case tracking.
+Actions run titles use the commit title followed by the platform, so labels such as **Bugfix Case 0002** and **Feature addition Case 0003 — Toolhead editor + test models** identify each patch across all three runs. Manual runs also accept an optional `build_label` for case tracking.
 
 Packages are unsigned and macOS packages are not notarized. This fork does not use upstream signing credentials. Its Windows install directory/registry identity, macOS bundle identifier and application data key are separate from stock Orca. The Windows portable ZIP includes a data_dir folder.
 
@@ -54,7 +56,9 @@ See [Build and release instructions](docs/BUILDING_NONPLANAR.md) for source buil
 
 The current upstream port has been built and tested on **Windows x64**. Native suites passed 4,417,164 core assertions, 63,636 upstream FFF assertions and 338,147 non-planar assertions. The feature/nozzle matrix passed **112 configurations and 3,378 assertions**, covering both printer profiles, uniform and mixed nozzles, remapped tools, percentage widths, preview colors, repeat slicing and prime towers. Custom tool-change height restoration is covered by regression tests. The conditional settings tab, selected-head outline and preview toggle were checked in the application.
 
-The configured feature-color project retained curved walls and infill, with model feature path lengths within 0.25% of the matching single-color slice. That comparison used clearance overrides and does not qualify physical printer clearance. Stricter head settings can produce planar fallback. The broad matrix uses a synthetic head. Hosted Case 0001 packages passed for Windows, both Linux architectures and native/universal macOS; Case 0002 requires its own platform qualification. Physical printing and firmware operation remain unqualified. Full local clang-tidy analysis did not complete; no passing result is claimed.
+The configured feature-color project retained curved walls and infill, with model feature path lengths within 0.25% of the matching single-color slice. That comparison used clearance overrides and does not qualify physical printer clearance. Stricter head settings can produce planar fallback. The broad matrix uses a synthetic head. Hosted Cases 0001 and 0002 packages passed for Windows, both Linux architectures and native/universal macOS. Feature addition Case 0003 has local Windows validation; its hosted platform builds run separately. Physical printing and firmware operation remain unqualified. Full local clang-tidy analysis did not complete; no passing result is claimed.
+
+The Case 0003 additions passed 4,242,468 head-envelope/preview assertions, 264 model-catalog assertions and 6,637 preset-bundle assertions, including 12 embedded-head regression assertions. Expert-mode interface checks covered all 22 model imports, head editing, JSON sharing, 3MF portability and a slice using an embedded custom head absent from the local library. The editor supports rotation, zoom and right-drag panning; automated checks covered its views and reset behavior, while the drag gesture itself remains manually qualified.
 
 The workflows gate builds on secret scanning, source-boundary checks, workflow validation and workflow security auditing. Passing those tools is not a complete security assessment of this large upstream codebase. See [SECURITY](SECURITY.md) and [validation scope](docs/VALIDATION_NONPLANAR.md).
 

@@ -1,7 +1,9 @@
+#include "libslic3r/Format/ProjectStrategy.hpp"
 #include "libslic3r/Config.hpp"
 #include "libslic3r/libslic3r.h"
 #include "libslic3r/PresetBundle.hpp"
 #include "libslic3r/Model.hpp"
+#include "libslic3r/Nonplanar/TestModels.hpp"
 
 #include "GUI_Factories.hpp"
 #include "GUI_ObjectList.hpp"
@@ -40,6 +42,8 @@
 #include <cstddef>
 #include <functional>
 #include <boost/filesystem/path.hpp>
+#include <boost/filesystem/operations.hpp>
+#include <exception>
 #include "libslic3r/Utils.hpp"
 #include "libslic3r/Format/bbs_3mf.hpp"
 #include "slic3r/GUI/Jobs/Job.hpp"
@@ -739,6 +743,46 @@ wxMenu* MenuFactory::append_submenu_add_handy_model(wxMenu* menu, ModelVolumeTyp
     }
 
     return sub_menu;
+}
+
+void MenuFactory::append_nonplanar_test_models(wxMenu *menu)
+{
+    static const auto groups = [] {
+        try {
+            const auto catalog = boost::filesystem::path(resources_dir()) / "nonplanar" / "test_models" / "catalog.json";
+            return Nonplanar::load_test_model_catalog(catalog.string());
+        } catch (const std::exception &error) {
+            BOOST_LOG_TRIVIAL(error) << "Non-planar test models: " << error.what();
+            return std::vector<Nonplanar::TestModelGroup>{};
+        }
+    }();
+    const auto can_add = [] { return plater() && plater()->can_add_model(); };
+    const auto group_label = [](const std::string &label) {
+        // Bundled names are extracted for translation; contributed names remain UTF-8.
+        static const std::array<const char *, 5> labels{
+            L("Serpentine waves"), L("Four pyramids"), L("Chevron ridges"), L("Ripple cylinder"), L("Wavy cylinder")};
+        for (const char *name : labels)
+            if (label == name)
+                return _L(name);
+        return from_u8(label);
+    };
+    auto submenu = new wxMenu;
+    for (const auto &group : groups) {
+        auto variants = new wxMenu;
+        for (const auto &model : group.models) {
+            const auto file = boost::filesystem::path(resources_dir()) / "nonplanar" / "test_models" / model.file;
+            append_menu_item(variants, wxID_ANY, from_u8(model.label),
+                _L("Load model geometry using the current printer and process settings."),
+                [file](wxCommandEvent &) {
+                    if (Plater *pl = plater())
+                        pl->load_files({file}, LoadStrategy::LoadModel);
+                }, "", variants, [file, can_add] { return can_add() && boost::filesystem::is_regular_file(file); });
+        }
+        append_submenu(submenu, variants, wxID_ANY, group_label(group.label), "", "", can_add, m_parent);
+    }
+    append_submenu(menu, submenu, wxID_ANY, _L("Non Planar Test models"),
+        _L("Example geometry for non-planar slicing. Angle labels describe the nominal surface slope."),
+        "menu_add_part", [can_add] { return !groups.empty() && can_add(); }, m_parent);
 }
 
 // Create a Text/SVG volume through the matching gizmo. `type == INVALID` means "create a new object".
@@ -1745,6 +1789,7 @@ void MenuFactory::create_default_menu()
         []() {return true; }, m_parent);
     append_submenu(&m_default_menu, sub_menu_handy, wxID_ANY, _L("Add Handy models"), "", "menu_add_part",
         []() {return true; }, m_parent);
+    append_nonplanar_test_models(&m_default_menu);
     append_menu_item(&m_default_menu, wxID_ANY, _L("Add Models"), "", // ORCA: Add Models
         [](wxCommandEvent&) { plater()->add_file(); }, "menu_add_part", &m_default_menu,
         []() {return wxGetApp().plater()->can_add_model(); }, m_parent);
@@ -1839,6 +1884,7 @@ void MenuFactory::create_extra_object_menu()
     // ORCA Utilities menu
     m_object_menu.AppendSeparator();
     append_menu_item_more(&m_object_menu, false /*multi_selection*/, true /*disk_op*/, true/*export_op*/);
+    append_nonplanar_test_models(&m_object_menu);
 }
 
 void MenuFactory::create_bbl_assemble_object_menu()
@@ -2130,6 +2176,7 @@ void MenuFactory::create_plate_menu()
         []() {return true; }, m_parent);
     append_submenu(menu, sub_menu_handy, wxID_ANY, _L("Add Handy models"), "", "menu_add_part",
         []() {return true; }, m_parent);
+    append_nonplanar_test_models(menu);
     append_menu_item(menu, wxID_ANY, _L("Add Models"), "", // ORCA: Add Models
         [](wxCommandEvent&) { plater()->add_file(); }, "menu_add_part", menu,
         []() {return wxGetApp().plater()->can_add_model(); }, m_parent);
@@ -2876,7 +2923,7 @@ void MenuFactory::update_object_menu()
 
 void MenuFactory::update_default_menu()
 {
-    for (auto& name : { _L("Add Primitive") , _L("Add Handy models"), _L("Show Labels") }) {
+    for (auto& name : { _L("Add Primitive") , _L("Add Handy models"), _L("Non Planar Test models"), _L("Show Labels") }) {
         const auto menu_item_id = m_default_menu.FindItem(name);
         if (menu_item_id != wxNOT_FOUND)
             m_default_menu.Destroy(menu_item_id);

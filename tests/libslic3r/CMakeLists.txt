@@ -11,6 +11,7 @@ add_executable(${_TEST_NAME}_tests
     test_nonplanar_head.cpp
     test_nonplanar_kinematics.cpp
     test_nonplanar_surface.cpp
+    test_nonplanar_test_models.cpp
     test_3mf.cpp
     test_amf.cpp
     # Import naming policy is independent of the GUI and slicing pipeline.

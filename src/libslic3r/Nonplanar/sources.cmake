@@ -1,4 +1,6 @@
 set(nonplanar_sources
+    Nonplanar/TestModels.cpp
+    Nonplanar/TestModels.hpp
     Nonplanar/HeadPreview.cpp
     Nonplanar/HeadPreview.hpp
     Nonplanar/FeatureTools.cpp

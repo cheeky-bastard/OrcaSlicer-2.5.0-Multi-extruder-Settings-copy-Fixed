@@ -1,3 +1,7 @@
+#include "libslic3r/PresetBundle.hpp"
+#include <nlohmann/json.hpp>
+#include <exception>
+#include "libslic3r/Nonplanar/HeadEnvelope.hpp"
 #include "GUI.hpp"
 #include "GUI_App.hpp"
 #include "I18N.hpp"
@@ -1543,8 +1547,65 @@ Choice::~Choice()
     if (m_list) { m_list->remove_choice(this); }
 }
 
+namespace {
+class NonplanarHeadList final : public DynamicList
+{
+public:
+    NonplanarHeadList() { refresh(); }
+    void refresh()
+    {
+        m_ids = {""};
+        m_labels.Clear();
+        m_labels.Add(_L("Use printer head profile"));
+        auto &library = Nonplanar::HeadLibrary::instance();
+        for (const std::string &id : library.ids())
+            if (const auto *head = library.find(id)) {
+                m_ids.push_back(id);
+                m_labels.Add(from_u8(head->name.empty() ? id : head->name));
+            }
+        // A project can carry a head that is absent from the local library, or override its geometry.
+        if (wxGetApp().preset_bundle != nullptr) {
+            const auto &printer = wxGetApp().preset_bundle->printers.get_edited_preset().config;
+            if (const auto *snapshot = printer.option<ConfigOptionString>("nonplanar_head_snapshot"); snapshot && !snapshot->value.empty()) {
+                try {
+                    const auto json = nlohmann::json::parse(snapshot->value);
+                    const std::string reference = json.at("reference").get<std::string>();
+                    const auto head = Nonplanar::load_head_envelope(json.at("envelope").dump());
+                    if (!reference.empty()) {
+                        const auto position = std::find(m_ids.begin(), m_ids.end(), reference);
+                        const wxString label = from_u8(head.name.empty() ? reference : head.name);
+                        if (position == m_ids.end()) { m_ids.push_back(reference); m_labels.Add(label); }
+                        else m_labels[size_t(position - m_ids.begin())] = label;
+                    }
+                } catch (const std::exception &) { /* The resolver reports invalid snapshots when used. */ }
+            }
+        }
+        update();
+    }
+    void apply_on(Choice *choice) override { choice->set_values(m_labels); }
+    wxString get_value(int index) override
+    {
+        return index >= 0 && size_t(index) < m_ids.size() ? from_u8(m_ids[index]) : wxString{};
+    }
+    int index_of(wxString value) override
+    {
+        for (size_t i = 0; i < m_ids.size(); ++i)
+            if (value == from_u8(m_ids[i])) return int(i);
+        return wxNOT_FOUND;
+    }
+private:
+    std::vector<std::string> m_ids;
+    wxArrayString m_labels;
+};
+NonplanarHeadList &nonplanar_head_list() { static NonplanarHeadList list; return list; }
+} // namespace
+
+void refresh_nonplanar_head_choices() { nonplanar_head_list().refresh(); }
+
 void Choice::BUILD()
 {
+    if (m_opt_id == "nonplanar_head")
+        register_dynamic_list("nonplanar_head", &nonplanar_head_list());
     wxSize size(def_width_wider() * m_em_unit, wxDefaultCoord);
     if (m_opt.height >= 0) size.SetHeight(m_opt.height*m_em_unit);
     if (m_opt.width >= 0) size.SetWidth(m_opt.width*m_em_unit);
@@ -1745,6 +1806,10 @@ void Choice::set_selection()
 
 void Choice::set_value(const std::string& value, bool change_event)  //! Redundant?
 {
+    if (m_opt_id == "nonplanar_head") {
+        set_value(boost::any(from_u8(value)), change_event);
+        return;
+    }
     m_disable_change_event = !change_event;
 
 	size_t idx=0;
@@ -1766,6 +1831,7 @@ void Choice::set_value(const std::string& value, bool change_event)  //! Redunda
 
 void Choice::set_value(const boost::any& value, bool change_event)
 {
+    if (m_opt_id == "nonplanar_head") refresh_nonplanar_head_choices();
 	m_disable_change_event = !change_event;
 
     choice_ctrl* field = dynamic_cast<choice_ctrl*>(window);
@@ -1798,8 +1864,11 @@ void Choice::set_value(const boost::any& value, bool change_event)
 				break;
 			++idx;
 		}
-        if (m_list)
-			field->SetSelection(m_list->index_of(text_value));
+        if (m_list) {
+            const int index = m_list->index_of(text_value);
+            field->SetSelection(index);
+            if (index == wxNOT_FOUND && m_opt_id == "nonplanar_head") field->SetValue(text_value);
+        }
         else if (idx == enums.size()) {
             // For editable Combobox under OSX is needed to set selection to -1 explicitly,
             // otherwise selection doesn't be changed
@@ -1946,10 +2015,8 @@ boost::any& Choice::get_value()
 
     if (m_opt_id == "nonplanar_head") {
         const int selected = field->GetSelection();
-        if (selected >= 0 && static_cast<size_t>(selected) < m_opt.enum_values.size() &&
-            static_cast<size_t>(selected) < m_opt.enum_labels.size() &&
-            (ret_str == _(m_opt.enum_labels[selected]) || ret_str == wxString::FromUTF8(m_opt.enum_values[selected])))
-            ret_str = wxString::FromUTF8(m_opt.enum_values[selected]);
+        if (m_list != nullptr && selected >= 0)
+            ret_str = m_list->get_value(selected);
         return m_value = into_u8(ret_str);
     }
 

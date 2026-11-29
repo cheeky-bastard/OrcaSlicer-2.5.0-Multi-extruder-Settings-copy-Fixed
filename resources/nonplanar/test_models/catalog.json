@@ -1,0 +1,118 @@
+{
+  "schema": "orca.nonplanar_test_models.v1",
+  "groups": [
+    {
+      "label": "Serpentine waves",
+      "models": [
+        {
+          "label": "10°",
+          "file": "serpentine_waves-10.drc"
+        },
+        {
+          "label": "15°",
+          "file": "serpentine_waves-15.drc"
+        },
+        {
+          "label": "27°",
+          "file": "serpentine_waves-27.drc"
+        },
+        {
+          "label": "43°",
+          "file": "serpentine_waves-43.drc"
+        },
+        {
+          "label": "47°",
+          "file": "serpentine_waves-47.drc"
+        }
+      ]
+    },
+    {
+      "label": "Four pyramids",
+      "models": [
+        {
+          "label": "10°",
+          "file": "four_pyramids-10.drc"
+        },
+        {
+          "label": "15°",
+          "file": "four_pyramids-15.drc"
+        },
+        {
+          "label": "27°",
+          "file": "four_pyramids-27.drc"
+        },
+        {
+          "label": "43°",
+          "file": "four_pyramids-43.drc"
+        }
+      ]
+    },
+    {
+      "label": "Chevron ridges",
+      "models": [
+        {
+          "label": "10°",
+          "file": "chevron_ridges-10.drc"
+        },
+        {
+          "label": "15°",
+          "file": "chevron_ridges-15.drc"
+        },
+        {
+          "label": "27°",
+          "file": "chevron_ridges-27.drc"
+        },
+        {
+          "label": "43°",
+          "file": "chevron_ridges-43.drc"
+        }
+      ]
+    },
+    {
+      "label": "Ripple cylinder",
+      "models": [
+        {
+          "label": "10°",
+          "file": "ripple_cylinder-10.drc"
+        },
+        {
+          "label": "15°",
+          "file": "ripple_cylinder-15.drc"
+        },
+        {
+          "label": "27°",
+          "file": "ripple_cylinder-27.drc"
+        },
+        {
+          "label": "43°",
+          "file": "ripple_cylinder-43.drc"
+        }
+      ]
+    },
+    {
+      "label": "Wavy cylinder",
+      "models": [
+        {
+          "label": "10°",
+          "file": "wavy_cylinder-10.drc"
+        },
+        {
+          "label": "15°",
+          "file": "wavy_cylinder-15.drc"
+        },
+        {
+          "label": "20°",
+          "file": "wavy_cylinder-20.drc"
+        },
+        {
+          "label": "27°",
+          "file": "wavy_cylinder-27.drc"
+        },
+        {
+          "label": "43°",
+          "file": "wavy_cylinder-43.drc"
+        }
+      ]
+    }
+  ]
+}

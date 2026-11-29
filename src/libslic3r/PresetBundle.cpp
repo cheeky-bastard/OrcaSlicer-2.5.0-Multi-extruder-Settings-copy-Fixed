@@ -6393,6 +6393,10 @@ void PresetBundle::load_config_file_config(const std::string &name_or_path, bool
             clear_compatible_printers(config);
 
             std::set<std::string> printer_different_keys_set = project_different_keys(different_values[num_filaments + 1]);
+            // The 3MF reader adds embedded geometry after the authored preset-difference list was written.
+            // Preserve that project-only payload even when its printer preset already exists locally.
+            if (const auto *snapshot = config.option<ConfigOptionString>("nonplanar_head_snapshot"); snapshot && !snapshot->value.empty())
+                printer_different_keys_set.insert("nonplanar_head_snapshot");
             //BBS: add config related logs
             BOOST_LOG_TRIVIAL(debug) << __FUNCTION__ << boost::format(": load printer preset from printer_settings_id");
             load_preset(this->printers, num_filaments + 1, "printer_settings_id", printer_different_keys_set, std::string());
