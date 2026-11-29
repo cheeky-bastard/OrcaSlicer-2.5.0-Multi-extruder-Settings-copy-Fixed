@@ -82,7 +82,9 @@ TEST_CASE("The bundled catalog retains every Pancake non-planar sample variant",
         {"Serpentine waves", {10, 15, 27, 43, 47}}, {"Four pyramids", {10, 15, 27, 43}},
         {"Chevron ridges", {10, 15, 27, 43}}, {"Ripple cylinder", {10, 15, 27, 43}},
         {"Wavy cylinder", {10, 15, 20, 27, 43}}};
-    for (const auto &[label, angles] : expected) {
+    for (const auto &entry : expected) {
+        const auto &label = entry.first;
+        const auto &angles = entry.second;
         CAPTURE(label);
         const auto group = std::find_if(catalog.begin(), catalog.end(), [&](const auto &g) { return g.label == label; });
         REQUIRE(group != catalog.end());

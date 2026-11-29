@@ -2,6 +2,8 @@
 
 ## Feature addition Case 0003 — Toolhead editor + test models
 
+- Keep model-catalog regression tests compatible with C++17 compilers on every platform.
+
 - Pan the head-editor preview with a right-button drag in any projection; Fit restores its position, zoom and orientation.
 - Match the editor's default isometric orientation to Orca's camera from above, correcting the reversed-looking editor view while retaining actual head coordinates.
 - Add a compact print-head editor action beside the head selector, opening component dimensions, flags, clearance parameters and an orbitable preview in a separate window.
