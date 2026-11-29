@@ -2548,8 +2548,13 @@ void GCodeViewer::update_nonplanar_head()
         return;
     const auto &bundle = *wxGetApp().preset_bundle;
     const auto &process = bundle.prints.get_edited_preset().config;
+    const auto &printer = bundle.printers.get_edited_preset().config;
     const auto *head_option = process.option<ConfigOptionString>("nonplanar_head");
+    if (!head_option || head_option->value.empty())
+        head_option = printer.option<ConfigOptionString>("nonplanar_head");
     const auto *snapshot_option = process.option<ConfigOptionString>("nonplanar_head_snapshot");
+    if (!snapshot_option)
+        snapshot_option = printer.option<ConfigOptionString>("nonplanar_head_snapshot");
     const std::string reference = head_option ? head_option->value : std::string{};
     const std::string snapshot = snapshot_option ? snapshot_option->value : std::string{};
     const std::string key = reference + '\n' + snapshot;
@@ -2559,8 +2564,9 @@ void GCodeViewer::update_nonplanar_head()
     m_nonplanar_head_model.reset();
     m_nonplanar_head_name.clear();
     PrintConfig config;
-    config.apply(bundle.printers.get_edited_preset().config, true);
+    config.apply(printer, true);
     config.apply(process, true);
+    config.nonplanar_head.value = reference;
     const auto head = Nonplanar::resolve_full_head_envelope(config);
     const auto outline = Nonplanar::head_preview_outline(head);
     GLModel::Geometry geometry;

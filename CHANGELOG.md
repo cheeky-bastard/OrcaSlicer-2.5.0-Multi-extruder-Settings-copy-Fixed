@@ -1,5 +1,11 @@
 # Changelog
 
+## Bugfix Case 0002
+
+- Commit print-head dropdown selections using the UTF-8 string type expected by the current Orca settings layer. A displayed head choice previously could leave the prior head active for slicing and preview.
+- Resolve the preview's inherited printer head and embedded snapshot when the process uses the printer profile.
+- Check actual Generic/U1 dropdown edits, preview outlines, 3MF save/reopen and printer-profile inheritance in the Windows interface.
+
 ## Bugfix Case 0001
 
 - Preserve distinct curved patches with matching bounds by deduplicating their stable identities, preventing missing-facet projection errors.

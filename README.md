@@ -19,6 +19,7 @@ This work lives on **feature/nonplanar-current**, based on upstream Orca main at
 | Clearance-repair hang fix | Prevents the background slicing worker waiting for itself during repair or planar fallback. External edits and user cancellation retain normal handling. |
 | Custom tool-change lifts | Tracks relative Z moves from the cached position and keeps explicit position restores through cooling, so extrusion resumes at the planned printing height after a custom lift. |
 | Selected-head preview | Optional print-head clearance outline in Preview; changing the head profile refreshes its geometry and label. A reslice updates the actual clearance checks. |
+| Bugfix Case 0002: head selection | Commits the Print head dropdown to the actual configuration, so slicing, preview and saved projects use the selected profile. The preview also honours "Use printer head profile". |
 | Process/tool settings copy fixes | Copies saved/default process differences across compatible active tools, respecting mapped process columns and destination selection. |
 | Existing Orca presets | Automatically copies existing Orca user presets and enabled printer/material choices into this installation. Existing fork presets and selections take priority; a fresh setup retains the stock selections. |
 | Pancake extrusion fixes | Includes [PR104](https://github.com/ZimengXiong/PancakeSlicer/pull/104) for stationary Klipper conformal priming and [PR120](https://github.com/ZimengXiong/PancakeSlicer/pull/120) for volumetric limits on moving prime segments. |
@@ -41,7 +42,7 @@ Download published packages from [Releases](https://github.com/cheeky-bastard/Or
 
 Windows, Linux and macOS run independently for pushes to feature/nonplanar-current or main, pull requests and manual runs. Successful packages are available without waiting for another platform. Tags such as **v2.6.0-dev-nonplanar.1** add each successful platform's assets and its own SHA-256 manifest to a **draft prerelease**. Source preparation runs separately. Publishing the draft is a maintainer action.
 
-Actions run titles use the commit title followed by the platform, so **Bugfix Case 0001** identifies this patch across all three runs. Manual runs also accept an optional `build_label` for case tracking.
+Actions run titles use the commit title followed by the platform, so labels such as **Bugfix Case 0001** and **Bugfix Case 0002** identify each patch across all three runs. Manual runs also accept an optional `build_label` for case tracking.
 
 Packages are unsigned and macOS packages are not notarized. This fork does not use upstream signing credentials. Its Windows install directory/registry identity, macOS bundle identifier and application data key are separate from stock Orca. The Windows portable ZIP includes a data_dir folder.
 
@@ -53,7 +54,7 @@ See [Build and release instructions](docs/BUILDING_NONPLANAR.md) for source buil
 
 The current upstream port has been built and tested on **Windows x64**. Native suites passed 4,417,164 core assertions, 63,636 upstream FFF assertions and 338,147 non-planar assertions. The feature/nozzle matrix passed **112 configurations and 3,378 assertions**, covering both printer profiles, uniform and mixed nozzles, remapped tools, percentage widths, preview colors, repeat slicing and prime towers. Custom tool-change height restoration is covered by regression tests. The conditional settings tab, selected-head outline and preview toggle were checked in the application.
 
-The configured feature-color project retained curved walls and infill, with model feature path lengths within 0.25% of the matching single-color slice. That comparison used clearance overrides and does not qualify physical printer clearance. Stricter head settings can produce planar fallback. The broad matrix uses a synthetic head. Prior hosted packages passed for Windows, both Linux architectures and native/universal macOS; the Case 0001 patch requires its own platform qualification. Physical printing and firmware operation remain unqualified. Full local clang-tidy analysis did not complete; no passing result is claimed.
+The configured feature-color project retained curved walls and infill, with model feature path lengths within 0.25% of the matching single-color slice. That comparison used clearance overrides and does not qualify physical printer clearance. Stricter head settings can produce planar fallback. The broad matrix uses a synthetic head. Hosted Case 0001 packages passed for Windows, both Linux architectures and native/universal macOS; Case 0002 requires its own platform qualification. Physical printing and firmware operation remain unqualified. Full local clang-tidy analysis did not complete; no passing result is claimed.
 
 The workflows gate builds on secret scanning, source-boundary checks, workflow validation and workflow security auditing. Passing those tools is not a complete security assessment of this large upstream codebase. See [SECURITY](SECURITY.md) and [validation scope](docs/VALIDATION_NONPLANAR.md).
 

@@ -1950,7 +1950,7 @@ boost::any& Choice::get_value()
             static_cast<size_t>(selected) < m_opt.enum_labels.size() &&
             (ret_str == _(m_opt.enum_labels[selected]) || ret_str == wxString::FromUTF8(m_opt.enum_values[selected])))
             ret_str = wxString::FromUTF8(m_opt.enum_values[selected]);
-        return m_value = ret_str;
+        return m_value = into_u8(ret_str);
     }
 
 	// options from right panel
