@@ -14,6 +14,7 @@ This work lives on **feature/nonplanar-current**, based on upstream Orca main at
 | Feature colors and tools | Assign separate filaments to outer/inner walls, sparse/internal solid infill and top/bottom surfaces on supported independent toolchangers. |
 | Mixed nozzle diameters | Percentage line widths resolve through the filament-to-nozzle map, including 0.2/0.4/0.6/0.8 mm combinations. Curved finishing widths use the assigned nozzle. |
 | Curved path optimization fix | Preserves curved walls and infill through Orca's native optimizer; corrects a distance-unit mismatch that removed walls and produced long straight chords. |
+| Bugfix Case 0001: curved patch identity | Keeps distinct curved patches with identical bounds, preventing missing-facet projection errors. Existing deposition-order checks and planar fallback remain active. |
 | Prime tower scheduling fix | Prevents height-band fragmentation from producing thousands of logical passes and an oversized tower falsely reported outside the bed. Printable-area checks remain active. |
 | Clearance-repair hang fix | Prevents the background slicing worker waiting for itself during repair or planar fallback. External edits and user cancellation retain normal handling. |
 | Custom tool-change lifts | Tracks relative Z moves from the cached position and keeps explicit position restores through cooling, so extrusion resumes at the planned printing height after a custom lift. |
@@ -40,6 +41,8 @@ Download published packages from [Releases](https://github.com/cheeky-bastard/Or
 
 Windows, Linux and macOS run independently for pushes to feature/nonplanar-current or main, pull requests and manual runs. Successful packages are available without waiting for another platform. Tags such as **v2.6.0-dev-nonplanar.1** add each successful platform's assets and its own SHA-256 manifest to a **draft prerelease**. Source preparation runs separately. Publishing the draft is a maintainer action.
 
+Actions run titles use the commit title followed by the platform, so **Bugfix Case 0001** identifies this patch across all three runs. Manual runs also accept an optional `build_label` for case tracking.
+
 Packages are unsigned and macOS packages are not notarized. This fork does not use upstream signing credentials. Its Windows install directory/registry identity, macOS bundle identifier and application data key are separate from stock Orca. The Windows portable ZIP includes a data_dir folder.
 
 On first use, the fork imports presets from the normal Orca user-data location, including the active account's presets and local/subscribed preset bundles. This is a one-time copy into the fork's own settings, so both applications can be used side by side. Cloud sessions, device databases and executable plugins are not imported. For stock portable data stored elsewhere, use a normal preset-bundle import or set `ORCA_PRESET_IMPORT_SOURCE` to that portable data directory before starting the fork. See [preset import behavior](docs/HLSD/orca-preset-import.md).
@@ -50,7 +53,7 @@ See [Build and release instructions](docs/BUILDING_NONPLANAR.md) for source buil
 
 The current upstream port has been built and tested on **Windows x64**. Native suites passed 4,417,164 core assertions, 63,636 upstream FFF assertions and 338,147 non-planar assertions. The feature/nozzle matrix passed **112 configurations and 3,378 assertions**, covering both printer profiles, uniform and mixed nozzles, remapped tools, percentage widths, preview colors, repeat slicing and prime towers. Custom tool-change height restoration is covered by regression tests. The conditional settings tab, selected-head outline and preview toggle were checked in the application.
 
-The configured feature-color project retained curved walls and infill, with model feature path lengths within 0.25% of the matching single-color slice. That comparison used clearance overrides and does not qualify physical printer clearance. Stricter head settings can produce planar fallback. The broad matrix uses a synthetic head. Physical printing, firmware operation and macOS/Linux cloud builds remain unqualified until separately verified. Full local clang-tidy analysis did not complete; no passing result is claimed.
+The configured feature-color project retained curved walls and infill, with model feature path lengths within 0.25% of the matching single-color slice. That comparison used clearance overrides and does not qualify physical printer clearance. Stricter head settings can produce planar fallback. The broad matrix uses a synthetic head. Prior hosted packages passed for Windows, both Linux architectures and native/universal macOS; the Case 0001 patch requires its own platform qualification. Physical printing and firmware operation remain unqualified. Full local clang-tidy analysis did not complete; no passing result is claimed.
 
 The workflows gate builds on secret scanning, source-boundary checks, workflow validation and workflow security auditing. Passing those tools is not a complete security assessment of this large upstream codebase. See [SECURITY](SECURITY.md) and [validation scope](docs/VALIDATION_NONPLANAR.md).
 

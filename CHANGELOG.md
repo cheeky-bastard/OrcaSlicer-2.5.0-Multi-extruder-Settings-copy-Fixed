@@ -1,5 +1,11 @@
 # Changelog
 
+## Bugfix Case 0001
+
+- Preserve distinct curved patches with matching bounds by deduplicating their stable identities, preventing missing-facet projection errors.
+- Add a synthetic projection regression that fails with the old bounding-box deduplication.
+- Label platform build runs with the commit title or an optional manual tracking label.
+
 ## Current upstream integration — experimental
 
 - Update the actual source base to Orca main cefc5e474e0f (2.6.0-dev), preserving upstream and prior fork history.

@@ -1,4 +1,5 @@
 name: Build Windows
+run-name: "${{ inputs.build_label || github.event.head_commit.message || github.event.pull_request.title || format('Build #{0}', github.run_number) }} / Windows"
 on:
   push:
     branches: [main, feature/nonplanar-current]
@@ -16,6 +17,11 @@ on:
   pull_request:
     branches: [main, feature/nonplanar-current]
   workflow_dispatch:
+    inputs:
+      build_label:
+        description: 'Tracking label, for example Bugfix Case 0001'
+        required: false
+        type: string
 
 permissions:
   contents: read

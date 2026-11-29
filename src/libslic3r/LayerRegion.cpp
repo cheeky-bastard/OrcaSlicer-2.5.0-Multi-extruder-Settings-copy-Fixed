@@ -1280,11 +1280,11 @@ void LayerRegion::simplify_loop(ExtrusionLoop* loop)
 void
 LayerRegion::append_nonplanar_surface(const NonplanarSurface& surface)
 {
-    for(auto & s : m_nonplanar_surfaces){
-        if (s == surface){
+    // Distinct patches may share XYZ bounds. Keep the identity carried by
+    // their extrusion paths so projection can find the owning facets.
+    for (const auto &s : m_nonplanar_surfaces)
+        if (surface.stable_id >= 0 && s.stable_id == surface.stable_id)
             return;
-        }
-    }
     m_nonplanar_surfaces.push_back(surface);
 }
 

@@ -6,6 +6,7 @@
 #include "libslic3r/Config.hpp"
 #include "libslic3r/ExPolygon.hpp"
 #include "libslic3r/ExtrusionEntity.hpp"
+#include "libslic3r/ExtrusionEntityCollection.hpp"
 #include "libslic3r/Geometry.hpp"
 #include "libslic3r/Format/bbs_3mf.hpp"
 #include "libslic3r/Preset.hpp"
@@ -18,9 +19,12 @@
 #include "libslic3r/Model.hpp"
 #include "libslic3r/Nonplanar/ConformalBottom.hpp"
 #include "libslic3r/Nonplanar/ConformalShells.hpp"
+#include "libslic3r/Nonplanar/CurvedTopsFacet.hpp"
+#include "libslic3r/Nonplanar/CurvedTopsSurface.hpp"
 #include "libslic3r/Nonplanar/HeadEnvelope.hpp"
 #include "libslic3r/Nonplanar/SlantChoice.hpp"
 #include "libslic3r/Print.hpp"
+#include "libslic3r/Point.hpp"
 #include "libslic3r/Polygon.hpp"
 #include "libslic3r/PrintConfig.hpp"
 #include "libslic3r/TriangleMesh.hpp"
@@ -764,6 +768,67 @@ TEST_CASE("Rotary and multiplanar modes export configured control parts", "[Nonp
     trace("completed");
     CHECK(gcode.find("G1 X") != std::string::npos);
     CHECK(gcode.find(" E") != std::string::npos);
+}
+
+TEST_CASE("Curved patch projection preserves distinct surfaces with matching bounds", "[Nonplanar][NonplanarProjection]")
+{
+    auto config = DynamicPrintConfig::full_print_config();
+    config.set_deserialize_strict({{"nonplanar_enabled", false}, {"layer_height", 0.2},
+                                   {"initial_layer_print_height", 0.2}, {"nonplanar_curved_max_angle", 30.}});
+    Print print;
+    init_and_process_print({TriangleMesh(its_make_cube(20., 20., 2.))}, print, config);
+    LayerRegion &region = *print.objects().front()->layers().back()->regions().front();
+    region.perimeters.clear();
+    region.fills.clear();
+    region.thin_fills.clear();
+
+    auto patch = [](int id, facet_vertex a, facet_vertex b, facet_vertex c) {
+        NonplanarFacet facet;
+        facet.vertex[0] = a;
+        facet.vertex[1] = b;
+        facet.vertex[2] = c;
+        const float nz = 1.f / std::sqrt(1.01f);
+        facet.normal = {-0.1f * nz, 0.f, nz};
+        for (int &neighbour : facet.neighbor) neighbour = -1;
+        facet.calculate_stats();
+        std::map<int, NonplanarFacet> mesh{{id, facet}};
+        NonplanarSurface surface(mesh);
+        surface.stable_id = id;
+        surface.volume = 0;
+        return surface;
+    };
+    // The two triangular patches have the same XYZ bounds, but each owns a
+    // different half of the roof. Paths retain the corresponding stable ID.
+    const auto first = patch(11, {0.f, 0.f, 1.f}, {10.f, 0.f, 2.f}, {10.f, 10.f, 2.f});
+    const auto second = patch(12, {0.f, 0.f, 1.f}, {10.f, 10.f, 2.f}, {0.f, 10.f, 1.f});
+    region.append_nonplanar_surface(first);
+    region.append_nonplanar_surface(second);
+    region.append_nonplanar_surface(first);
+    REQUIRE(region.nonplanar_surfaces().size() == 2);
+
+    auto path = std::make_unique<ExtrusionPath>(erTopSolidInfill, 0.08, 0.4f, 0.2f);
+    path->polyline.points = {Point3(scaled<coord_t>(2.), scaled<coord_t>(8.), coord_t(0)),
+                             Point3(scaled<coord_t>(3.), scaled<coord_t>(9.), coord_t(0))};
+    path->nonplanar_source = true;
+    path->source_surface_id = second.stable_id;
+    path->source_path_id = 1;
+    path->source_layer_id = region.layer()->id();
+    path->distance_to_top = 0.16f;
+    auto group = std::make_unique<ExtrusionEntityCollection>();
+    group->entities.push_back(path.release());
+    region.fills.entities.push_back(group.release());
+
+    REQUIRE_NOTHROW(region.project_nonplanar_surfaces());
+    REQUIRE(region.fills.entities.size() == 1);
+    const auto *projected = dynamic_cast<const ExtrusionEntityCollection *>(region.fills.entities.front());
+    REQUIRE(projected != nullptr);
+    REQUIRE(projected->entities.size() == 1);
+    const auto *road = dynamic_cast<const ExtrusionPath *>(projected->entities.front());
+    REQUIRE(road != nullptr);
+    CHECK(road->source_surface_id == second.stable_id);
+    REQUIRE(road->polyline.points.size() == 2);
+    CHECK_THAT(unscale<double>(road->polyline.points.front().z()), WithinAbs(1.04, 1e-5));
+    CHECK_THAT(unscale<double>(road->polyline.points.back().z()), WithinAbs(1.14, 1e-5));
 }
 
 TEST_CASE("Configured non-planar project exports a contained prime tower", "[.][NonplanarUserProject]")
