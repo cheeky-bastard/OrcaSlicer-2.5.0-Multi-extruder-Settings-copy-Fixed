@@ -13,6 +13,7 @@
 #include "libslic3r/libslic3r.h"
 #include "CurvedTopsSurface.hpp"
 #include "HeadEnvelope.hpp"
+#include "HeadMesh.hpp"
 #include <nlohmann/json.hpp>
 #include "StageCache.hpp"
 #include <map>
@@ -46,7 +47,7 @@ static Nonplanar::HeadEnvelope planning_head(const PrintConfig &config)
 {
     Nonplanar::HeadEnvelope head = Nonplanar::resolve_full_head_envelope(config);
     head.boxes.erase(std::remove_if(head.boxes.begin(), head.boxes.end(), [](const Nonplanar::HeadBox &box) { return box.duct; }), head.boxes.end());
-    return head;
+    return Nonplanar::has_head_meshes(head) ? Nonplanar::collision_head_envelope(head) : head;
 }
 
 NonplanarClearanceModel NonplanarClearanceModel::from_print(const PrintConfig &config, double height)

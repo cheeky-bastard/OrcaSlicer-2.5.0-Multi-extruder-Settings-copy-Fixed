@@ -1,5 +1,6 @@
 #include "HeadPreview.hpp"
 #include "HeadEnvelope.hpp"
+#include "HeadMesh.hpp"
 #include "libslic3r/ClipperUtils.hpp"
 #include "libslic3r/Point.hpp"
 #include "libslic3r/Polygon.hpp"
@@ -18,7 +19,7 @@ std::vector<Vec3f> head_preview_outline(const HeadEnvelope &head)
     std::vector<const HeadBox *> boxes;
     std::vector<double> levels;
     for (const HeadBox &box : head.boxes) {
-        if (box.infinite_x || box.infinite_y || !box.min.allFinite() || !box.max.allFinite() ||
+        if (box.mesh || box.infinite_x || box.infinite_y || !box.min.allFinite() || !box.max.allFinite() ||
             (box.max - box.min).minCoeff() <= 0.)
             continue;
         boxes.push_back(&box);
@@ -67,6 +68,11 @@ std::vector<Vec3f> head_preview_outline(const HeadEnvelope &head)
         out.emplace_back(s[0], s[1], s[2]);
         out.emplace_back(s[3], s[4], s[5]);
     }
+    for (const HeadBox &box : head.boxes)
+        if (box.mesh) {
+            auto mesh_lines = head_mesh_outline(box);
+            out.insert(out.end(), mesh_lines.begin(), mesh_lines.end());
+        }
     return out;
 }
 

@@ -13,6 +13,7 @@
 #include "Widgets/TextInput.hpp"
 #include "libslic3r/Exception.hpp"
 #include "libslic3r/Nonplanar/HeadEnvelope.hpp"
+#include "libslic3r/Nonplanar/HeadMesh.hpp"
 #include "libslic3r/Nonplanar/HeadPreview.hpp"
 #include "libslic3r/Point.hpp"
 #include "libslic3r/Utils.hpp"
@@ -53,6 +54,7 @@
 #include <exception>
 #include <functional>
 #include <initializer_list>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <sstream>
@@ -127,16 +129,17 @@ public:
     {
         m_head = head;
         m_outline = Nonplanar::head_preview_outline(head);
+        update_selected_outline();
         Refresh();
     }
-    void select(int index) { m_selected = index; Refresh(); }
+    void select(const std::vector<size_t> &indices) { m_selected = indices; update_selected_outline(); Refresh(); }
     void view(int index) { m_view = index; fit(); }
     void fit() { m_pan = wxPoint{}; m_zoom = 1.; m_yaw = default_angle; m_pitch = default_angle; Refresh(); }
 
 private:
     HeadEnvelope m_head;
-    std::vector<Vec3f> m_outline;
-    int m_selected = -1;
+    std::vector<Vec3f> m_outline, m_selected_outline;
+    std::vector<size_t> m_selected;
     int m_view = 0;
     static constexpr double default_angle = 0.7853981633974483;
     double m_yaw = default_angle, m_pitch = default_angle, m_zoom = 1.;
@@ -144,6 +147,16 @@ private:
     Drag m_drag = Drag::None;
     wxPoint m_mouse;
     wxPoint m_pan;
+
+    void update_selected_outline()
+    {
+        m_selected_outline.clear();
+        for (size_t index : m_selected)
+            if (index < m_head.boxes.size() && m_head.boxes[index].mesh) {
+                const auto outline = Nonplanar::head_mesh_outline(m_head.boxes[index]);
+                m_selected_outline.insert(m_selected_outline.end(), outline.begin(), outline.end());
+            }
+    }
 
     void start_drag(const wxPoint &position, Drag drag)
     {
@@ -214,10 +227,11 @@ private:
         for (const auto &box : m_head.boxes) if (box.infinite_x || box.infinite_y) draw_box(box);
         dc.SetPen(wxPen(wxColour("#159C95"), FromDIP(1)));
         for (size_t i = 0; i + 1 < m_outline.size(); i += 2) line(m_outline[i].cast<double>(), m_outline[i + 1].cast<double>());
-        if (m_selected >= 0 && size_t(m_selected) < m_head.boxes.size()) {
-            dc.SetPen(wxPen(wxColour("#EE8C2D"), FromDIP(2)));
-            draw_box(m_head.boxes[m_selected]);
-        }
+        dc.SetPen(wxPen(wxColour("#EE8C2D"), FromDIP(2)));
+        for (size_t i = 0; i + 1 < m_selected_outline.size(); i += 2)
+            line(m_selected_outline[i].cast<double>(), m_selected_outline[i + 1].cast<double>());
+        for (size_t index : m_selected)
+            if (index < m_head.boxes.size() && !m_head.boxes[index].mesh) draw_box(m_head.boxes[index]);
         const std::array<wxColour, 3> colors{wxColour("#D95252"), wxColour("#53A461"), wxColour("#578DD5")};
         const std::array<wxString, 3> labels{"+X", "+Y", "+Z"};
         for (int axis = 0; axis < 3; ++axis) {
@@ -235,7 +249,7 @@ private:
 
 wxString component_label(const HeadBox &box, size_t index)
 {
-    return wxString::Format("%zu. ", index + 1) + from_u8(box.name);
+    return wxString::Format("%zu. ", index + 1) + from_u8(box.name) + (box.mesh ? " [STL]" : "");
 }
 
 } // namespace
@@ -250,11 +264,15 @@ struct NonplanarHeadDialog::Impl
     wxDataViewListCtrl *components = nullptr;
     ::TextInput *profile_name = nullptr, *component_name = nullptr;
     std::array<::TextInput *, 6> dimensions{};
+    std::array<::TextInput *, 8> mesh_parameters{};
+    LabeledCheckBox *mesh_local_origin = nullptr;
+    wxBoxSizer *mesh_fields = nullptr, *component_form = nullptr;
+    wxScrolledWindow *component_scroll = nullptr;
     std::array<::TextInput *, 5> parameters{};
     std::array<LabeledCheckBox *, 5> flags{};
     wxStaticText *status = nullptr;
     wxTextCtrl *notes = nullptr;
-    Button *save = nullptr;
+    Button *save = nullptr, *export_button = nullptr, *duplicate = nullptr, *remove = nullptr;
     std::vector<Button *> buttons;
     std::vector<::TextInput *> inputs;
     ::ComboBox *view = nullptr;
@@ -298,22 +316,38 @@ struct NonplanarHeadDialog::Impl
 
     bool apply()
     {
-        if (updating || selected < 0) return true;
+        if (updating) return true;
         try {
             HeadEnvelope next = head;
             next.name = into_u8(profile_name->GetTextCtrl()->GetValue().Strip(wxString::both));
             if (next.name.empty()) throw RuntimeError(into_u8(_L("Enter a profile name.")));
-            auto &box = next.boxes[selected];
-            box.name = into_u8(component_name->GetTextCtrl()->GetValue().Strip(wxString::both));
-            if (box.name.empty()) throw RuntimeError(into_u8(_L("Enter a component name.")));
-            const double x = number(dimensions[0]), y = number(dimensions[1]), z = number(dimensions[2]);
-            const double width = number(dimensions[3]), depth = number(dimensions[4]), height = number(dimensions[5]);
-            if (width < 0. || depth < 0. || height < 0.)
-                throw RuntimeError(into_u8(_L("Component width, depth and height cannot be negative.")));
-            box.min = Vec3d(x - width * 0.5, y - depth * 0.5, z);
-            box.max = Vec3d(x + width * 0.5, y + depth * 0.5, z + height);
-            box.nozzle = flags[0]->GetValue(); box.block = flags[1]->GetValue(); box.duct = flags[2]->GetValue();
-            box.infinite_x = flags[3]->GetValue(); box.infinite_y = flags[4]->GetValue();
+            if (selected >= 0) {
+                auto &box = next.boxes[size_t(selected)];
+                box.name = into_u8(component_name->GetTextCtrl()->GetValue().Strip(wxString::both));
+                if (box.name.empty()) throw RuntimeError(into_u8(_L("Enter a component name.")));
+                box.nozzle = flags[0]->GetValue(); box.block = flags[1]->GetValue(); box.duct = flags[2]->GetValue();
+                box.infinite_x = flags[3]->GetValue(); box.infinite_y = flags[4]->GetValue();
+                if (box.mesh) {
+                    Nonplanar::HeadMesh mesh = *box.mesh;
+                    mesh.local_origin = mesh_local_origin->GetValue();
+                    mesh.offset = Vec3d(number(mesh_parameters[0]), number(mesh_parameters[1]), number(mesh_parameters[2]));
+                    mesh.rotation = Vec3d(number(mesh_parameters[3]), number(mesh_parameters[4]), number(mesh_parameters[5]));
+                    mesh.scale = number(mesh_parameters[6]);
+                    mesh.resolution = number(mesh_parameters[7]);
+                    Nonplanar::update_head_mesh(box, mesh);
+                    const std::array<double, 6> bounds{0.5 * (box.min.x() + box.max.x()), 0.5 * (box.min.y() + box.max.y()), box.min.z(),
+                                                       box.max.x() - box.min.x(), box.max.y() - box.min.y(), box.max.z() - box.min.z()};
+                    for (size_t i = 0; i < bounds.size(); ++i)
+                        dimensions[i]->GetTextCtrl()->ChangeValue(wxString::Format("%.12g", bounds[i]));
+                } else {
+                    const double x = number(dimensions[0]), y = number(dimensions[1]), z = number(dimensions[2]);
+                    const double width = number(dimensions[3]), depth = number(dimensions[4]), height = number(dimensions[5]);
+                    if (width < 0. || depth < 0. || height < 0.)
+                        throw RuntimeError(into_u8(_L("Component width, depth and height cannot be negative.")));
+                    box.min = Vec3d(x - width * 0.5, y - depth * 0.5, z);
+                    box.max = Vec3d(x + width * 0.5, y + depth * 0.5, z + height);
+                }
+            }
             next.margin = number(parameters[0]); next.lateral_margin = number(parameters[1]);
             next.tip_flat_radius = number(parameters[2]);
             next.tip_allowance.radius = number(parameters[3]); next.tip_allowance.height = number(parameters[4]);
@@ -331,32 +365,80 @@ struct NonplanarHeadDialog::Impl
                 next.extensions = extensions.dump();
             }
             head = std::move(next);
-            components->SetTextValue(component_label(head.boxes[selected], size_t(selected)), selected, 0);
+            if (selected >= 0) components->SetTextValue(component_label(head.boxes[size_t(selected)], size_t(selected)), selected, 0);
             if (geometry_changed) preview->set_head(head);
-            status->SetLabel(_L("Unsaved custom profile. Reslice after saving to update clearance checks."));
-            save->Enable();
+            status->SetLabel(head.boxes.empty() ? _L("Empty toolhead. Import STL components or add a box before saving.") :
+                selected_rows().size() > 1 ? _L("Multiple components selected. Remove deletes the selection; select one component to edit its properties.") :
+                _L("Unsaved custom profile. Reslice after saving to update clearance checks."));
+            save->Enable(!head.boxes.empty());
+            export_button->Enable(!head.boxes.empty());
             return true;
         } catch (const std::exception &error) {
             status->SetLabel(from_u8(error.what()));
             save->Disable();
+            export_button->Disable();
             return false;
         }
     }
 
-    void select(int index)
+    std::vector<size_t> selected_rows() const
     {
-        if (index < 0 || size_t(index) >= head.boxes.size()) return;
+        wxDataViewItemArray items;
+        components->GetSelections(items);
+        std::vector<size_t> rows;
+        for (const auto &item : items) {
+            const int row = components->ItemToRow(item);
+            if (row >= 0 && size_t(row) < head.boxes.size()) rows.push_back(size_t(row));
+        }
+        std::sort(rows.begin(), rows.end());
+        return rows;
+    }
+
+    void select(int index, bool select_row = true)
+    {
         updating = true;
-        selected = index;
+        if (select_row) {
+            components->UnselectAll();
+            if (index >= 0 && size_t(index) < head.boxes.size()) components->SelectRow(unsigned(index));
+        }
+        const auto rows = selected_rows();
+        const bool single = rows.size() == 1;
+        selected = single ? int(rows.front()) : -1;
+        component_name->Enable(single);
+        for (auto *field : dimensions) field->Enable(single);
+        for (auto *field : mesh_parameters) field->Enable(single);
+        for (auto *flag : flags) flag->Enable(single);
+        mesh_local_origin->Enable(single);
+        duplicate->Enable(single);
+        remove->Enable(!rows.empty());
+        preview->select(rows);
+        if (!single) {
+            component_name->GetTextCtrl()->ChangeValue(wxEmptyString);
+            component_form->Show(mesh_fields, false, true);
+            component_scroll->Layout(); component_scroll->FitInside();
+            updating = false;
+            return;
+        }
+        index = selected;
         const auto &box = head.boxes[index];
         component_name->GetTextCtrl()->ChangeValue(from_u8(box.name));
         const std::array<double, 6> values{0.5 * (box.min.x() + box.max.x()), 0.5 * (box.min.y() + box.max.y()), box.min.z(),
                                          box.max.x() - box.min.x(), box.max.y() - box.min.y(), box.max.z() - box.min.z()};
         for (size_t i = 0; i < values.size(); ++i) dimensions[i]->GetTextCtrl()->ChangeValue(wxString::Format("%.12g", values[i]));
+        const bool is_mesh = bool(box.mesh);
+        for (auto *field : dimensions) field->Enable(!is_mesh);
+        flags[3]->Enable(!is_mesh); flags[4]->Enable(!is_mesh);
+        component_form->Show(mesh_fields, is_mesh, true);
+        mesh_local_origin->SetValue(is_mesh && box.mesh->local_origin);
+        const std::array<double, 8> transform = is_mesh ?
+            std::array<double, 8>{box.mesh->offset.x(), box.mesh->offset.y(), box.mesh->offset.z(),
+                                   box.mesh->rotation.x(), box.mesh->rotation.y(), box.mesh->rotation.z(), box.mesh->scale, box.mesh->resolution} :
+            std::array<double, 8>{0., 0., 0., 0., 0., 0., 1., 0.5};
+        for (size_t i = 0; i < transform.size(); ++i)
+            mesh_parameters[i]->GetTextCtrl()->ChangeValue(wxString::Format("%.12g", transform[i]));
+        component_scroll->Layout(); component_scroll->FitInside();
         const std::array<bool, 5> bools{box.nozzle, box.block, box.duct, box.infinite_x, box.infinite_y};
         for (size_t i = 0; i < bools.size(); ++i) flags[i]->SetValue(bools[i]);
-        components->SelectRow(unsigned(index));
-        preview->select(index);
         updating = false;
     }
 
@@ -369,9 +451,11 @@ struct NonplanarHeadDialog::Impl
             row.push_back(wxVariant(component_label(head.boxes[i], i)));
             components->AppendItem(row);
         }
+        selected = -1;
         updating = false;
         select(index);
         preview->set_head(head);
+        apply();
     }
 
     std::string id_stem() const
@@ -395,14 +479,96 @@ struct NonplanarHeadDialog::Impl
         return result;
     }
 
+    void import_stl_components()
+    {
+        if (!apply()) return;
+        wxFileDialog picker(dialog, _L("Import STL head components"), wxEmptyString, wxEmptyString,
+                            _L("STL models (*.stl)|*.stl"), wxFD_OPEN | wxFD_FILE_MUST_EXIST | wxFD_MULTIPLE);
+        if (pick_profile_file(picker) != wxID_OK) return;
+        try {
+            wxArrayString paths;
+            picker.GetPaths(paths);
+            if (paths.size() > 32)
+                throw RuntimeError(into_u8(_L("Import at most 32 STL components at a time.")));
+            std::vector<HeadBox> imported;
+            size_t faces = 0;
+            for (const auto &component : head.boxes)
+                if (component.mesh) faces += component.mesh->geometry->triangles.size();
+            for (const auto &path : paths) {
+                auto component = Nonplanar::import_head_stl(into_u8(path));
+                faces += component.mesh->geometry->triangles.size();
+                if (faces > 1000000)
+                    throw RuntimeError(into_u8(_L("Use at most 1000000 triangles across the head components. Simplify the STL models before importing.")));
+                imported.push_back(std::move(component));
+            }
+            if (imported.empty()) return;
+            const size_t first = head.boxes.size();
+            head.boxes.insert(head.boxes.end(), std::make_move_iterator(imported.begin()), std::make_move_iterator(imported.end()));
+            rebuild(int(first));
+            preview->fit();
+            apply();
+            status->SetLabel(_L("STL components imported in their original coordinates. Set offsets, rotation, scale and component roles before saving."));
+        } catch (const std::exception &error) {
+            status->SetLabel(format_wxstr(_L("Could not import STL components: %1%"), from_u8(error.what())));
+        }
+    }
+
+    void place_mesh_at_origin()
+    {
+        if (!apply() || selected < 0 || !head.boxes[size_t(selected)].mesh) return;
+        HeadBox next = head.boxes[size_t(selected)];
+        Nonplanar::HeadMesh mesh = *next.mesh;
+        mesh.offset -= Vec3d(0.5 * (next.min.x() + next.max.x()), 0.5 * (next.min.y() + next.max.y()), next.min.z());
+        Nonplanar::update_head_mesh(next, mesh);
+        head.boxes[size_t(selected)] = std::move(next);
+        rebuild(selected);
+        apply();
+    }
+
+    void share_mesh_offset()
+    {
+        if (!apply() || selected < 0 || !head.boxes[size_t(selected)].mesh) return;
+        try {
+            HeadEnvelope next = head;
+            const Vec3d offset = head.boxes[size_t(selected)].mesh->offset;
+            for (HeadBox &component : next.boxes)
+                if (component.mesh) {
+                    Nonplanar::HeadMesh mesh = *component.mesh;
+                    mesh.offset = offset;
+                    Nonplanar::update_head_mesh(component, mesh);
+                }
+            head = std::move(next);
+            rebuild(selected);
+            apply();
+        } catch (const std::exception &error) { status->SetLabel(from_u8(error.what())); }
+    }
+
+    void create_new()
+    {
+        updating = true;
+        head = HeadEnvelope{};
+        head.id = base_id = "head";
+        head.name = into_u8(_L("New toolhead"));
+        original = head;
+        profile_name->GetTextCtrl()->ChangeValue(from_u8(head.name));
+        notes->ChangeValue(wxEmptyString);
+        const std::array<double, 5> values{head.margin, head.lateral_margin, head.tip_flat_radius,
+                                          head.tip_allowance.radius, head.tip_allowance.height};
+        for (size_t i = 0; i < values.size(); ++i)
+            parameters[i]->GetTextCtrl()->ChangeValue(wxString::Format("%.12g", values[i]));
+        updating = false;
+        rebuild(-1);
+        preview->fit();
+    }
+
     void import_profile()
     {
         wxFileDialog picker(dialog, _L("Import print head profile"), wxEmptyString, wxEmptyString,
                             _L("Print head profiles (*.json)|*.json"), wxFD_OPEN | wxFD_FILE_MUST_EXIST);
         if (pick_profile_file(picker) != wxID_OK) return;
         try {
-            if (boost::filesystem::file_size(into_path(picker.GetPath())) > 4 * 1024 * 1024)
-                throw RuntimeError(into_u8(_L("The print head profile exceeds the 4 MB size limit.")));
+            if (boost::filesystem::file_size(into_path(picker.GetPath())) > Nonplanar::HeadProfileMaxBytes)
+                throw RuntimeError(into_u8(_L("The print head profile exceeds the 64 MB size limit.")));
             boost::nowide::ifstream input(into_u8(picker.GetPath()));
             if (!input) throw RuntimeError(into_u8(_L("Could not read the print head profile.")));
             std::ostringstream text;
@@ -446,7 +612,7 @@ struct NonplanarHeadDialog::Impl
 
     void export_profile()
     {
-        if (!apply()) return;
+        if (!apply() || head.boxes.empty()) return;
         wxFileDialog picker(dialog, _L("Export print head profile"), wxEmptyString, from_u8(id_stem() + ".json"),
                             _L("Print head profiles (*.json)|*.json"), wxFD_SAVE | wxFD_OVERWRITE_PROMPT);
         if (pick_profile_file(picker) != wxID_OK) return;
@@ -479,7 +645,7 @@ struct NonplanarHeadDialog::Impl
         container->SetMinSize(dialog->FromDIP(wxSize(700, 350)));
         auto *body = new wxBoxSizer(wxHORIZONTAL);
         auto *left = new wxBoxSizer(wxVERTICAL);
-        components = new wxDataViewListCtrl(container, wxID_ANY, wxDefaultPosition, dialog->FromDIP(wxSize(250, 420)), wxDV_NO_HEADER | wxDV_ROW_LINES);
+        components = new wxDataViewListCtrl(container, wxID_ANY, wxDefaultPosition, dialog->FromDIP(wxSize(250, 420)), wxDV_NO_HEADER | wxDV_ROW_LINES | wxDV_MULTIPLE);
         components->SetName(_L("Head components"));
         components->AppendTextColumn(_L("Component"), wxDATAVIEW_CELL_INERT, dialog->FromDIP(245));
         left->Add(components, 1, wxEXPAND);
@@ -489,23 +655,33 @@ struct NonplanarHeadDialog::Impl
             HeadBox box; box.name = into_u8(_L("New component")); box.min = Vec3d(-5., -5., 5.); box.max = Vec3d(5., 5., 15.);
             head.boxes.push_back(box); rebuild(int(head.boxes.size()) - 1); apply();
         });
-        button(container, actions, _L("Duplicate"), [this] {
-            if (!apply()) return;
+        duplicate = button(container, actions, _L("Duplicate"), [this] {
+            if (!apply() || selected < 0) return;
             HeadBox box = head.boxes[selected]; box.name = into_u8(format_wxstr(_L("%1% (copy)"), from_u8(box.name)));
             head.boxes.push_back(std::move(box)); rebuild(int(head.boxes.size()) - 1); apply();
         });
-        button(container, actions, _L("Remove"), [this] {
-            if (!apply()) return;
-            if (head.boxes.size() == 1) { status->SetLabel(_L("Keep at least one clearance component.")); return; }
-            head.boxes.erase(head.boxes.begin() + selected); rebuild(std::min(selected, int(head.boxes.size()) - 1)); apply();
+        remove = button(container, actions, _L("Remove"), [this] {
+            const auto rows = selected_rows();
+            if (rows.empty()) return;
+            // Removing geometry also provides a way out of invalid component edits.
+            for (auto row = rows.rbegin(); row != rows.rend(); ++row) head.boxes.erase(head.boxes.begin() + *row);
+            rebuild(head.boxes.empty() ? -1 : int(std::min(rows.front(), head.boxes.size() - 1)));
         });
         left->Add(actions, 0, wxTOP, dialog->FromDIP(8));
+        auto *fresh = new wxBoxSizer(wxHORIZONTAL);
+        button(container, fresh, _L("Create new toolhead"), [this] { create_new(); });
+        left->Add(fresh, 0, wxTOP, dialog->FromDIP(8));
+        auto *mesh_actions = new wxBoxSizer(wxHORIZONTAL);
+        button(container, mesh_actions, _L("Import STL..."), [this] { import_stl_components(); })->SetToolTip(
+            _L("Add separate STL components in their shared CAD coordinates. STL coordinates are interpreted as millimetres; use Scale to convert other units."));
+        left->Add(mesh_actions, 0, wxTOP, dialog->FromDIP(8));
         body->Add(left, 0, wxEXPAND | wxRIGHT, dialog->FromDIP(12));
 
         auto *scroll = new wxScrolledWindow(container, wxID_ANY);
         scroll->SetScrollRate(0, dialog->FromDIP(12));
         scroll->SetMinSize(dialog->FromDIP(wxSize(300, 420)));
         auto *form = new wxBoxSizer(wxVERTICAL);
+        component_form = form; component_scroll = scroll;
         form->Add(new wxStaticText(scroll, wxID_ANY, _L("Selected component")), 0, wxBOTTOM, dialog->FromDIP(6));
         component_name = new ::TextInput(scroll, "", "", "", wxDefaultPosition, dialog->FromDIP(wxSize(250, 30)));
         component_name->SetName(_L("Component name"));
@@ -515,6 +691,27 @@ struct NonplanarHeadDialog::Impl
         const std::array<wxString, 6> labels{_L("Center X (mm)"), _L("Center Y (mm)"), _L("Bottom Z (mm)"),
                                             _L("Width X (mm)"), _L("Depth Y (mm)"), _L("Height Z (mm)")};
         for (size_t i = 0; i < labels.size(); ++i) dimensions[i] = input(scroll, labels[i], form, 0.);
+        mesh_fields = new wxBoxSizer(wxVERTICAL);
+        mesh_fields->Add(new wxStaticText(scroll, wxID_ANY, _L("STL placement")), 0, wxTOP | wxBOTTOM, dialog->FromDIP(8));
+        mesh_local_origin = new LabeledCheckBox(scroll, _L("Use local model origin"));
+        mesh_local_origin->SetName(_L("Use local model origin"));
+        mesh_local_origin->SetToolTip(_L("Place the source mesh bottom center at the component origin before applying rotation, scale and offsets. Turn off to preserve shared CAD assembly coordinates."));
+        mesh_local_origin->Bind(wxEVT_CHECKBOX, [this](wxCommandEvent &e) { if (!updating) apply(); e.Skip(); });
+        mesh_fields->Add(mesh_local_origin, 0, wxBOTTOM, dialog->FromDIP(6));
+        const std::array<wxString, 8> mesh_labels{_L("Offset X (mm)"), _L("Offset Y (mm)"), _L("Offset Z (mm)"),
+            _L("Rotation X (degrees)"), _L("Rotation Y (degrees)"), _L("Rotation Z (degrees)"), _L("Scale"), _L("Collision cell size (mm)")};
+        for (size_t i = 0; i < mesh_labels.size(); ++i) mesh_parameters[i] = input(scroll, mesh_labels[i], mesh_fields, i == 6 ? 1. : i == 7 ? 0.5 : 0.);
+        mesh_parameters[6]->SetToolTip(_L("STL has no unit information. Use 1 for millimetres or 25.4 to convert inches to millimetres."));
+        mesh_parameters[7]->SetToolTip(_L("Smaller cells follow the STL more closely. Clearance checks use a conservative underside envelope; internal cavities may be filled. This changes collision precision, not the displayed mesh."));
+        auto *origin_actions = new wxBoxSizer(wxHORIZONTAL);
+        button(scroll, origin_actions, _L("Place bottom at origin"), [this] { place_mesh_at_origin(); })->SetToolTip(
+            _L("Center this STL component on X/Y and place its lowest point at Z 0. Other components stay in place."));
+        mesh_fields->Add(origin_actions, 0, wxTOP | wxBOTTOM, dialog->FromDIP(6));
+        auto *shared_offset = new wxBoxSizer(wxHORIZONTAL);
+        button(scroll, shared_offset, _L("Apply offset to all STLs"), [this] { share_mesh_offset(); })->SetToolTip(
+            _L("Use this component's XYZ offset for every imported STL component. This aligns parts exported in shared CAD coordinates; their rotation and scale stay independent."));
+        mesh_fields->Add(shared_offset, 0, wxBOTTOM, dialog->FromDIP(6));
+        form->Add(mesh_fields, 0, wxEXPAND | wxBOTTOM, dialog->FromDIP(8));
         const std::array<wxString, 5> flag_labels{_L("Nozzle"), _L("Heater block"), _L("Cooling duct"), _L("Infinite X (gantry)"), _L("Infinite Y (gantry)")};
         for (size_t i = 0; i < flags.size(); ++i) {
             flags[i] = new LabeledCheckBox(scroll, flag_labels[i]);
@@ -544,7 +741,7 @@ struct NonplanarHeadDialog::Impl
         right->Add(views, 0, wxEXPAND | wxBOTTOM, dialog->FromDIP(6));
         preview = new HeadEditorPreview(container);
         right->Add(preview, 1, wxEXPAND);
-        auto *hint = new wxStaticText(container, wxID_ANY, _L("Left-drag to rotate; right-drag to pan; scroll to zoom. Fit resets the view. Orange marks the selected component. Dashed gantry volumes extend infinitely along the marked axes."));
+        auto *hint = new wxStaticText(container, wxID_ANY, _L("Left-drag to rotate; right-drag to pan; scroll to zoom. Fit resets the view. Orange marks the selected components. Dashed gantry volumes extend infinitely along the marked axes."));
         hint->Wrap(dialog->FromDIP(355));
         right->Add(hint, 0, wxEXPAND | wxTOP, dialog->FromDIP(6));
         right->Add(new wxStaticText(container, wxID_ANY, _L("Measurement notes")), 0, wxTOP | wxBOTTOM, dialog->FromDIP(6));
@@ -560,13 +757,14 @@ struct NonplanarHeadDialog::Impl
         root->Add(status, 0, wxEXPAND | wxALL, dialog->FromDIP(12));
         auto *footer = new DialogButtons(dialog, {L("Import..."), L("Export..."), L("Save as"), L("Cancel")}, _L("Save as"), 2);
         footer->GetButtonFromIndex(0)->SetToolTip(_L("Load a shared print head definition as an editable draft."));
-        footer->GetButtonFromIndex(1)->SetToolTip(_L("Export the current geometry, clearance settings and measurement notes as a shareable JSON profile."));
+        export_button = footer->GetButtonFromIndex(1);
+        export_button->SetToolTip(_L("Export the current geometry, clearance settings and measurement notes as a shareable JSON profile."));
         footer->GetButtonFromIndex(0)->Bind(wxEVT_BUTTON, [this](wxCommandEvent &e) { import_profile(); e.Skip(); });
         footer->GetButtonFromIndex(1)->Bind(wxEVT_BUTTON, [this](wxCommandEvent &e) { export_profile(); e.Skip(); });
         save = footer->GetButtonFromID(wxID_SAVEAS);
         save->SetToolTip(_L("Save a new custom head profile and select it for this process."));
         save->Bind(wxEVT_BUTTON, [this](wxCommandEvent &e) {
-            if (apply()) {
+            if (apply() && !head.boxes.empty()) {
                 try {
                     auto &library = Nonplanar::HeadLibrary::instance();
                     for (const auto &id : library.ids())
@@ -587,10 +785,16 @@ struct NonplanarHeadDialog::Impl
         component_name->GetTextCtrl()->Bind(wxEVT_TEXT, [this](wxCommandEvent &e) { if (!updating) apply(); e.Skip(); });
         notes->Bind(wxEVT_TEXT, [this](wxCommandEvent &e) { if (!updating) apply(); e.Skip(); });
         components->Bind(wxEVT_DATAVIEW_SELECTION_CHANGED, [this](wxDataViewEvent &e) {
-            if (!updating && e.GetItem().IsOk()) {
-                const int row = components->ItemToRow(e.GetItem());
-                if (apply()) select(row);
-                else { updating = true; components->SelectRow(unsigned(selected)); updating = false; }
+            if (!updating) {
+                const auto rows = selected_rows();
+                if (apply()) select(rows.size() == 1 ? int(rows.front()) : -1, false);
+                else {
+                    updating = true;
+                    components->UnselectAll();
+                    if (selected >= 0) components->SelectRow(unsigned(selected));
+                    updating = false;
+                }
+                apply();
             }
             e.Skip();
         });

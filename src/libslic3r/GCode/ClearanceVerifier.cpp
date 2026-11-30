@@ -14,6 +14,7 @@
 #include "libslic3r/Nonplanar/AutoMode.hpp"
 #include "libslic3r/Nonplanar/HeadBoxLabel.hpp"
 #include "libslic3r/Nonplanar/HeadEnvelope.hpp"
+#include "libslic3r/Nonplanar/HeadMesh.hpp"
 #include "libslic3r/Point.hpp"
 #include "libslic3r/Print.hpp"
 #include "libslic3r/Nonplanar/CurvedTopsSurface.hpp"
@@ -1176,6 +1177,13 @@ double MaterialColumns::clearance(const Vec3d &tip, const Nonplanar::HeadEnvelop
 
 MaterialColumns::PreparedHead MaterialColumns::prepare(const Nonplanar::HeadEnvelope &head)
 {
+    if (Nonplanar::has_head_meshes(head)) {
+        std::vector<size_t> indices;
+        const auto geometry = Nonplanar::collision_head_envelope(head, &indices);
+        PreparedHead prepared = prepare(geometry);
+        for (PreparedBox &box : prepared.boxes) box.index = indices[box.index];
+        return prepared;
+    }
     PreparedHead out;
     for (size_t i = 0; i < head.boxes.size(); ++i) {
         const auto box = prepared_box(head.boxes[i], head);
@@ -1236,6 +1244,7 @@ double MaterialColumns::swept_clearance(const Vec3d &a, const Vec3d &b, const Pr
 
 double MaterialColumns::tilted_clearance(const Vec3d &tip, const Matrix3d &frame, const Nonplanar::HeadEnvelope &head) const
 {
+    if (Nonplanar::has_head_meshes(head)) return tilted_clearance(tip, frame, Nonplanar::collision_head_envelope(head));
     double best = Inf;
     if (m_ceiling == -Inf) return best;
     const Vec3d up = frame.col(2);
@@ -1285,6 +1294,7 @@ double MaterialColumns::tilted_clearance(const Vec3d &tip, const Matrix3d &frame
 
 double safe_travel_z(const MaterialColumns &columns, const Nonplanar::HeadEnvelope &head, const Vec2d &a, const Vec2d &b, double hop, bool nozzle_only)
 {
+    if (Nonplanar::has_head_meshes(head)) return safe_travel_z(columns, Nonplanar::collision_head_envelope(head), a, b, hop, nozzle_only);
     auto travel_head = head;
     for (auto &box : travel_head.boxes) box.nozzle = is_nozzle(box, head);
     if (nozzle_only) {
@@ -1309,7 +1319,7 @@ TableGuard::TableGuard(const Nonplanar::HeadEnvelope &head, const ToolKinematics
     : m_data(std::make_unique<Data>()), m_kinematics(kinematics), m_margin(head.margin)
 {
     m_data->obstacles = table_obstacles(head, kinematics);
-    auto strict = head;
+    auto strict = Nonplanar::has_head_meshes(head) ? Nonplanar::collision_head_envelope(head) : head;
     strict.tip_allowance = {};
     for (const auto &box : strict.boxes) {
         m_data->head.push_back(prepared_box(box, strict));
@@ -1346,6 +1356,11 @@ double TableGuard::clearance(const JointPose &joints) const
 ClearanceReport verify_clearance(const GCodeProcessorResult &result, const ClearanceParams &params,
                                  const ToolKinematics &kinematics, const std::function<void()> &throw_if_canceled)
 {
+    if (Nonplanar::has_head_meshes(params.head)) {
+        ClearanceParams resolved = params;
+        resolved.head = Nonplanar::collision_head_envelope(params.head);
+        return verify_clearance(result, resolved, kinematics, throw_if_canceled);
+    }
     if (!std::isfinite(params.pitch) || params.pitch <= 0. || !std::isfinite(params.sweep) || params.sweep <= 0.)
         throw RuntimeError("Clearance cell and sweep sizes must be positive finite lengths.");
     ClearanceReport report;

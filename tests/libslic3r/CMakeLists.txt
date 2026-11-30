@@ -8,6 +8,7 @@ add_executable(${_TEST_NAME}_tests
     ${_TEST_NAME}_tests.cpp
     test_nonplanar_bead.cpp
     test_nonplanar_clearance.cpp
+    test_nonplanar_head_mesh.cpp
     test_nonplanar_head.cpp
     test_nonplanar_kinematics.cpp
     test_nonplanar_surface.cpp

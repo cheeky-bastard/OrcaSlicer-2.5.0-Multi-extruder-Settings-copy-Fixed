@@ -1,5 +1,16 @@
 # Changelog
 
+## Feature addition Case 0005 — STL toolheads + editor tools
+
+- Select component ranges with Shift and individual components with Ctrl/Cmd, then remove the selection together.
+- Create an empty toolhead draft for STL imports or new box components; saving requires valid geometry.
+
+- Import separate STL toolhead components with live placement, rotation and scale; choose shared CAD coordinates or a local component origin.
+- Show imported STL toolheads as shaded meshes in slice preview, with an opacity slider below the head-preview toggle.
+- Assign nozzle, heater-block and cooling-duct roles to imported parts; Ignore cooling duct excludes the tagged mesh from clearance checks.
+- Share self-contained mesh profiles through JSON and 3MF snapshots, with conservative clearance cells and matching mesh placement in both previews.
+- Preserve full mesh components in saved 3MF head snapshots instead of flattening them into clearance cells.
+
 ## Feature addition Case 0004 — NP painting + half-height walls
 
 - Add planar Half-height outer walls under Quality → Layer height. Preserve feature tools and mapped nozzle widths; Full Spectrum takes priority without stacking height reductions or clearing the saved choice.

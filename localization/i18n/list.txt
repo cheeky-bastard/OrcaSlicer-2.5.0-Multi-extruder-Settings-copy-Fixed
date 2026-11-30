@@ -452,3 +452,5 @@ src/libslic3r/Nonplanar/Validate.cpp
 src/slic3r/GUI/Widgets/WebViewHostDialog.cpp
 
 src/slic3r/GUI/NonplanarHeadDialog.cpp
+
+src/libslic3r/Nonplanar/HeadMesh.cpp

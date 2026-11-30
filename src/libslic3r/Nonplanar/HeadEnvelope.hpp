@@ -11,6 +11,8 @@ namespace Slic3r { class BoundingBoxf; class PrintConfig; }
 
 namespace Slic3r::Nonplanar {
 
+struct HeadMesh;
+
 struct HeadBox
 {
     std::string name;
@@ -21,6 +23,7 @@ struct HeadBox
     bool        nozzle     = false;
     bool        block      = false;
     bool        duct       = false;
+    std::shared_ptr<const HeadMesh> mesh;
 };
 
 struct TipAllowance

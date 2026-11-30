@@ -17,6 +17,7 @@
 #include "libslic3r/GCode/GCodeProcessor.hpp"
 #include "libslic3r/PrintConfig.hpp"
 #include "libslic3r/Nonplanar/HeadEnvelope.hpp"
+#include "libslic3r/Nonplanar/HeadMesh.hpp"
 #include "libslic3r/MultiNozzleUtils.hpp"
 #include "libslic3r/TriangleMesh.hpp"
 #include "libslic3r/ObjectID.hpp"
@@ -2845,7 +2846,7 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
     //BBS: extract project config from json files
     static std::string restore_nonplanar_head(mz_zip_archive &archive, const mz_zip_archive_file_stat &stat)
     {
-        constexpr mz_uint64 max_head_size = 1024 * 1024;
+        constexpr mz_uint64 max_head_size = Nonplanar::HeadProfileMaxBytes;
         if (stat.m_uncomp_size == 0 || stat.m_uncomp_size > max_head_size)
             throw RuntimeError("Invalid embedded non-planar head size");
         std::string text(size_t(stat.m_uncomp_size), '\0');
@@ -8349,7 +8350,7 @@ void PlateData::parse_filament_info(GCodeProcessorResult *result)
             PrintConfig resolved_config;
             resolved_config.apply(project_config, true);
             std::string warning;
-            const auto head = Nonplanar::resolve_head_envelope(resolved_config, &warning);
+            const auto head = Nonplanar::resolve_full_head_envelope(resolved_config, &warning);
             if (!warning.empty())
                 BOOST_LOG_TRIVIAL(warning) << "3MF: " << warning;
             const std::string text = Nonplanar::save_head_envelope(head);

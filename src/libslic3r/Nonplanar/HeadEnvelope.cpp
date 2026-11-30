@@ -1,4 +1,5 @@
 #include "HeadEnvelope.hpp"
+#include "HeadMesh.hpp"
 #include "libslic3r/BoundingBox.hpp"
 #include "libslic3r/Point.hpp"
 #include <boost/filesystem/directory.hpp>
@@ -21,6 +22,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <exception>
 #include <initializer_list>
 #include <iterator>
@@ -39,6 +41,7 @@ namespace {
 
 constexpr double Inf         = std::numeric_limits<double>::infinity();
 constexpr char   SchemaV1[]  = "orca.head_envelope.v1";
+constexpr char   SchemaV2[]  = "orca.head_envelope.v2";
 
 std::pair<Vec2d, Vec2d> footprint(const HeadBox &box, double lateral_margin)
 {
@@ -184,6 +187,7 @@ void warn_unknown(const nlohmann::json &obj, std::initializer_list<const char *>
 
 double HeadEnvelope::underside_height(const Vec2d &d) const
 {
+    if (has_head_meshes(*this)) return collision_head_envelope(*this).underside_height(d);
     double best = Inf;
     for (const HeadBox &box : boxes) {
         const auto [lo, hi] = footprint(box, lateral_margin);
@@ -195,6 +199,7 @@ double HeadEnvelope::underside_height(const Vec2d &d) const
 
 double HeadEnvelope::max_slope(double phi, double gap, double reach) const
 {
+    if (has_head_meshes(*this)) return collision_head_envelope(*this).max_slope(phi, gap, reach);
     const Vec2d u(std::cos(phi), std::sin(phi));
     double      tan_min = Inf;
     for (const HeadBox &box : boxes) {
@@ -261,6 +266,7 @@ double box_projection(const HeadBox &box, double grow, const Vec2d &u)
 
 HeadEnvelope HeadEnvelope::from_slope_star(const HeadEnvelope &base, const SlopeStarReading &reading, float layer_height)
 {
+    if (has_head_meshes(base)) return from_slope_star(collision_head_envelope(base), reading, layer_height);
     validate_reading(reading);
     if (!std::isfinite(layer_height) || layer_height <= 0. || base.empty())
         throw RuntimeError("Slope star: select a nonempty base head and a positive layer height");
@@ -309,6 +315,7 @@ HeadEnvelope HeadEnvelope::from_slope_star(const HeadEnvelope &base, const Slope
 
 double HeadEnvelope::gantry_clearance() const
 {
+    if (has_head_meshes(*this)) return collision_head_envelope(*this).gantry_clearance();
     double z = Inf;
     for (const HeadBox &box : boxes)
         if (box.infinite_x || box.infinite_y)
@@ -318,6 +325,7 @@ double HeadEnvelope::gantry_clearance() const
 
 double HeadEnvelope::reach() const
 {
+    if (has_head_meshes(*this)) return collision_head_envelope(*this).reach();
     double r = 0.;
     for (const HeadBox &box : boxes)
         if (!box.infinite_x && !box.infinite_y) {
@@ -329,6 +337,7 @@ double HeadEnvelope::reach() const
 
 std::vector<LowBox> low_boxes(const HeadEnvelope &head, double gap, double max_relief)
 {
+    if (has_head_meshes(head)) return low_boxes(collision_head_envelope(head), gap, max_relief);
     std::vector<LowBox> out;
     for (const HeadBox &box : head.boxes) {
         if (box.nozzle)
@@ -359,7 +368,8 @@ bool conflicts(const std::vector<LowBox> &boxes, const BoundingBoxf &source, con
 bool operator==(const HeadBox &lhs, const HeadBox &rhs)
 {
     return lhs.name == rhs.name && lhs.min == rhs.min && lhs.max == rhs.max && lhs.infinite_x == rhs.infinite_x &&
-           lhs.infinite_y == rhs.infinite_y && lhs.nozzle == rhs.nozzle && lhs.block == rhs.block && lhs.duct == rhs.duct;
+           lhs.infinite_y == rhs.infinite_y && lhs.nozzle == rhs.nozzle && lhs.block == rhs.block && lhs.duct == rhs.duct &&
+           (lhs.mesh == rhs.mesh || (lhs.mesh && rhs.mesh && *lhs.mesh == *rhs.mesh));
 }
 
 bool operator==(const TipAllowance &lhs, const TipAllowance &rhs) { return lhs.radius == rhs.radius && lhs.height == rhs.height; }
@@ -423,6 +433,8 @@ std::vector<HeadBox> boxes_from_n_side_profile(const std::vector<NSideProfileRow
 
 HeadEnvelope load_head_envelope(const std::string &json_text)
 {
+    if (json_text.size() > HeadProfileMaxBytes)
+        throw RuntimeError("Head envelope JSON exceeds the 64 MB profile limit");
     nlohmann::json j;
     try {
         j = nlohmann::json::parse(json_text);
@@ -432,13 +444,15 @@ HeadEnvelope load_head_envelope(const std::string &json_text)
     if (!j.is_object())
         throw RuntimeError("Head envelope JSON: the top level must be an object");
     const std::string schema = get_string(j, "schema", {}, true);
-    if (schema != SchemaV1)
-        bad_field("schema", "is \"" + schema + "\", expected \"" + SchemaV1 + "\"");
+    if (schema != SchemaV1 && schema != SchemaV2)
+        bad_field("schema", "must be orca.head_envelope.v1 or orca.head_envelope.v2");
     warn_unknown(j, { "schema", "id", "name", "provenance", "calibrated", "nozzle", "margin", "lateral_margin", "side_profile",
                       "side_profile_top", "boxes", "sides", "table_obstacles", "coverage", "access_model" }, {});
 
     HeadEnvelope out;
-    auto extensions = j;
+    auto extensions = nlohmann::json::object();
+    for (auto field = j.begin(); field != j.end(); ++field)
+        if (field.key() != "boxes") extensions[field.key()] = field.value();
     for (const char *key : { "schema", "id", "name", "provenance", "calibrated", "nozzle", "margin", "lateral_margin",
                             "side_profile", "side_profile_top", "boxes", "sides" })
         extensions.erase(key);
@@ -509,12 +523,13 @@ HeadEnvelope load_head_envelope(const std::string &json_text)
     if (const auto it = j.find("boxes"); it != j.end()) {
         if (!it->is_array())
             bad_field("boxes", "must be an array");
+        size_t mesh_faces = 0;
         for (size_t i = 0; i < it->size(); ++i) {
             const std::string p = "boxes[" + std::to_string(i) + "]";
             const auto       &b = (*it)[i];
             if (!b.is_object())
                 bad_field(p, "must be an object");
-            warn_unknown(b, { "name", "min", "max", "infinite_x", "infinite_y", "nozzle", "block", "duct" }, p);
+            warn_unknown(b, { "name", "min", "max", "infinite_x", "infinite_y", "nozzle", "block", "duct", "mesh" }, p);
             HeadBox box;
             box.name       = get_string(b, "name", p, false);
             box.min        = get_vec3(b, "min", p);
@@ -530,6 +545,45 @@ HeadEnvelope load_head_envelope(const std::string &json_text)
             for (int a = 0; a < 3; ++a)
                 if (box.min[a] > box.max[a] && !(a == 0 && box.infinite_x) && !(a == 1 && box.infinite_y))
                     bad_field(p + ".min", "must not exceed max");
+            if (const auto entry = b.find("mesh"); entry != b.end()) {
+                if (schema != SchemaV2 || !entry->is_object())
+                    bad_field(p + ".mesh", "requires a v2 profile and an object");
+                const auto &m = *entry;
+                HeadMesh mesh;
+                mesh.offset = get_vec3(m, "offset", p + ".mesh");
+                mesh.rotation = get_vec3(m, "rotation", p + ".mesh");
+                mesh.local_origin = get_bool(m, "local_origin", p + ".mesh", false);
+                mesh.scale = require_number(m, "scale", p + ".mesh");
+                mesh.resolution = require_number(m, "resolution", p + ".mesh");
+                const auto &vertices = m.at("vertices"), &triangles = m.at("triangles");
+                if (!vertices.is_array() || !triangles.is_array() || vertices.size() > 1000000 || triangles.size() > HeadMeshMaxFaces)
+                    bad_field(p + ".mesh", "exceeds the mesh geometry limits");
+                mesh_faces += triangles.size();
+                if (mesh_faces > 1000000)
+                    bad_field("boxes", "exceeds the 1000000-triangle head limit");
+                auto geometry = std::make_shared<HeadMeshGeometry>();
+                geometry->vertices.reserve(vertices.size());
+                geometry->triangles.reserve(triangles.size());
+                for (const auto &v : vertices) {
+                    if (!v.is_array() || v.size() != 3 || !v[0].is_number() || !v[1].is_number() || !v[2].is_number())
+                        bad_field(p + ".mesh.vertices", "must contain XYZ coordinates");
+                    geometry->vertices.emplace_back(v[0].get<float>(), v[1].get<float>(), v[2].get<float>());
+                }
+                for (const auto &t : triangles) {
+                    if (!t.is_array() || t.size() != 3 || !t[0].is_number_integer() || !t[1].is_number_integer() || !t[2].is_number_integer())
+                        bad_field(p + ".mesh.triangles", "must contain integer vertex indices");
+                    Vec3i32 indices;
+                    for (int axis = 0; axis < 3; ++axis) {
+                        const int64_t index = t[size_t(axis)].get<int64_t>();
+                        if (index < 0 || uint64_t(index) >= vertices.size())
+                            bad_field(p + ".mesh.triangles", "contains an invalid vertex index");
+                        indices[axis] = int(index);
+                    }
+                    geometry->triangles.push_back(indices);
+                }
+                mesh.geometry = std::move(geometry);
+                update_head_mesh(box, mesh);
+            }
             out.boxes.emplace_back(std::move(box));
         }
     }
@@ -542,7 +596,7 @@ std::string save_head_envelope(const HeadEnvelope &envelope)
 {
     nlohmann::ordered_json j = envelope.extensions.empty() ? nlohmann::ordered_json::object() :
                                                             nlohmann::ordered_json::parse(envelope.extensions);
-    j["schema"]         = SchemaV1;
+    j["schema"]         = has_head_meshes(envelope) ? SchemaV2 : SchemaV1;
     j["id"]             = envelope.id;
     j["name"]           = envelope.name;
     j["provenance"]     = envelope.provenance;
@@ -568,10 +622,27 @@ std::string save_head_envelope(const HeadEnvelope &envelope)
             b["block"] = true;
         // A false override matters for names such as "inductive probe".
         b["duct"] = box.duct;
+        if (box.mesh) {
+            const HeadMesh &mesh = *box.mesh;
+            nlohmann::ordered_json m;
+            m["offset"] = {mesh.offset.x(), mesh.offset.y(), mesh.offset.z()};
+            m["rotation"] = {mesh.rotation.x(), mesh.rotation.y(), mesh.rotation.z()};
+            m["local_origin"] = mesh.local_origin;
+            m["scale"] = mesh.scale;
+            m["resolution"] = mesh.resolution;
+            m["vertices"] = nlohmann::ordered_json::array();
+            m["triangles"] = nlohmann::ordered_json::array();
+            for (const Vec3f &v : mesh.geometry->vertices) m["vertices"].push_back({v.x(), v.y(), v.z()});
+            for (const Vec3i32 &t : mesh.geometry->triangles) m["triangles"].push_back({t[0], t[1], t[2]});
+            b["mesh"] = std::move(m);
+        }
         boxes.emplace_back(std::move(b));
     }
     j["boxes"] = std::move(boxes);
-    return j.dump(2);
+    const std::string text = has_head_meshes(envelope) ? j.dump() : j.dump(2);
+    if (text.size() > HeadProfileMaxBytes)
+        throw RuntimeError("Head envelope JSON exceeds the 64 MB profile limit");
+    return text;
 }
 
 HeadLibrary &HeadLibrary::instance()
@@ -723,7 +794,7 @@ HeadEnvelope resolve_head_envelope(const PrintConfig &config, std::string *warni
     if (config.nonplanar_ignore_duct.value)
         head.boxes.erase(std::remove_if(head.boxes.begin(), head.boxes.end(), [](const HeadBox &box) { return box.duct; }),
                          head.boxes.end());
-    return head;
+    return has_head_meshes(head) ? collision_head_envelope(head) : head;
 }
 
 bool clearance_override_active(const PrintConfig &config)
@@ -741,9 +812,23 @@ static HeadEnvelope resolve_head_shape(const PrintConfig &config, std::string *w
     const std::string &id = config.nonplanar_head.value;
     try {
         if (!config.nonplanar_head_snapshot.value.empty()) {
-            const auto snapshot = nlohmann::json::parse(config.nonplanar_head_snapshot.value);
-            if (snapshot.at("reference").get<std::string>() == id)
-                return load_head_envelope(snapshot.at("envelope").dump());
+            // Keep one immutable embedded head: repeated planning/verification calls
+            // must not re-parse STL geometry and rebuild clearance cells each time.
+            static std::mutex snapshot_mutex;
+            static std::string cached_text, cached_id;
+            static HeadEnvelope cached_head;
+            const auto &text = config.nonplanar_head_snapshot.value;
+            {
+                std::lock_guard<std::mutex> lock(snapshot_mutex);
+                if (cached_id == id && cached_text == text) return cached_head;
+            }
+            const auto snapshot = nlohmann::json::parse(text);
+            if (snapshot.at("reference").get<std::string>() == id) {
+                HeadEnvelope head = load_head_envelope(snapshot.at("envelope").dump());
+                std::lock_guard<std::mutex> lock(snapshot_mutex);
+                cached_id = id; cached_text = text; cached_head = head;
+                return head;
+            }
         }
         if (!id.empty() && boost::filesystem::is_regular_file(boost::filesystem::path(id))) {
             boost::nowide::ifstream in(id, std::ios::binary);

@@ -5,6 +5,7 @@
 #include "libslic3r/Print.hpp"
 #include "libslic3r/PrintConfig.hpp"
 #include "libslic3r/Nonplanar/HeadEnvelope.hpp"
+#include "libslic3r/Nonplanar/HeadMesh.hpp"
 #include "libslic3r/Nonplanar/HeadPreview.hpp"
 #include "libslic3r/calib.hpp"
 #include "libslic3r/Geometry.hpp"
@@ -2037,6 +2038,7 @@ void GCodeViewer::reset_shell()
 void GCodeViewer::reset()
 {
     m_nonplanar_head_model.reset();
+    m_nonplanar_head_mesh_model.reset();
     m_nonplanar_head_name.clear();
     m_nonplanar_head_key.clear();
     m_nonplanar_sliced_head_key.clear();
@@ -2555,20 +2557,28 @@ void GCodeViewer::update_nonplanar_head()
     const auto *snapshot_option = process.option<ConfigOptionString>("nonplanar_head_snapshot");
     if (!snapshot_option)
         snapshot_option = printer.option<ConfigOptionString>("nonplanar_head_snapshot");
-    const std::string reference = head_option ? head_option->value : std::string{};
-    const std::string snapshot = snapshot_option ? snapshot_option->value : std::string{};
-    const std::string key = reference + '\n' + snapshot;
-    if (m_nonplanar_head_key == key)
+    const std::string empty;
+    const std::string &reference = head_option ? head_option->value : empty;
+    const std::string &snapshot = snapshot_option ? snapshot_option->value : empty;
+    // Embedded STL profiles can be large: avoid copying the snapshot on every frame.
+    if (m_nonplanar_head_key.size() == reference.size() + 1 + snapshot.size() &&
+        m_nonplanar_head_key.compare(0, reference.size(), reference) == 0 &&
+        m_nonplanar_head_key[reference.size()] == '\n' &&
+        m_nonplanar_head_key.compare(reference.size() + 1, snapshot.size(), snapshot) == 0)
         return;
-    m_nonplanar_head_key = key;
+    m_nonplanar_head_key = reference + '\n' + snapshot;
     m_nonplanar_head_model.reset();
+    m_nonplanar_head_mesh_model.reset();
     m_nonplanar_head_name.clear();
     PrintConfig config;
     config.apply(printer, true);
     config.apply(process, true);
     config.nonplanar_head.value = reference;
     const auto head = Nonplanar::resolve_full_head_envelope(config);
-    const auto outline = Nonplanar::head_preview_outline(head);
+    auto box_head = head;
+    box_head.boxes.erase(std::remove_if(box_head.boxes.begin(), box_head.boxes.end(),
+        [](const Nonplanar::HeadBox &box) { return bool(box.mesh); }), box_head.boxes.end());
+    const auto outline = Nonplanar::head_preview_outline(box_head);
     GLModel::Geometry geometry;
     geometry.format = {GLModel::Geometry::EPrimitiveType::Lines, GLModel::Geometry::EVertexLayout::P3};
     geometry.reserve_vertices(outline.size());
@@ -2582,35 +2592,76 @@ void GCodeViewer::update_nonplanar_head()
         m_nonplanar_head_model.set_color(ColorRGBA(0.40f, 0.85f, 1.0f, 0.85f));
         m_nonplanar_head_name = head.name;
     }
+    GLModel::Geometry shaded;
+    shaded.format = {GLModel::Geometry::EPrimitiveType::Triangles, GLModel::Geometry::EVertexLayout::P3N3};
+    for (const auto &component : head.boxes) {
+        if (!component.mesh || !component.mesh->vertices) continue;
+        const auto &mesh = *component.mesh;
+        const Vec3f offset = mesh.offset.cast<float>();
+        for (const auto &triangle : mesh.geometry->triangles) {
+            const Vec3f a = (*mesh.vertices)[size_t(triangle[0])] + offset;
+            const Vec3f b = (*mesh.vertices)[size_t(triangle[1])] + offset;
+            const Vec3f c = (*mesh.vertices)[size_t(triangle[2])] + offset;
+            Vec3f normal = (b - a).cross(c - a);
+            if (normal.squaredNorm() < 1e-16f) continue;
+            normal.normalize();
+            const auto index = unsigned(shaded.vertices_count());
+            shaded.add_vertex(a, normal); shaded.add_vertex(b, normal); shaded.add_vertex(c, normal);
+            shaded.add_triangle(index, index + 1, index + 2);
+        }
+    }
+    if (!shaded.is_empty()) m_nonplanar_head_mesh_model.init_from(std::move(shaded));
+    if (m_nonplanar_head_model.is_initialized() || m_nonplanar_head_mesh_model.is_initialized())
+        m_nonplanar_head_name = head.name;
+    try {
+        const auto saved = wxGetApp().app_config->get("nonplanar_print_head_opacity");
+        if (!saved.empty()) m_nonplanar_head_opacity = std::clamp(std::stoi(saved), 0, 100);
+    } catch (const std::exception &) { m_nonplanar_head_opacity = 35; }
 }
 
 void GCodeViewer::render_nonplanar_head()
 {
-    if (m_no_render_path || !m_nonplanar_head_model.is_initialized() ||
-        wxGetApp().app_config->get("show_nonplanar_print_head") != "1")
-        return;
+    if (m_no_render_path || (!m_nonplanar_head_model.is_initialized() && !m_nonplanar_head_mesh_model.is_initialized()) ||
+        wxGetApp().app_config->get("show_nonplanar_print_head") != "1") return;
     const Vec3d position = libvgcode::convert(m_viewer.get_current_vertex().position).cast<double>() + Vec3d(0., 0., m_z_offset);
-    if (!position.allFinite())
-        return;
-    GLShaderProgram *shader = wxGetApp().get_shader("flat");
-    if (!shader)
-        return;
+    if (!position.allFinite()) return;
     const Camera &camera = wxGetApp().plater()->get_camera();
     const Transform3d model = Geometry::translation_transform(position);
     GLboolean depth_write;
     glsafe(::glGetBooleanv(GL_DEPTH_WRITEMASK, &depth_write));
     const bool blend = ::glIsEnabled(GL_BLEND) == GL_TRUE;
+    const bool cull = ::glIsEnabled(GL_CULL_FACE) == GL_TRUE;
     glsafe(::glEnable(GL_BLEND));
     glsafe(::glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA));
     glsafe(::glDepthMask(GL_FALSE));
-    shader->start_using();
-    shader->set_uniform("projection_matrix", camera.get_projection_matrix());
-    shader->set_uniform("view_model_matrix", camera.get_view_matrix() * model);
-    m_nonplanar_head_model.render();
-    shader->stop_using();
+    glsafe(::glDisable(GL_CULL_FACE));
+    if (m_nonplanar_head_mesh_model.is_initialized() && m_nonplanar_head_opacity > 0) {
+        if (auto *shader = wxGetApp().get_shader("gouraud_light")) {
+            shader->start_using();
+            shader->set_uniform("emission_factor", 0.0f);
+            shader->set_uniform("projection_matrix", camera.get_projection_matrix());
+            shader->set_uniform("view_model_matrix", camera.get_view_matrix() * model);
+            const Matrix3d normal = camera.get_view_matrix().matrix().block(0, 0, 3, 3);
+            shader->set_uniform("view_normal_matrix", normal);
+            m_nonplanar_head_mesh_model.set_color(ColorRGBA(0.40f, 0.85f, 1.0f, 0.01f * m_nonplanar_head_opacity));
+            m_nonplanar_head_mesh_model.render();
+            shader->stop_using();
+        }
+    }
+    if (m_nonplanar_head_model.is_initialized() && (!m_nonplanar_head_mesh_model.is_initialized() || m_nonplanar_head_opacity > 0)) {
+        if (auto *shader = wxGetApp().get_shader("flat")) {
+            shader->start_using();
+            shader->set_uniform("projection_matrix", camera.get_projection_matrix());
+            shader->set_uniform("view_model_matrix", camera.get_view_matrix() * model);
+            m_nonplanar_head_model.set_color(ColorRGBA(0.40f, 0.85f, 1.0f,
+                m_nonplanar_head_mesh_model.is_initialized() ? 0.01f * m_nonplanar_head_opacity : 0.85f));
+            m_nonplanar_head_model.render();
+            shader->stop_using();
+        }
+    }
     glsafe(::glDepthMask(depth_write));
-    if (!blend)
-        glsafe(::glDisable(GL_BLEND));
+    if (cull) glsafe(::glEnable(GL_CULL_FACE));
+    if (!blend) glsafe(::glDisable(GL_BLEND));
 }
 
 size_t GCodeViewer::shadow_casters_signature() const
@@ -6322,7 +6373,7 @@ void GCodeViewer::render_legend(float &legend_height, int canvas_width, int canv
 
 
     update_nonplanar_head();
-    if (m_nonplanar_head_model.is_initialized()) {
+    if (m_nonplanar_head_model.is_initialized() || m_nonplanar_head_mesh_model.is_initialized()) {
         ImGui::Separator();
         ImGui::Indent(window_padding);
         bool show_head = wxGetApp().app_config->get("show_nonplanar_print_head") == "1";
@@ -6333,8 +6384,15 @@ void GCodeViewer::render_legend(float &legend_height, int canvas_width, int canv
         if (ImGui::IsItemHovered()) {
             ImGui::BeginTooltip();
             ImGui::TextUnformatted(m_nonplanar_head_name.c_str());
-            ImGui::TextUnformatted(_u8L("Show the selected print-head clearance outline. Move the bottom preview slider to position it.").c_str());
+            ImGui::TextUnformatted(_u8L("Show the selected print head. Imported STLs are shaded; box components use outlines. Move the bottom preview slider to position it.").c_str());
             ImGui::EndTooltip();
+        }
+        if (show_head && m_nonplanar_head_mesh_model.is_initialized()) {
+            ImGui::SetNextItemWidth(140.0f * m_scale);
+            if (ImGui::SliderInt(_u8L("Head opacity").c_str(), &m_nonplanar_head_opacity, 0, 100, "%d%%")) {
+                wxGetApp().app_config->set("nonplanar_print_head_opacity", std::to_string(m_nonplanar_head_opacity));
+                wxGetApp().plater()->get_current_canvas3D()->set_as_dirty();
+            }
         }
         ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + 300.0f * m_scale);
         ImGui::TextUnformatted((format(_u8L("Head: %1%"), m_nonplanar_head_name)).c_str());

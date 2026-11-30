@@ -320,7 +320,7 @@ TEST_CASE("An N-side profile row is covered by at most three boxes", "[Nonplanar
 
 TEST_CASE("Malformed head JSON names the offending field", "[Nonplanar][HeadEnvelope]")
 {
-    CHECK_THROWS_WITH(load_head_envelope(R"({"schema": "orca.head_envelope.v2", "id": "x"})"), Catch::Matchers::ContainsSubstring("schema"));
+    CHECK_THROWS_WITH(load_head_envelope(R"({"schema": "orca.head_envelope.v3", "id": "x"})"), Catch::Matchers::ContainsSubstring("schema"));
     CHECK_THROWS_WITH(load_head_envelope(R"({"schema": "orca.head_envelope.v1", "id": "x", "boxes": [{"min": [0, 0], "max": [1, 1, 1]}]})"),
                       Catch::Matchers::ContainsSubstring("boxes[0].min"));
     CHECK_THROWS_WITH(load_head_envelope(R"({"schema": "orca.head_envelope.v1", "id": "x", "margin": "a", "boxes": []})"),

@@ -304,6 +304,8 @@ private:
                                                    const BoundingBoxf&       bed_extents);
 
     GLModel     m_nonplanar_head_model;
+    GLModel     m_nonplanar_head_mesh_model;
+    int         m_nonplanar_head_opacity{35};
     std::string m_nonplanar_head_name;
     std::string m_nonplanar_head_key;
     std::string m_nonplanar_sliced_head_key;
